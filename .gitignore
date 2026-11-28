@@ -1,0 +1,9 @@
+node_modules/
+dist/
+.env
+.env.local
+.agy-webui.token
+*.log
+.DS_Store
+Thumbs.db
+review/

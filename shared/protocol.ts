@@ -1,0 +1,319 @@
+export interface WorkspaceInfo {
+  id: string;
+  name: string;
+  path: string;
+  normalizedPath: string;
+  exists: boolean;
+  source: 'settings' | 'env' | 'fallback';
+}
+
+export interface GitStatusSummary {
+  isRepo: boolean;
+  branch: string;
+  dirty: boolean;
+  ahead: number;
+  behind: number;
+  changedCount: number;
+  files: Array<{ status: string; path: string }>;
+}
+
+export interface FilePreviewResponse {
+  path: string;
+  displayPath: string;
+  workspaceName: string;
+  content: string;
+  totalLines: number;
+  truncated: boolean;
+  isMarkdown: boolean;
+}
+
+export interface FilePreviewRequest {
+  path: string;
+  cwd?: string;
+  startLine?: number;
+  endLine?: number;
+}
+
+export interface QuotaBucket {
+  id: string;
+  name: string;
+  window: '5h' | 'weekly' | string;
+  remainingFraction: number;
+  remainingPercent: number;
+  resetTime: string;
+  description?: string;
+}
+
+export interface QuotaGroup {
+  name: string;
+  description?: string;
+  buckets: QuotaBucket[];
+}
+
+export interface UsageSummary {
+  fetchedAt: string;
+  description?: string;
+  groups: QuotaGroup[];
+  gemini5h?: QuotaBucket;
+  geminiWeekly?: QuotaBucket;
+  thirdParty5h?: QuotaBucket;
+  thirdPartyWeekly?: QuotaBucket;
+  credits?: {
+    remaining: number;
+    upgradeUri?: string;
+  };
+  error?: string;
+}
+
+export interface SystemStatus {
+  agyVersion: string;
+  acpServerName: string;
+  acpConnected: boolean;
+  hostname: string;
+  platform: string;
+  workspaces: WorkspaceInfo[];
+  processPerSession: boolean;
+  defaultConfigOptions: AcpConfigOption[];
+  defaultModes: AcpModesState;
+  cachedUsage?: UsageSummary | null;
+}
+
+export interface SessionSummary {
+  sessionId: string;
+  cwd: string;
+  normalizedCwd: string;
+  workspaceName: string;
+  title: string;
+  updatedAt: string;
+  isTrustedWorkspace: boolean;
+  isRunning?: boolean;
+  pendingPermissionCount?: number;
+  pendingElicitationCount?: number;
+}
+
+export interface AcpConfigOptionChoice {
+  value: string;
+  name: string;
+  description?: string;
+}
+
+export interface AcpConfigOption {
+  id: string;
+  name: string;
+  category?: string;
+  type: string;
+  currentValue: string;
+  options: AcpConfigOptionChoice[];
+}
+
+export interface AcpModeInfo {
+  id: string;
+  name: string;
+  description?: string;
+}
+
+export interface AcpModesState {
+  currentModeId: string;
+  availableModes: AcpModeInfo[];
+}
+
+export interface AcpSlashCommand {
+  name: string;
+  description: string;
+  source: 'acp' | 'webui';
+  aliases?: string[];
+}
+
+export interface ContextUsage {
+  used: number;
+  size: number;
+  percentage: number;
+}
+
+export interface ImageAttachment {
+  name?: string;
+  mimeType: string;
+  data: string; // base64 without data: prefix
+}
+
+export interface ToolCallItem {
+  toolCallId: string;
+  name: string;
+  title: string;
+  kind?: string;
+  status: string;
+  rawInput?: unknown;
+  rawOutput?: unknown;
+  content?: Array<{
+    type: string;
+    text?: string;
+    path?: string;
+    oldText?: string;
+    newText?: string;
+    content?: { type?: string; text?: string };
+  }>;
+  locations?: Array<{ path: string; line?: number }>;
+}
+
+export interface PlanEntry {
+  content: string;
+  status: 'pending' | 'in_progress' | 'completed' | string;
+  priority?: string;
+}
+
+export type ChatBlock =
+  | { id: string; kind: 'text'; text: string }
+  | { id: string; kind: 'thought'; text: string }
+  | { id: string; kind: 'image'; mimeType: string; data: string; name?: string }
+  | { id: string; kind: 'tool'; tool: ToolCallItem }
+  | { id: string; kind: 'plan'; entries: PlanEntry[] };
+
+export interface ChatMessage {
+  id: string;
+  role: 'user' | 'assistant' | 'system';
+  timestamp: string;
+  blocks: ChatBlock[];
+}
+
+export interface PermissionOption {
+  optionId: string;
+  name: string;
+  kind?: 'allow_once' | 'allow_always' | 'reject_once' | 'reject_always' | string;
+}
+
+export interface PendingPermission {
+  requestId: string;
+  sessionId: string;
+  createdAt: string;
+  toolCall: {
+    toolCallId?: string;
+    title?: string;
+    kind?: string;
+    rawInput?: unknown;
+    locations?: Array<{ path: string; line?: number }>;
+  };
+  options: PermissionOption[];
+}
+
+export interface ElicitationChoice {
+  const: string;
+  title?: string;
+}
+
+export interface ElicitationPropertySchema {
+  type: 'string' | 'number' | 'integer' | 'boolean' | 'array' | string;
+  title?: string;
+  description?: string;
+  enum?: string[];
+  oneOf?: ElicitationChoice[];
+  items?: {
+    type?: string;
+    enum?: string[];
+    anyOf?: ElicitationChoice[];
+    oneOf?: ElicitationChoice[];
+  };
+  default?: unknown;
+  minimum?: number;
+  maximum?: number;
+}
+
+export interface PendingElicitation {
+  requestId: string;
+  sessionId: string;
+  toolCallId?: string;
+  mode: 'form' | 'url' | string;
+  message: string;
+  url?: string;
+  requestedSchema?: {
+    type: 'object';
+    properties: Record<string, ElicitationPropertySchema>;
+    required?: string[];
+  };
+  createdAt: string;
+}
+
+export interface SessionSnapshot {
+  sessionId: string;
+  cwd: string;
+  title: string;
+  isRunning: boolean;
+  usage: ContextUsage | null;
+  configOptions: AcpConfigOption[];
+  modes: AcpModesState | null;
+  availableCommands: AcpSlashCommand[];
+  messages: ChatMessage[];
+  pendingPermissions: PendingPermission[];
+  pendingElicitations: PendingElicitation[];
+  lastError?: string | null;
+}
+
+export type ClientWsMessage =
+  | {
+      type: 'subscribe';
+      sessionId: string;
+      skipSnapshot?: boolean;
+      preferredConfig?: { model?: string; thoughtLevel?: string };
+    }
+  | { type: 'unsubscribe'; sessionId: string }
+  | { type: 'prompt'; sessionId: string; text: string; images?: ImageAttachment[] }
+  | { type: 'cancel'; sessionId: string }
+  | { type: 'set_config'; sessionId: string; configId: string; value: string }
+  | { type: 'set_mode'; sessionId: string; modeId: string }
+  | {
+      type: 'permission_response';
+      sessionId: string;
+      requestId: string;
+      outcome: 'selected' | 'cancelled';
+      optionId?: string;
+    }
+  | {
+      type: 'elicitation_response';
+      sessionId: string;
+      requestId: string;
+      action: 'accept' | 'decline' | 'cancel';
+      content?: Record<string, unknown>;
+    }
+  | { type: 'ping' };
+
+export type ServerWsMessage =
+  | { type: 'pong' }
+  | { type: 'session_snapshot'; snapshot: SessionSnapshot }
+  | { type: 'session_delta'; sessionId: string; patch: SessionDeltaPatch }
+  | { type: 'permission_requested'; permission: PendingPermission }
+  | { type: 'permission_resolved'; sessionId: string; requestId: string }
+  | { type: 'elicitation_requested'; elicitation: PendingElicitation }
+  | { type: 'elicitation_resolved'; sessionId: string; requestId: string }
+  | { type: 'quota_updated'; usage: UsageSummary }
+  | { type: 'acp_status'; connected: boolean; version: string; error?: string }
+  | { type: 'error'; sessionId?: string; message: string };
+
+export type SessionDeltaPatch =
+  | { kind: 'message_append'; message: ChatMessage }
+  | { kind: 'block_text_delta'; messageId: string; blockId: string; blockKind: 'text' | 'thought'; delta: string }
+  | { kind: 'tool_upsert'; messageId: string; tool: ToolCallItem }
+  | { kind: 'plan_update'; messageId: string; entries: PlanEntry[] }
+  | { kind: 'usage_update'; usage: ContextUsage }
+  | { kind: 'running_state'; isRunning: boolean; lastError?: string | null }
+  | { kind: 'metadata_update'; title?: string; configOptions?: AcpConfigOption[]; modes?: AcpModesState; availableCommands?: AcpSlashCommand[] };
+
+export interface CliCommandResult {
+  command: string;
+  status: string;
+  response: string;
+  data?: unknown;
+  error?: string;
+}
+
+export const WEBUI_BRIDGED_COMMANDS: AcpSlashCommand[] = [
+  { name: 'resume', description: '切换或恢复历史会话', source: 'webui' },
+  { name: 'usage', description: '查看 5H / 7D 模型额度与 Credits', source: 'webui', aliases: ['quota'] },
+  { name: 'credits', description: '查看 AI Credits 余额', source: 'webui' },
+  { name: 'config', description: '查看当前 settings.json 配置（已脱敏）', source: 'webui', aliases: ['settings'] },
+  { name: 'permissions', description: '查看当前 allow / deny / ask 权限规则', source: 'webui' },
+  { name: 'skills', description: '列出所有可用 Skills', source: 'webui' },
+  { name: 'agents', description: '列出自定义 Agents', source: 'webui' },
+  { name: 'plugin', description: '查看已安装插件', source: 'webui' },
+  { name: 'hooks', description: '查看已配置 Hooks', source: 'webui' },
+  { name: 'changelog', description: '查看 CLI 更新日志', source: 'webui' },
+  { name: 'help', description: '查看 CLI 命令帮助', source: 'webui' },
+];

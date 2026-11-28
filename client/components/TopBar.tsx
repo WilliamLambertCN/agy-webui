@@ -1,0 +1,396 @@
+import React, { useEffect, useState } from 'react';
+import { createPortal } from 'react-dom';
+import {
+  Bell,
+  BellOff,
+  Check,
+  Copy,
+  FolderGit2,
+  GitBranch,
+  LogOut,
+  Menu,
+  Moon,
+  RefreshCw,
+  Sun,
+  X,
+} from 'lucide-react';
+import type { ContextUsage, GitStatusSummary, SystemStatus, UsageSummary } from '@shared/protocol';
+import { copyText } from '../lib/clipboard';
+import {
+  contextBarClass,
+  formatResetCountdown,
+  formatTokens,
+  quotaColorClass,
+} from '../lib/format';
+import type { InfoModalTab } from '../hooks/useAgyWebUI';
+
+interface TopBarProps {
+  status: SystemStatus | null;
+  usage: UsageSummary | null;
+  usageLoading: boolean;
+  sessionLoading: boolean;
+  contextUsage: ContextUsage | null;
+  gitStatus: GitStatusSummary | null;
+  selectedWorkspaceName: string;
+  selectedWorkspacePath: string;
+  sessionId: string | null;
+  sessionTitle: string;
+  wsConnected: boolean;
+  dark: boolean;
+  soundEnabled: boolean;
+  pendingPermissionCount: number;
+  onToggleSidebar: () => void;
+  onToggleDark: () => void;
+  onToggleSound: () => void;
+  onOpenGitDrawer: () => void;
+  onOpenInfoModal: (tab: InfoModalTab) => void;
+  onRefreshUsage: () => void;
+  onSyncSession: () => void;
+  onLogout: () => void;
+}
+
+export function TopBar({
+  status,
+  usage,
+  usageLoading,
+  sessionLoading,
+  contextUsage,
+  gitStatus,
+  selectedWorkspaceName,
+  selectedWorkspacePath,
+  sessionId,
+  sessionTitle,
+  wsConnected,
+  dark,
+  soundEnabled,
+  pendingPermissionCount,
+  onToggleSidebar,
+  onToggleDark,
+  onToggleSound,
+  onOpenGitDrawer,
+  onOpenInfoModal,
+  onRefreshUsage,
+  onSyncSession,
+  onLogout,
+}: TopBarProps) {
+  const [copiedField, setCopiedField] = useState<'id' | 'path' | 'title' | null>(null);
+  const [infoPopoverOpen, setInfoPopoverOpen] = useState(false);
+  const g5h = usage?.gemini5h;
+  const g7d = usage?.geminiWeekly;
+  const isHealthy = wsConnected && Boolean(status?.acpConnected);
+
+  useEffect(() => {
+    if (!infoPopoverOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setInfoPopoverOpen(false);
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [infoPopoverOpen]);
+
+  const copyValue = (field: 'id' | 'path' | 'title', val: string) => {
+    if (!val) return;
+    void copyText(val).then((ok) => {
+      if (!ok) return;
+      setCopiedField(field);
+      window.setTimeout(() => setCopiedField((c) => (c === field ? null : c)), 1500);
+    });
+  };
+
+  const handleRequestNotifications = () => {
+    const enabling = !soundEnabled;
+    onToggleSound();
+    if (enabling && typeof Notification !== 'undefined' && Notification.permission === 'default') {
+      void Notification.requestPermission().catch(() => {});
+    }
+  };
+
+  return (
+    <header className="relative z-30 shrink-0 border-b border-slate-200 bg-white/95 backdrop-blur dark:border-slate-800 dark:bg-slate-900/95">
+      <div className="flex h-12 items-center justify-between gap-2 px-2.5 sm:px-4">
+        {/* Left: Menu + Status + Workspace/Title */}
+        <div className="flex min-w-0 items-center gap-2">
+          <button
+            type="button"
+            onClick={onToggleSidebar}
+            className="relative flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800 lg:hidden"
+            aria-label="展开侧边栏"
+          >
+            <Menu className="h-5 w-5" />
+            {pendingPermissionCount > 0 && (
+              <span className="absolute -top-0.5 -right-0.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-amber-500 px-1 text-[10px] font-bold text-slate-950">
+                {pendingPermissionCount}
+              </span>
+            )}
+          </button>
+
+          <div className="flex min-w-0 items-center gap-2">
+            <span
+              className={`h-2.5 w-2.5 shrink-0 rounded-full ${
+                isHealthy
+                  ? 'bg-emerald-500 shadow-[0_0_8px_rgba(16,185,129,0.7)]'
+                  : wsConnected
+                    ? 'bg-amber-400'
+                    : 'bg-rose-500'
+              }`}
+              title={
+                isHealthy
+                  ? `ACP 已连接 (${status?.acpServerName})`
+                  : wsConnected
+                    ? 'ACP 初始化中...'
+                    : 'WebSocket 断线重连中...'
+              }
+            />
+            <button
+              type="button"
+              onClick={() => setInfoPopoverOpen((v) => !v)}
+              className="min-w-0 truncate rounded-md px-1.5 py-0.5 text-left text-sm font-semibold text-slate-900 transition hover:bg-slate-100 active:scale-[0.99] dark:text-slate-100 dark:hover:bg-slate-800"
+              title="点击查看完整会话名称、ID 与工作空间路径"
+            >
+              {sessionTitle || selectedWorkspaceName || 'AGY WebUI'}
+            </button>
+          </div>
+        </div>
+
+        {/* Right: Metrics + Git + Actions */}
+        <div className="flex shrink-0 items-center gap-1.5">
+          {/* Context Window Indicator */}
+          {contextUsage && contextUsage.size > 0 && (
+            <div
+              className="hidden items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] dark:border-slate-800 dark:bg-slate-950/70 md:flex"
+              title={`当前会话上下文：${contextUsage.used.toLocaleString()} / ${contextUsage.size.toLocaleString()} tokens (${contextUsage.percentage}%)`}
+            >
+              <span className="text-slate-500 dark:text-slate-400">CTX</span>
+              <div className="h-1.5 w-12 overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
+                <div
+                  className={`h-full rounded-full transition-all ${contextBarClass(contextUsage.percentage)}`}
+                  style={{ width: `${Math.min(100, Math.max(2, contextUsage.percentage))}%` }}
+                />
+              </div>
+              <span className="font-mono text-slate-700 dark:text-slate-200">
+                {formatTokens(contextUsage.used)}/{formatTokens(contextUsage.size)}
+              </span>
+            </div>
+          )}
+
+          {/* 5H & 7D Quota Pills */}
+          <button
+            type="button"
+            onClick={() => onOpenInfoModal('usage')}
+            className="hidden items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] transition hover:border-indigo-400/60 dark:border-slate-800 dark:bg-slate-950/70 sm:flex"
+            title={
+              g5h && g7d
+                ? `Gemini 5H: ${g5h.remainingPercent}% (${formatResetCountdown(g5h.resetTime)}) | 7D: ${g7d.remainingPercent}% (${formatResetCountdown(g7d.resetTime)})`
+                : '点击查看模型额度详情'
+            }
+          >
+            <span>
+              <span className="text-slate-400">5H </span>
+              <span className={`font-mono font-semibold ${g5h ? quotaColorClass(g5h.remainingPercent) : 'text-slate-400'}`}>
+                {g5h ? `${g5h.remainingPercent}%` : '--'}
+              </span>
+            </span>
+            <span className="text-slate-300 dark:text-slate-700">|</span>
+            <span>
+              <span className="text-slate-400">7D </span>
+              <span className={`font-mono font-semibold ${g7d ? quotaColorClass(g7d.remainingPercent) : 'text-slate-400'}`}>
+                {g7d ? `${g7d.remainingPercent}%` : '--'}
+              </span>
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={onRefreshUsage}
+            className="hidden h-8 w-8 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200 sm:flex"
+            title="刷新额度"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${usageLoading ? 'animate-spin' : ''}`} />
+          </button>
+
+          {/* Git Status / Diff Drawer Button */}
+          {gitStatus?.isRepo && (
+            <button
+              type="button"
+              onClick={onOpenGitDrawer}
+              className="flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-xs font-medium text-slate-700 transition hover:border-indigo-400/60 dark:border-slate-800 dark:bg-slate-950/70 dark:text-slate-200"
+              title="查看 Git 状态与代码 Diff"
+            >
+              <GitBranch className="h-3.5 w-3.5 text-sky-500" />
+              <span className="max-w-20 truncate font-mono text-[11px]">{gitStatus.branch}</span>
+              {gitStatus.changedCount > 0 && (
+                <span className="rounded bg-amber-500/20 px-1 font-mono text-[10px] text-amber-600 dark:text-amber-300">
+                  {gitStatus.changedCount}
+                </span>
+              )}
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={handleRequestNotifications}
+            className="flex h-8 w-8 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800"
+            title={soundEnabled ? '已开启提醒音/通知' : '已静音'}
+          >
+            {soundEnabled ? <Bell className="h-4 w-4" /> : <BellOff className="h-4 w-4 opacity-50" />}
+          </button>
+
+          <button
+            type="button"
+            onClick={onToggleDark}
+            className="flex h-8 w-8 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800"
+            title="切换深色/浅色主题"
+          >
+            {dark ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
+          </button>
+
+          <button
+            type="button"
+            onClick={onLogout}
+            className="flex h-8 w-8 items-center justify-center rounded-lg text-slate-500 hover:bg-rose-500/10 hover:text-rose-500 dark:text-slate-400"
+            title="退出登录"
+          >
+            <LogOut className="h-4 w-4" />
+          </button>
+        </div>
+      </div>
+
+      {/* Compact Mobile Telemetry Strip (< sm) */}
+      <div className="flex items-center justify-between gap-2 overflow-x-auto border-t border-slate-100 px-3 py-1 text-[11px] text-slate-500 dark:border-slate-800/80 dark:text-slate-400 sm:hidden">
+        <button
+          type="button"
+          onClick={() => setInfoPopoverOpen((v) => !v)}
+          className="flex min-w-0 max-w-44 items-center gap-1 rounded px-1 py-0.5 transition hover:bg-slate-100 active:scale-[0.98] dark:hover:bg-slate-800"
+          title="点击查看完整会话与工作空间信息"
+        >
+          <FolderGit2 className="h-3 w-3 shrink-0 text-indigo-400" />
+          <span className="truncate font-medium text-slate-700 dark:text-slate-300">
+            {selectedWorkspaceName}
+          </span>
+        </button>
+        <div className="flex shrink-0 items-center gap-2">
+          {contextUsage && contextUsage.size > 0 && (
+            <span className="font-mono text-sky-500 dark:text-sky-400">
+              CTX {formatTokens(contextUsage.used)}/{formatTokens(contextUsage.size)} ({contextUsage.percentage}%)
+            </span>
+          )}
+          <button
+            type="button"
+            onClick={() => onOpenInfoModal('usage')}
+            className="flex items-center gap-1.5 font-mono"
+          >
+            <span className={g5h ? quotaColorClass(g5h.remainingPercent) : ''}>
+              5H:{g5h ? `${g5h.remainingPercent}%` : '--'}
+            </span>
+            <span className={g7d ? quotaColorClass(g7d.remainingPercent) : ''}>
+              7D:{g7d ? `${g7d.remainingPercent}%` : '--'}
+            </span>
+          </button>
+        </div>
+      </div>
+
+      {/* Portal-rendered Session & Workspace Info Popover (never clipped by ChatArea) */}
+      {infoPopoverOpen &&
+        createPortal(
+          <div className="agy-fade-in fixed inset-0 z-50" onClick={() => setInfoPopoverOpen(false)}>
+            <div className="fixed inset-0 bg-slate-950/25 backdrop-blur-[1px]" />
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="agy-pop-down fixed top-14 right-3 left-3 z-10 space-y-3 rounded-2xl border border-slate-300/90 bg-white p-4 text-xs shadow-2xl shadow-slate-900/20 ring-1 ring-slate-900/5 dark:border-slate-600 dark:bg-slate-800 dark:shadow-black/60 dark:ring-white/10 sm:right-auto sm:left-16 sm:w-96"
+            >
+              <div className="flex items-center justify-between border-b border-slate-200 pb-2 dark:border-slate-700">
+                <span className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                  会话与工作空间详情
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setInfoPopoverOpen(false)}
+                  className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-700 dark:hover:text-slate-200"
+                  aria-label="关闭详情"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+
+              {sessionTitle && (
+                <div>
+                  <div className="mb-1 flex items-center justify-between text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                    <span>会话标题</span>
+                    <button
+                      type="button"
+                      onClick={() => copyValue('title', sessionTitle)}
+                      className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-indigo-600 hover:bg-indigo-500/10 dark:text-sky-300"
+                    >
+                      {copiedField === 'title' ? <Check className="h-3 w-3 text-emerald-500" /> : <Copy className="h-3 w-3" />}
+                      <span>{copiedField === 'title' ? '已复制' : '复制'}</span>
+                    </button>
+                  </div>
+                  <div className="break-words rounded-lg bg-slate-100 px-2.5 py-2 font-medium text-slate-900 dark:bg-slate-900/90 dark:text-slate-100">
+                    {sessionTitle}
+                  </div>
+                </div>
+              )}
+
+              {selectedWorkspacePath && (
+                <div>
+                  <div className="mb-1 flex items-center justify-between text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                    <span>工作空间（{selectedWorkspaceName}）</span>
+                    <button
+                      type="button"
+                      onClick={() => copyValue('path', selectedWorkspacePath)}
+                      className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-indigo-600 hover:bg-indigo-500/10 dark:text-sky-300"
+                    >
+                      {copiedField === 'path' ? <Check className="h-3 w-3 text-emerald-500" /> : <Copy className="h-3 w-3" />}
+                      <span>{copiedField === 'path' ? '已复制' : '复制'}</span>
+                    </button>
+                  </div>
+                  <div className="break-all rounded-lg bg-slate-100 px-2.5 py-2 font-mono text-[11px] text-slate-700 dark:bg-slate-900/90 dark:text-slate-200">
+                    {selectedWorkspacePath}
+                  </div>
+                </div>
+              )}
+
+              {sessionId && (
+                <>
+                  <div>
+                    <div className="mb-1 flex items-center justify-between text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                      <span>会话 ID</span>
+                      <button
+                        type="button"
+                        onClick={() => copyValue('id', sessionId)}
+                        className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-indigo-600 hover:bg-indigo-500/10 dark:text-sky-300"
+                      >
+                        {copiedField === 'id' ? <Check className="h-3 w-3 text-emerald-500" /> : <Copy className="h-3 w-3" />}
+                        <span>{copiedField === 'id' ? '已复制' : '复制'}</span>
+                      </button>
+                    </div>
+                    <div className="break-all rounded-lg bg-slate-100 px-2.5 py-2 font-mono text-[11px] text-slate-700 dark:bg-slate-900/90 dark:text-slate-200">
+                      {sessionId}
+                    </div>
+                  </div>
+                  <div className="border-t border-slate-200 pt-2.5 dark:border-slate-700">
+                    <button
+                      type="button"
+                      disabled={sessionLoading}
+                      onClick={() => {
+                        setInfoPopoverOpen(false);
+                        onSyncSession();
+                      }}
+                      className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-indigo-500/30 bg-indigo-500/10 px-3 py-2 text-xs font-medium text-indigo-600 transition hover:bg-indigo-500/20 disabled:opacity-50 dark:text-sky-300"
+                    >
+                      <RefreshCw className={`h-3.5 w-3.5 ${sessionLoading ? 'animate-spin' : ''}`} />
+                      <span>从本地 CLI 同步最新记录</span>
+                    </button>
+                    <div className="mt-1 text-center text-[10px] text-slate-400">
+                      若在电脑终端继续了本会话，点击此处重新从磁盘同步最新消息
+                    </div>
+                  </div>
+                </>
+              )}
+            </div>
+          </div>,
+          document.body
+        )}
+    </header>
+  );
+}

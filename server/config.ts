@@ -1,0 +1,362 @@
+import { execFileSync } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import dotenv from 'dotenv';
+import type { WorkspaceInfo } from '../shared/protocol.js';
+
+export interface ServerConfig {
+  host: string;
+  port: number;
+  authToken: string;
+  authTokenGenerated: boolean;
+  authTokenWeak: boolean;
+  authTokenFile: string;
+  allowedOrigins: string[];
+  agyBin: string;
+  agySettingsPath: string;
+  applyCliPermissions: boolean;
+  extraWorkspaces: string[];
+  processPerSession: boolean;
+  quotaCacheTtlMs: number;
+  projectRoot: string;
+  childEnv: NodeJS.ProcessEnv;
+  proxySummary: string;
+}
+
+const COMMON_WEAK_TOKENS = new Set([
+  'admin',
+  'admin123',
+  'admin1234',
+  '123456',
+  '12345678',
+  '123456789',
+  '1234567890',
+  'password',
+  'password123',
+  'qwerty',
+  'qwerty123',
+  'changeme',
+  'secret',
+  'token',
+  'test',
+  'test123',
+  'root',
+  'agy',
+  'agy-webui',
+]);
+
+export function isWeakAuthToken(token: string): boolean {
+  const trimmed = token.trim();
+  if (trimmed.length < 12) return true;
+  return COMMON_WEAK_TOKENS.has(trimmed.toLowerCase());
+}
+
+/**
+ * Normalizes a filesystem path from either OS-native format or ACP format
+ * (ACP on Windows returns paths like "/D:/Projects/foo").
+ */
+export function toNativePath(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  let cleaned = trimmed;
+  if (process.platform === 'win32' && /^\/[A-Za-z]:[\\/]/.test(cleaned)) {
+    cleaned = cleaned.slice(1);
+  }
+  return path.resolve(cleaned);
+}
+
+/**
+ * Produces a canonical comparison key for a workspace path.
+ * On Windows: forward slashes, lowercase drive + path, no trailing slash (except root).
+ * On POSIX: resolved absolute path, no trailing slash (except root).
+ */
+export function normalizeWorkspacePath(raw: string, platform: NodeJS.Platform = process.platform): string {
+  let cleaned = raw.trim();
+  if (!cleaned) return '';
+  if (platform === 'win32' && /^\/[A-Za-z]:[\\/]/.test(cleaned)) {
+    cleaned = cleaned.slice(1);
+  }
+  const resolved = platform === 'win32' ? path.win32.resolve(cleaned) : path.posix.resolve(cleaned);
+  let normalized = resolved.replace(/\\/g, '/');
+  if (normalized.length > 1 && !/^[A-Za-z]:\/$/.test(normalized)) {
+    normalized = normalized.replace(/\/+$/, '');
+  }
+  return platform === 'win32' ? normalized.toLowerCase() : normalized;
+}
+
+function parseCliArgs(argv: string[]): { host?: string; port?: number } {
+  const result: { host?: string; port?: number } = {};
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '--host' && argv[i + 1]) {
+      result.host = argv[++i];
+    } else if (arg.startsWith('--host=')) {
+      result.host = arg.slice('--host='.length);
+    } else if (arg === '--port' && argv[i + 1]) {
+      const n = Number(argv[++i]);
+      if (Number.isInteger(n) && n > 0 && n <= 65535) result.port = n;
+    } else if (arg.startsWith('--port=')) {
+      const n = Number(arg.slice('--port='.length));
+      if (Number.isInteger(n) && n > 0 && n <= 65535) result.port = n;
+    }
+  }
+  return result;
+}
+
+export function resolveProjectRoot(startDir: string = import.meta.dirname): string {
+  // Walk upward from compiled/source module dir looking for this project's package.json
+  let dir = path.resolve(startDir);
+  for (let i = 0; i < 6; i++) {
+    const pkgPath = path.join(dir, 'package.json');
+    if (fs.existsSync(pkgPath)) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as { name?: string };
+        if (parsed.name === 'agy-webui') return dir;
+      } catch {
+        // continue walking
+      }
+    }
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  const cwdPkg = path.resolve(process.cwd(), 'package.json');
+  if (fs.existsSync(cwdPkg)) return process.cwd();
+  return path.resolve(import.meta.dirname, '..');
+}
+
+function resolveOrCreateAuthToken(projectRoot: string): { token: string; generated: boolean; tokenFile: string } {
+  const tokenFile = path.join(projectRoot, '.agy-webui.token');
+  const fromEnv = process.env.AUTH_TOKEN?.trim();
+  if (fromEnv) {
+    return { token: fromEnv, generated: false, tokenFile };
+  }
+  if (fs.existsSync(tokenFile)) {
+    const existing = fs.readFileSync(tokenFile, 'utf8').trim();
+    if (existing.length >= 16) {
+      return { token: existing, generated: false, tokenFile };
+    }
+  }
+  const generated = crypto.randomBytes(24).toString('base64url');
+  fs.writeFileSync(tokenFile, `${generated}\n`, { encoding: 'utf8', mode: 0o600 });
+  return { token: generated, generated: true, tokenFile };
+}
+
+export function loadServerConfig(argv: string[] = process.argv.slice(2)): ServerConfig {
+  const projectRoot = resolveProjectRoot();
+  dotenv.config({ path: path.join(projectRoot, '.env') });
+
+  const cli = parseCliArgs(argv);
+  const host = cli.host || process.env.HOST?.trim() || '127.0.0.1';
+  const envPort = Number(process.env.PORT);
+  const port = cli.port || (Number.isInteger(envPort) && envPort > 0 && envPort <= 65535 ? envPort : 3080);
+  const { token, generated, tokenFile } = resolveOrCreateAuthToken(projectRoot);
+  const authTokenWeak = isWeakAuthToken(token);
+  const allowedOrigins = (process.env.ALLOWED_ORIGINS || '')
+    .split(',')
+    .map((s) => s.trim().replace(/\/+$/, ''))
+    .filter(Boolean);
+  const defaultBin = process.platform === 'win32' ? 'agy.exe' : 'agy';
+  const agyBin = process.env.AGY_BIN?.trim() || defaultBin;
+  const agySettingsPath =
+    process.env.AGY_SETTINGS_PATH?.trim() ||
+    path.join(os.homedir(), '.gemini', 'antigravity-cli', 'settings.json');
+  const rawApplyPerms = (process.env.APPLY_CLI_PERMISSIONS ?? 'true').trim().toLowerCase();
+  const applyCliPermissions = rawApplyPerms !== 'false' && rawApplyPerms !== '0';
+  const extraWorkspaces = (process.env.EXTRA_WORKSPACES || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const processPerSession = process.env.AGY_ACP_PROCESS_PER_SESSION?.trim().toLowerCase() === 'true';
+  const ttlSec = Number(process.env.QUOTA_CACHE_TTL_SEC);
+  const quotaCacheTtlMs = (Number.isFinite(ttlSec) && ttlSec >= 60 ? ttlSec : 300) * 1000;
+  const { childEnv, proxySummary } = resolveChildProxyEnv(process.env);
+
+  return {
+    host,
+    port,
+    authToken: token,
+    authTokenGenerated: generated,
+    authTokenWeak,
+    authTokenFile: tokenFile,
+    allowedOrigins,
+    agyBin,
+    agySettingsPath,
+    applyCliPermissions,
+    extraWorkspaces,
+    processPerSession,
+    quotaCacheTtlMs,
+    projectRoot,
+    childEnv,
+    proxySummary,
+  };
+}
+
+function ensureProxyScheme(raw: string, defaultScheme: 'http' | 'socks5' = 'http'): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed)) return trimmed;
+  return `${defaultScheme}://${trimmed}`;
+}
+
+/**
+ * Parses Windows WinINET `ProxyServer` registry value into HTTP/HTTPS proxy URLs.
+ * Supports both `"127.0.0.1:20808"` and `"http=127.0.0.1:7890;https=127.0.0.1:7890;socks=127.0.0.1:7891"`.
+ */
+export function parseWindowsProxyServer(raw: string): { httpProxy?: string; httpsProxy?: string } {
+  const trimmed = raw.trim();
+  if (!trimmed) return {};
+
+  if (!trimmed.includes('=')) {
+    const url = ensureProxyScheme(trimmed, 'http');
+    return { httpProxy: url, httpsProxy: url };
+  }
+
+  let httpProxy: string | undefined;
+  let httpsProxy: string | undefined;
+  let socksProxy: string | undefined;
+
+  for (const part of trimmed.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    const key = part.slice(0, idx).trim().toLowerCase();
+    const val = part.slice(idx + 1).trim();
+    if (!val) continue;
+    if (key === 'http') httpProxy = ensureProxyScheme(val, 'http');
+    else if (key === 'https') httpsProxy = ensureProxyScheme(val, 'http');
+    else if (key === 'socks' || key === 'socks5') socksProxy = ensureProxyScheme(val, 'socks5');
+  }
+
+  return {
+    httpProxy: httpProxy || httpsProxy || socksProxy,
+    httpsProxy: httpsProxy || httpProxy || socksProxy,
+  };
+}
+
+function detectWindowsSystemProxy(): { httpProxy?: string; httpsProxy?: string } {
+  if (process.platform !== 'win32') return {};
+  try {
+    const stdout = execFileSync(
+      'reg.exe',
+      ['query', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings'],
+      { encoding: 'utf8', timeout: 3000, windowsHide: true }
+    );
+    const enableMatch = stdout.match(/ProxyEnable\s+REG_DWORD\s+0x([0-9a-fA-F]+)/i);
+    if (!enableMatch || parseInt(enableMatch[1], 16) !== 1) return {};
+    const serverMatch = stdout.match(/ProxyServer\s+REG_SZ\s+(.+)/i);
+    if (!serverMatch) return {};
+    return parseWindowsProxyServer(serverMatch[1].trim());
+  } catch {
+    return {};
+  }
+}
+
+export function resolveChildProxyEnv(baseEnv: NodeJS.ProcessEnv): {
+  childEnv: NodeJS.ProcessEnv;
+  proxySummary: string;
+} {
+  const childEnv: NodeJS.ProcessEnv = { ...baseEnv };
+  const explicit = (baseEnv.AGY_PROXY || '').trim();
+
+  if (explicit.toLowerCase() === 'direct' || explicit.toLowerCase() === 'none') {
+    delete childEnv.HTTP_PROXY;
+    delete childEnv.HTTPS_PROXY;
+    delete childEnv.ALL_PROXY;
+    delete childEnv.http_proxy;
+    delete childEnv.https_proxy;
+    delete childEnv.all_proxy;
+    return { childEnv, proxySummary: 'direct (AGY_PROXY=direct)' };
+  }
+
+  if (explicit) {
+    const url = ensureProxyScheme(explicit, 'http');
+    childEnv.HTTP_PROXY = url;
+    childEnv.HTTPS_PROXY = url;
+    childEnv.NO_PROXY = childEnv.NO_PROXY || 'localhost,127.0.0.1,::1';
+    return { childEnv, proxySummary: `${url} (from AGY_PROXY)` };
+  }
+
+  const existingHttp = baseEnv.HTTPS_PROXY || baseEnv.https_proxy || baseEnv.HTTP_PROXY || baseEnv.http_proxy || baseEnv.ALL_PROXY || baseEnv.all_proxy;
+  if (existingHttp) {
+    return { childEnv, proxySummary: `${existingHttp} (from environment)` };
+  }
+
+  // Go binaries (like agy.exe) do not read Windows WinINET system proxy automatically.
+  const winProxy = detectWindowsSystemProxy();
+  if (winProxy.httpsProxy || winProxy.httpProxy) {
+    if (winProxy.httpProxy) childEnv.HTTP_PROXY = winProxy.httpProxy;
+    if (winProxy.httpsProxy) childEnv.HTTPS_PROXY = winProxy.httpsProxy;
+    childEnv.NO_PROXY = childEnv.NO_PROXY || 'localhost,127.0.0.1,::1';
+    return {
+      childEnv,
+      proxySummary: `${winProxy.httpsProxy || winProxy.httpProxy} (auto-detected from Windows System Proxy)`,
+    };
+  }
+
+  return { childEnv, proxySummary: 'none (direct)' };
+}
+
+export function readAgySettingsFile(settingsPath: string): Record<string, unknown> {
+  try {
+    if (!fs.existsSync(settingsPath)) return {};
+    const raw = fs.readFileSync(settingsPath, 'utf8');
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : {};
+  } catch {
+    return {};
+  }
+}
+
+export function loadTrustedWorkspaces(config: ServerConfig): WorkspaceInfo[] {
+  const settings = readAgySettingsFile(config.agySettingsPath);
+  const rawFromSettings = Array.isArray(settings.trustedWorkspaces)
+    ? settings.trustedWorkspaces.filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+    : [];
+
+  const seen = new Set<string>();
+  const workspaces: WorkspaceInfo[] = [];
+
+  const pushEntry = (rawPath: string, source: WorkspaceInfo['source']) => {
+    const nativePath = toNativePath(rawPath);
+    const normalizedPath = normalizeWorkspacePath(nativePath);
+    if (!normalizedPath || seen.has(normalizedPath)) return;
+    seen.add(normalizedPath);
+    const name = path.basename(nativePath) || nativePath;
+    workspaces.push({
+      id: crypto.createHash('sha1').update(normalizedPath).digest('hex').slice(0, 12),
+      name,
+      path: nativePath,
+      normalizedPath,
+      exists: fs.existsSync(nativePath),
+      source,
+    });
+  };
+
+  for (const p of rawFromSettings) pushEntry(p, 'settings');
+  for (const p of config.extraWorkspaces) pushEntry(p, 'env');
+
+  if (workspaces.length === 0) {
+    pushEntry(config.projectRoot, 'fallback');
+  }
+
+  return workspaces;
+}
+
+export function getAccessibleUrls(host: string, port: number): string[] {
+  if (host !== '0.0.0.0' && host !== '::') {
+    return [`http://${host}:${port}`];
+  }
+  const urls = [`http://127.0.0.1:${port}`];
+  const interfaces = os.networkInterfaces();
+  for (const entries of Object.values(interfaces)) {
+    if (!entries) continue;
+    for (const info of entries) {
+      if (info.family === 'IPv4' && !info.internal) {
+        urls.push(`http://${info.address}:${port}`);
+      }
+    }
+  }
+  return Array.from(new Set(urls));
+}

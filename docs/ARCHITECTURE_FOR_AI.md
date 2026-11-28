@@ -1,0 +1,221 @@
+# AGY WebUI — Technical Architecture & ACP Specification (For AI Agents)
+
+> **Audience**: AI coding agents and engineers maintaining, extending, auditing, or reproducing `agy-webui`.
+> **Baseline Verified Against**: `Antigravity CLI / Antigravity ACP Server v1.5.18`, Node.js `v24.22.1`, Windows 11 (cross-platform compatible with macOS/Linux).
+
+---
+
+## 1. Design Goal & Compliance Boundaries
+
+`agy-webui` provides a self-hosted, mobile/tablet/desktop responsive web console for controlling a user's **own local** Google Antigravity CLI (`agy`) over a private network (LAN / Tailscale / WireGuard / Cloudflare Tunnel).
+
+### Technical Compliance Boundaries & Residual Risk Disclosure
+
+Per the *Google Antigravity Additional Terms of Service* (`https://antigravity.google/terms`), extracting consumer Antigravity OAuth tokens, spoofing official clients, or calling reverse-engineered internal APIs violates ToS (`403 TOS_VIOLATION`). This project enforces the following technical boundaries:
+
+1. **Official interfaces ONLY**:
+   - Interactive agent turns & sessions go strictly through the official **`agy acp`** stdio JSON-RPC 2.0 server (with honest `clientInfo.name = "agy-webui"`).
+   - Read-only status/catalog/quota queries go strictly through documented CLI subcommands (`agy --version`, `agy models`, `agy agents`, `agy plugin list`, `agy changelog`, and allowlisted `agy -p "/<cmd>" --output-format json`). Quota (`/usage`, `/credits`) is fetched on manual user demand and lazily after a completed conversation turn only when the cache has expired (`>= 300s` default TTL, `60s` manual cooldown) — zero unattended background polling.
+   - Workspace list, permissions, and settings inspection read `~/.gemini/antigravity-cli/settings.json` read-only (with sensitive keys redacted before sending to the browser).
+2. **Zero credential handling**: Never read, parse, store, proxy, or transmit Google OAuth tokens or Antigravity session cookies/credentials. Authentication to Google stays 100% inside the official `agy` binary.
+3. **Never bypass `agy` permissions**: Do NOT pass `--dangerously-skip-permissions` to `agy acp`. All hardcoded `agy` protection boundaries remain enforced by `agy`; for `session/request_permission` requests delegated to the ACP client, `agy-webui` either evaluates the user's own `settings.json` `permissions` (`deny > ask > allow`, strictly fail-closed to manual browser confirmation, replying `allow_once` only when `APPLY_CLI_PERMISSIONS=true`) or forwards every request to the browser (`APPLY_CLI_PERMISSIONS=false`). `ask_question` prompts are bridged interactively via `elicitation/create`.
+4. **Personal single-owner scope & residual policy risk**: Designed strictly for single-owner private access; never expose publicly or share across multiple users. Because third-party remote wrappers over consumer OAuth subscriptions remain subject to vendor policy interpretation, users requiring official remote control or guaranteed API terms should also evaluate `agy remote-control` or `GEMINI_API_KEY` / Vertex AI billing.
+
+---
+
+## 2. System Topology & Data Flow
+
+Production runs as a **single Node.js process** serving REST API, WebSocket, and built React static assets (`dist/client`).
+
+```text
+Browser (Phone / Tablet / PC · React + Vite + Tailwind + PWA)
+  │
+  ├── HTTPS REST (/api/*)     ── Auth, Status, Usage/Credits, CLI Info, Sessions, Git, File Search
+  └── WebSocket (/ws)         ── Bi-directional live stream, prompt/steer/cancel, config/mode, permission approval
+         │
+         ▼
+Node.js Server (server/index.ts · Express + ws)
+  ├── AuthService             ── Timing-safe token verify, HMAC-SHA256 HttpOnly cookie, IP rate-limit, WS upgrade guard
+  ├── WorkspaceService        ── Live trustedWorkspaces allowlist, Git status/diff (execFile), workspace file walker
+  ├── CliBridge               ── Cached allowlisted runner for `agy --version` & `agy -p "/<cmd>" --output-format json`
+  ├── SessionManager          ── In-memory session timeline buffer, reconnect snapshot replay, multi-client fan-out
+  └── AcpClient               ── Stdio JSON-RPC 2.0 transport to `agy acp` (auto-restart, request correlation)
+         │
+         │ stdio (NDJSON / JSON-RPC 2.0, shell: false)
+         ▼
+Official `agy acp` process    ── Local Antigravity runtime, native conversation store, MCP, Skills, Permissions
+```
+
+### Session Interoperability With Local CLI / App
+
+Because `agy acp` reads and writes the exact same local Antigravity conversation store as interactive `agy`:
+- Historical conversations created on the desktop appear in `session/list` and can be resumed in WebUI via `session/load`.
+- Turns sent from WebUI persist natively; returning to the workstation and running `agy -c`, `agy -r <sessionId>`, or `/resume` shows the complete conversation and file changes.
+- **Caveat**: An *already-open* local terminal TUI does not live-tail ACP turns; re-open/resume it to view new messages, and avoid sending simultaneous prompts to the same session from both surfaces at the exact same second.
+
+---
+
+## 3. Empirically Verified `agy acp` Wire Protocol
+
+All payloads below were directly observed against `Antigravity ACP Server 1.5.18`.
+
+### 3.1 Client → Server Requests & Notifications
+
+| Method | Kind | Params | Notes |
+| --- | --- | --- | --- |
+| `initialize` | Request | `{ protocolVersion: 1, clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false, elicitation: { form: {} } }, clientInfo: { name, version } }` | Returns `agentInfo: { name, version }`, `agentCapabilities`, `authMethods`. Declaring `elicitation: { form: {} }` enables interactive `ask_question` forms. |
+| `session/list` | Request | `{}` | Returns `{ sessions: [{ sessionId, cwd, title, updatedAt }] }`. Returns sessions across workspaces; filter client/server-side after path normalization. |
+| `session/new` | Request | `{ cwd, mcpServers: [] }` | Returns `{ sessionId, models, modes, configOptions }`. Followed asynchronously by `available_commands_update` and `usage_update`. |
+| `session/load` | Request | `{ sessionId, cwd, mcpServers: [] }` | **IMPORTANT**: Replays full history via `session/update` notifications *before* resolving the RPC response. |
+| `session/close` | Request | `{ sessionId }` | Releases active session handle in ACP memory (does **not** delete saved conversation history). |
+| `session/prompt` | Request | `{ sessionId, prompt: [{ type: "text", text }, { type: "image", data, mimeType }] }` | **NO short timeout** (`timeoutMs = 0`): turns can run 30+ minutes. Sending another `session/prompt` while active steers the running turn. |
+| `session/cancel` | Notification | `{ sessionId }` | Cancels active turn and abandons open tool calls / pending permissions. |
+| `session/set_config_option` | Request | `{ sessionId, configId, value }` | Verified `configId`s: `"model"`, `"thought_level"` (`low`/`medium`/`high`/`xhigh`), `"mode"`. |
+| `session/set_mode` | Request | `{ sessionId, modeId }` | Verified `modeId`s: `"default"`, `"accept-edits"`, `"plan"`. |
+
+### 3.2 Server → Client Notifications (`method: "session/update"`)
+
+Envelope: `{ jsonrpc: "2.0", method: "session/update", params: { sessionId, update } }`.
+
+Verified `update.sessionUpdate` discriminants:
+- `user_message_chunk`: `{ content: { type: "text" | "image", text?, data?, mimeType? } }`
+- `agent_thought_chunk`: `{ content: { type: "text", text } }`
+- `agent_message_chunk`: `{ content: { type: "text", text } }`
+- `tool_call`: `{ toolCallId, name, args, status, kind, title, rawInput, rawOutput?, content?, locations? }`
+- `tool_call_update`: partial merge update keyed by `toolCallId` (MUST merge fields, never overwrite omitted keys with `undefined`)
+- `plan`: `{ entries: [{ content, status, priority? }] }`
+- `usage_update`: `{ used: number, size: number }` — **live context window consumption** (e.g. `428104 / 1048576`)
+- `available_commands_update`: `{ availableCommands: [{ name, description }] }` — ACP-native slash commands (`/plan`, `/compact`, `/goal`, `/boost`, `/swarm`, installed skills, etc.)
+- `session_info_update`: `{ title }`
+- `current_mode_update`: `{ currentModeId }`
+- `config_option_update`: `{ configOptions }`
+
+### 3.3 Server → Client Request (`method: "session/request_permission"`)
+
+When a tool triggers an `ask` rule in `settings.json`, `agy acp` sends a JSON-RPC **request** (with `id`):
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 7,
+  "method": "session/request_permission",
+  "params": {
+    "sessionId": "<uuid>",
+    "toolCall": { "toolCallId": "...", "title": "...", "kind": "execute", "rawInput": {} },
+    "options": [
+      { "optionId": "allow_once", "name": "Allow once", "kind": "allow_once" },
+      { "optionId": "reject_once", "name": "Reject", "kind": "reject_once" }
+    ]
+  }
+}
+```
+
+Client MUST reply with the **double-nested `outcome` structure**:
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 7,
+  "result": {
+    "outcome": {
+      "outcome": "selected",
+      "optionId": "allow_once"
+    }
+  }
+}
+```
+
+Or on cancel: `{ "result": { "outcome": { "outcome": "cancelled" } } }`.
+
+### 3.3b Server → Client Request (`method: "elicitation/create"`)
+
+When the agent calls `ask_question` and the client declared `clientCapabilities.elicitation.form = {}`, `agy acp` sends a JSON-RPC request (`method: "elicitation/create"`, note `id` can be a string like `"1"`):
+- `params`: `{ sessionId, toolCallId, mode: "form", message, requestedSchema: { type: "object", properties: { q1: { type: "string", title, oneOf: [{ const, title }] }, q1_other: { type: "string", ... }, q2: { type: "array", title, items: { anyOf: [{ const, title }] } }, ... } } }`
+- Client replies with `{ "result": { "action": "accept", "content": { "q1": "1", "q2": ["1", "2"] } } }` (or `{ "action": "decline" }` / `{ "action": "cancel" }`).
+
+### 3.4 Critical Protocol Quirks (Do Not Regress)
+
+1. **Windows Leading-Slash `cwd` Quirk**: `agy acp` returns Windows paths in `session/list` as `"/D:/Projects/..."`. Always pass through `normalizeWorkspacePath()` / `toNativePath()` in `server/config.ts` (strip leading `/` before `[A-Za-z]:` on `win32`, canonicalize slashes and lowercase for comparison).
+2. **`session/load` Pre-Response Replay & Post-Response Metadata**: `agy acp` replays historical transcript chunks (`user_message_chunk`, `agent_thought_chunk`, `tool_call`, `agent_message_chunk`) *before* resolving `session/load`, while `available_commands_update`, `usage_update`, and `session_info_update` arrive *asynchronously shortly after* `session/new` / `session/load` resolves. `SessionManager` MUST insert `ManagedSessionState` (`isReplaying = true`) before awaiting `session/load`, and briefly settle (up to ~600ms, resolving early once both `acpCommands` and `usage` arrive) before returning the initial snapshot.
+3. **Live Prompt Echo Deduplication**: `SessionManager.sendPrompt` optimistically appends the user's message so mobile UX feels instant, records a queue (`pendingLocalPromptTexts`) to support multi-turn steering, and suppresses matching immediate `user_message_chunk` echoes if ACP emits them.
+4. **Reconnect Recovery & Auto-Rehydration**: `SessionManager` holds buffered `messages`, `isRunning`, `usage`, `pendingPermissions`, and `pendingElicitations` in memory (with an LRU cap on idle sessions without subscribers). Whenever a mobile client reconnects (`ws.onopen`) or returns from background (`visibilitychange`), the client re-sends `{ type: "subscribe", sessionId }` and receives a fresh `session_snapshot`. If the underlying `agy acp` process restarts or recycles, `SessionManager.ensureSessionLoadedInAcp()` transparently re-attaches the session (`session/load` with replay suppression) before `sendPrompt` / `setConfigOption` / `setMode`.
+5. **Windows System Proxy (WinINET) Inheritance for Go Subprocesses**: `agy.exe` is a Go binary whose `net/http.ProxyFromEnvironment` only inspects `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` environment variables and ignores Windows Registry WinINET System Proxy (`HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings`). When launched from terminals without proxy env vars (e.g., VS Code integrated terminal), `agy acp` and `agy -p /usage` will time out dialing `daily-cloudcode-pa.googleapis.com:443`. `server/config.ts` (`resolveChildProxyEnv`) automatically detects active Windows System Proxy when proxy env vars are absent (and respects explicit `AGY_PROXY` or `AGY_PROXY=direct`) and passes `childEnv` to both `AcpClient` and `CliBridge`.
+6. **Cross-Process Trajectory Caching & Manual Sync**: Once a session has been loaded into a long-lived `agy acp` process, its embedded `cascade_manager` keeps the trajectory resident in RAM across `session/close` + `session/load`. Ordinary session clicks do **not** recycle `agy acp`; instead, the user can click **"从本地 CLI 同步最新记录"** (`GET /api/sessions/:id?reload=1`) in the TopBar popover to recycle an idle `agy acp` process on demand and reconcile external CLI turns from disk without losing other idle tabs' WebSocket subscriptions.
+
+---
+
+## 4. Official CLI Bridge (`server/cli-bridge.ts`)
+
+Read-only info commands use fast local/subcommand paths where available and allowlisted `execFile(agyBin, ['-p', '/<cmd>', '--output-format', 'json'])` (`shell: false`) otherwise:
+
+| Command | Execution Path | Purpose & Caching |
+| --- | --- | --- |
+| `agy --version` | Direct CLI | CLI version badge (also returned by ACP `initialize.agentInfo.version`). |
+| `agy models` | Direct CLI (`prewarmModels`) | Populates draft session model selector before first `session/new`. |
+| `/permissions` | Direct read of `settings.json` | Instant (<2ms) local read of `allow` / `deny` / `ask` rules. |
+| `/agents`, `/plugin`, `/changelog` | Direct `agy agents` / `agy plugin list` / `agy changelog` | 3x–20x faster than `-p` print mode; cached 5–30 min. |
+| `/usage`, `/credits` | `agy -p "/<cmd>" --output-format json` | Manual demand + stale-only refresh on completed turn (zero background polling); cached `QUOTA_CACHE_TTL_SEC` (default 300s) with 60s manual cooldown & 15s error negative cache. |
+| `/skills`, `/hooks`, `/help` | `agy -p "/<cmd>" --output-format json` | Cached 5–30 min with single-flight deduplication. |
+
+**Why `/context` is NOT invoked via `agy -p`**: In `v1.5.18`, `agy -p "/context"` returns `ERROR` because `/context` is an interactive TUI panel. Context window usage (`used` / `size` / `%`) is instead obtained directly and live from ACP `session/update` (`usage_update`).
+
+---
+
+## 5. Repository Module Map
+
+| Path | Responsibility | Key Invariants |
+| --- | --- | --- |
+| `shared/protocol.ts` | Single source of truth for REST, WS, ACP, Quota, Workspace, and Chat types | Shared cleanly by both `server/` (`NodeNext`) and `client/` (`Bundler`). |
+| `server/config.ts` | Env/CLI parsing, `.agy-webui.token` auto-generation, cross-platform path normalization, live `settings.json` reader | Never hardcode OS paths or usernames; always use `os.homedir()` and `path.resolve()`. |
+| `server/auth.ts` | Timing-safe SHA-256 token verification, HMAC-SHA256 signed `HttpOnly` cookie, per-IP login rate limiter | Protects both REST (`/api/*`) and WS HTTP `upgrade`. |
+| `server/acp-client.ts` | Low-level NDJSON stdio JSON-RPC 2.0 client for `agy acp` | No `shell: true`; auto-restart with exponential backoff; unhandled server requests return JSON-RPC `-32601` instead of hanging. |
+| `server/session-manager.ts` | High-level session state store, pure `applyAcpSessionUpdate` reducer, per-session config isolation, permission/elicitation callback maps, WS fan-out | Single-flight `loadOrGetSession`; evaluates `settings.json` CLI permission rules (`deny > ask > allow`, fail-closed including dangling symlinks) on `session/request_permission` when `APPLY_CLI_PERMISSIONS=true`; stores `model`/`thought_level` preferences per `sessionId` (unconfigured/new sessions default to `settings.json`, locked on first prompt); auto-rehydrates sessions after ACP restart. |
+| `server/permission-policy.ts` | ACP client-side evaluator for `settings.json` `permissions` (`allow`/`deny`/`ask`) and `approvalMode` mapping | Strict `deny > ask > allow > ask` precedence; supports Go/RE2 inline regex flags (`(?is)`/`(?s)`), blocks unsupported RE2 constructs (`\A`/`\z`/`\Z`/`\Q`/`\E`/`\p`/`\P`), resolves dangling symlinks & cycles fail-closed, checks `../*` workspace containment & command `workdir`/`Cwd`; auto-approves using `allow_once` only. |
+| `server/cli-bridge.ts` | Allowlisted `agy -p "/<cmd>" --output-format json` wrapper + single-flight quota cache | Strict `ALLOWED_CLI_INFO_COMMANDS` whitelist; parses last JSON line robustly; passive turn-end refresh fetches `/usage` only with full-TTL backoff even on upstream errors. |
+| `server/workspace-service.ts` | `trustedWorkspaces` allowlist enforcement, Git status/diff (`execFile`), bounded workspace file search | Reloads `settings.json` dynamically on check; rejects path traversal (`..`) and sensitive files/symlinks on both file preview and single-file diff; skips `.git`/`node_modules`/build dirs. |
+| `server/routes.ts` | Express router wiring auth, status, usage, config, CLI commands, sessions, git, files | Centralized `handleRouteError` maps `WorkspaceError` to 400/403/404. |
+| `server/index.ts` | HTTP + WS server bootstrap, security headers (incl. CSP), static `dist/client` SPA hosting (`/assets` immutable + strict 404, `index.html` `no-cache`), graceful shutdown | Defaults to `127.0.0.1:3080`; server-driven `session_snapshot` rollback on failed `set_config`/`set_mode`; cleans up `agy acp` subprocess on `SIGINT`/`SIGTERM`. |
+| `client/lib/api.ts` | Typed REST client + `ReconnectingWsClient` with exponential backoff & 25s heartbeat | Credentials `same-origin`; automatic reconnect on mobile network switch. |
+| `client/hooks/useAgyWebUI.ts` | Centralized React state & delta patch applier | Intercepts WebUI bridged slash commands; per-session `agy_webui_session_config_prefs` in `localStorage`; re-subscribes on WS reconnect & `visibilitychange`; refreshes git status on turn completion and receives server `quota_updated` broadcasts when stale cache refreshes. |
+| `client/components/*` | Modular responsive UI (`ErrorBoundary`, `LoginScreen`, `TopBar`, `Sidebar`, `ChatArea`, `PermissionBar`, `ElicitationBar`, `Composer`, `GitDrawer`, `FileViewerDrawer`, `InfoModal`) | Root `ErrorBoundary` prevents blank/black screens on unexpected render failures; mobile-first `100dvh`, `safe-pb`, light/dark source & diff themes with high-contrast `.agy-code-scroll` scrollbars, safe Markdown (no raw HTML injection; `file://` links intercepted into `FileViewerDrawer`). |
+| `tests/core.test.ts` | Unit tests via `node --test` | Covers Windows/POSIX path normalization, auth cookie & rate limit, ACP reducer, git porcelain parser. |
+
+---
+
+## 6. Security Checklist
+
+- **Default bind**: `127.0.0.1` (must explicitly pass `--host 0.0.0.0` or set `HOST` to expose on LAN/Tailscale).
+- **Mandatory auth**: Never boots without an auth token; auto-generates 24-byte `base64url` token to `.agy-webui.token` (`0o600`) when `AUTH_TOKEN` is unset.
+- **No shell injection**: Every `spawn` / `execFile` call (`agy`, `git`) passes an explicit argument array with default `shell: false`.
+- **Workspace sandboxing at API layer**: Every session creation/load, git query, and file search passes through `WorkspaceService.assertTrusted()`.
+- **No XSS in Markdown**: `react-markdown` runs without `rehype-raw`.
+
+---
+
+## 7. Verification & Extension Playbook
+
+### Standard Checks After Any Edit
+
+```bash
+npm run lint        # Runs ESLint across client, server, shared, and tests
+npm run typecheck   # Validates client (tsconfig.json), server (tsconfig.server.json), and tests (tsconfig.test.json)
+npm test            # Runs tests/core.test.ts
+npm run build       # Produces dist/client and dist/server
+```
+
+### Live End-to-End Smoke Checklist
+
+When changing ACP, auth, or WS code, start `node dist/server/server/index.js --port 3099` with an ephemeral `AUTH_TOKEN` env var and verify:
+1. Unauthenticated `GET /api/status` and `WS /ws` return `401`.
+2. `POST /api/auth/login` sets `HttpOnly` cookie and authenticates subsequent REST + WS calls.
+3. `GET /api/workspaces/files?cwd=C:\Windows` (or `/etc`) returns `403`.
+4. `GET /api/status` reports `acpConnected: true`, non-empty `agyVersion`, and `trustedWorkspaces`.
+5. `GET /api/usage` returns numeric `gemini5h` and `geminiWeekly` percentages.
+6. `GET /api/sessions` lists sessions and `GET /api/sessions/:id` replays messages + `usage` + `availableCommands`.
+7. Authenticated WS `subscribe` immediately returns a matching `session_snapshot`.
+
+### High-Value Future Extensions
+
+- **Multi-root workspaces**: Surface `additionalDirectories` capability in `session/new` so a session can attach multiple `trustedWorkspaces`.
+- **Web Push notifications**: Add a minimal Service Worker + VAPID keys if background push is desired when iOS/Android PWA is fully suspended.
+- **Structured `InfoModal` renderers**: Upgrade `/permissions`, `/skills`, and `/changelog` tabs from JSON/text view into rich searchable cards.

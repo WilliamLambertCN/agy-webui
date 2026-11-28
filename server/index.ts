@@ -1,0 +1,283 @@
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import express from 'express';
+import { WebSocketServer, type WebSocket } from 'ws';
+import type { ClientWsMessage, ServerWsMessage } from '../shared/protocol.js';
+import { AcpClient } from './acp-client.js';
+import { AuthService } from './auth.js';
+import { CliBridge } from './cli-bridge.js';
+import { getAccessibleUrls, loadServerConfig } from './config.js';
+import { createApiRouter } from './routes.js';
+import { SessionManager } from './session-manager.js';
+import { WorkspaceService } from './workspace-service.js';
+import { parseClientWsMessage, validateWsOrigin } from './ws-guard.js';
+
+const config = loadServerConfig();
+const auth = new AuthService(config.authToken);
+const workspaces = new WorkspaceService(config);
+const cli = new CliBridge(config);
+const acp = new AcpClient({
+  agyBin: config.agyBin,
+  processPerSession: config.processPerSession,
+  cwd: config.projectRoot,
+  env: config.childEnv,
+});
+const sessions = new SessionManager(acp, workspaces, {
+  agySettingsPath: config.agySettingsPath,
+  applyCliPermissions: config.applyCliPermissions,
+  onTurnFinished: () => {
+    void cli
+      .refreshUsageIfStale()
+      .then((usage) => {
+        if (usage && !usage.error) {
+          sessions.broadcastGlobal({ type: 'quota_updated', usage });
+        }
+      })
+      .catch(() => {});
+  },
+});
+
+const app = express();
+app.disable('x-powered-by');
+app.use(express.json({ limit: '16mb' }));
+
+// Security headers for remote browser access
+app.use((_req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader(
+    'Content-Security-Policy',
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' ws: wss:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'"
+  );
+  next();
+});
+
+const server = http.createServer(app);
+const wss = new WebSocketServer({ noServer: true, maxPayload: 20 * 1024 * 1024 });
+
+function disconnectAllSockets(): void {
+  for (const client of wss.clients) {
+    try {
+      client.close(4001, 'Session revoked');
+    } catch {
+      // ignore close errors
+    }
+  }
+}
+
+app.use('/api', createApiRouter({ config, auth, acp, cli, workspaces, sessions, disconnectAllSockets }));
+
+// Serve built client assets in production
+const clientDistDir = path.join(config.projectRoot, 'dist', 'client');
+if (fs.existsSync(clientDistDir)) {
+  // Serve hashed Vite bundles with immutable caching and strict 404 (never fall back to text/html index.html)
+  app.use(
+    '/assets',
+    express.static(path.join(clientDistDir, 'assets'), {
+      maxAge: '1y',
+      immutable: true,
+    })
+  );
+  app.use('/assets', (_req, res) => {
+    res.status(404).type('text/plain').send('Asset not found');
+  });
+
+  app.use(
+    express.static(clientDistDir, {
+      setHeaders: (res, filePath) => {
+        if (filePath.endsWith('index.html')) {
+          res.setHeader('Cache-Control', 'no-cache');
+        }
+      },
+    })
+  );
+  app.get('*', (req, res, next) => {
+    if (req.path.startsWith('/api/') || req.path === '/ws' || req.path.startsWith('/assets/')) {
+      next();
+      return;
+    }
+    res.setHeader('Cache-Control', 'no-cache');
+    res.sendFile(path.join(clientDistDir, 'index.html'));
+  });
+}
+
+// Express JSON error boundary (catches malformed JSON bodies & unexpected errors)
+app.use((err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+  const errObj = err as { status?: number; statusCode?: number; type?: string; message?: string };
+  const status =
+    errObj?.type === 'entity.parse.failed'
+      ? 400
+      : typeof errObj?.status === 'number'
+        ? errObj.status
+        : typeof errObj?.statusCode === 'number'
+          ? errObj.statusCode
+          : 500;
+  const message =
+    errObj?.type === 'entity.parse.failed'
+      ? 'Invalid JSON request body'
+      : err instanceof Error
+        ? err.message
+        : 'Internal server error';
+  if (!res.headersSent) {
+    res.status(status).json({ error: message });
+  }
+});
+
+server.on('upgrade', (req, socket, head) => {
+  let url: URL;
+  try {
+    url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+  } catch {
+    socket.write('HTTP/1.1 400 Bad Request\r\n\r\n');
+    socket.destroy();
+    return;
+  }
+
+  if (url.pathname !== '/ws') {
+    socket.destroy();
+    return;
+  }
+
+  if (!validateWsOrigin(req.headers.origin, req.headers.host, config.allowedOrigins)) {
+    socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+    socket.destroy();
+    return;
+  }
+
+  if (!auth.isAuthenticatedRequest(req)) {
+    socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+    socket.destroy();
+    return;
+  }
+
+  wss.handleUpgrade(req, socket, head, (ws) => {
+    wss.emit('connection', ws, req);
+  });
+});
+
+wss.on('connection', (ws: WebSocket) => {
+  sessions.registerSocket(ws);
+
+  const acpStatus = acp.getStatus();
+  sendWs(ws, {
+    type: 'acp_status',
+    connected: acpStatus.connected,
+    version: acpStatus.version,
+  });
+
+  ws.on('message', async (raw) => {
+    const parsed = parseClientWsMessage(raw.toString('utf8'));
+    if (!parsed.ok) {
+      sendWs(ws, { type: 'error', message: parsed.error });
+      return;
+    }
+    const msg: ClientWsMessage = parsed.msg;
+
+    try {
+      switch (msg.type) {
+        case 'ping':
+          sendWs(ws, { type: 'pong' });
+          break;
+        case 'subscribe':
+          await sessions.subscribe(ws, msg.sessionId, msg.skipSnapshot, msg.preferredConfig);
+          break;
+        case 'unsubscribe':
+          sessions.unsubscribe(ws, msg.sessionId);
+          break;
+        case 'prompt':
+          // Fire-and-forget async turn so WS remains responsive for cancel/steering/permission responses
+          void sessions.sendPrompt(msg.sessionId, msg.text, msg.images || []).catch((err) => {
+            sendWs(ws, {
+              type: 'error',
+              sessionId: msg.sessionId,
+              message: err instanceof Error ? err.message : String(err),
+            });
+          });
+          break;
+        case 'cancel':
+          await sessions.cancelTurn(msg.sessionId);
+          break;
+        case 'set_config':
+          await sessions.setConfigOption(msg.sessionId, msg.configId, msg.value);
+          break;
+        case 'set_mode':
+          await sessions.setMode(msg.sessionId, msg.modeId);
+          break;
+        case 'permission_response':
+          sessions.respondPermission(msg.sessionId, msg.requestId, msg.outcome, msg.optionId);
+          break;
+        case 'elicitation_response':
+          sessions.respondElicitation(msg.sessionId, msg.requestId, msg.action, msg.content);
+          break;
+      }
+    } catch (err) {
+      sendWs(ws, {
+        type: 'error',
+        sessionId: 'sessionId' in msg ? msg.sessionId : undefined,
+        message: err instanceof Error ? err.message : String(err),
+      });
+      // Server-driven rollback for failed optimistic config/mode mutations (avoids client error->subscribe loops)
+      if (msg.type === 'set_config' || msg.type === 'set_mode') {
+        const snap = sessions.getCachedSnapshot(msg.sessionId);
+        if (snap) {
+          sendWs(ws, { type: 'session_snapshot', snapshot: snap });
+        }
+      }
+    }
+  });
+});
+
+function sendWs(ws: WebSocket, payload: ServerWsMessage): void {
+  if (ws.readyState === ws.OPEN) {
+    ws.send(JSON.stringify(payload));
+  }
+}
+
+server.listen(config.port, config.host, () => {
+  const urls = getAccessibleUrls(config.host, config.port);
+  const trusted = workspaces.listTrusted();
+  const isLoopback = config.host === '127.0.0.1' || config.host === 'localhost' || config.host === '::1';
+  console.log('\n========================================');
+  console.log('  AGY WebUI (Official ACP Bridge)');
+  console.log('========================================');
+  console.log('  Access URLs:');
+  for (const u of urls) console.log(`    - ${u}`);
+  console.log(`  Trusted workspaces: ${trusted.length} (from ${config.agySettingsPath})`);
+  console.log(`  CLI permission rules: ${config.applyCliPermissions ? 'enabled (deny > ask > allow)' : 'disabled (manual review)'}`);
+  console.log(`  Proxy (for agy): ${config.proxySummary}`);
+  if (config.authTokenGenerated) {
+    console.log(`  Generated Auth Token (saved to ${config.authTokenFile}):`);
+    console.log(`    ${config.authToken}`);
+  } else if (!process.env.AUTH_TOKEN) {
+    console.log(`  Auth Token file: ${config.authTokenFile}`);
+  } else {
+    console.log('  Auth Token: loaded from AUTH_TOKEN env');
+  }
+  if (config.authTokenWeak) {
+    console.warn(
+      `\n  [SECURITY WARNING] Current AUTH_TOKEN is weak (<12 chars or common password)!${
+        !isLoopback ? ' Server is bound to a non-loopback address!' : ''
+      }\n  Please clear AUTH_TOKEN in .env to auto-generate a high-entropy token, or set a strong >=16 char token.\n`
+    );
+  }
+  console.log('========================================\n');
+
+  // Pre-warm ACP and local model catalog once asynchronously (quota refreshes on manual demand or stale turn completion)
+  void acp.ensureStarted().catch((err) => {
+    console.error('[acp] initial startup failed:', err instanceof Error ? err.message : err);
+  });
+  void cli.prewarmModels().catch(() => {});
+});
+
+function shutdown(signal: string): void {
+  console.log(`\n[server] Received ${signal}, shutting down...`);
+  acp.dispose();
+  wss.close();
+  server.close(() => process.exit(0));
+  setTimeout(() => process.exit(0), 2000).unref();
+}
+
+process.on('SIGINT', () => shutdown('SIGINT'));
+process.on('SIGTERM', () => shutdown('SIGTERM'));

@@ -1,0 +1,234 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  html {
+    color-scheme: light;
+  }
+
+  html.dark {
+    color-scheme: dark;
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+    height: 100dvh;
+    height: var(--app-height, 100dvh);
+    overflow: hidden;
+    overscroll-behavior: none;
+  }
+}
+
+/* Smooth GPU micro-animations */
+@keyframes agy-fade-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes agy-pop-down {
+  from { opacity: 0; transform: translateY(-6px) scale(0.97); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+@keyframes agy-pop-up {
+  from { opacity: 0; transform: translateY(6px) scale(0.97); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+@keyframes agy-modal-in {
+  from { opacity: 0; transform: translateY(8px) scale(0.96); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+@keyframes agy-slide-up {
+  from { opacity: 0; transform: translateY(12px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+.agy-fade-in {
+  animation: agy-fade-in 180ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.agy-pop-down {
+  transform-origin: top center;
+  animation: agy-pop-down 160ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.agy-pop-up {
+  transform-origin: bottom center;
+  animation: agy-pop-up 160ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.agy-modal-in {
+  animation: agy-modal-in 200ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.agy-slide-up {
+  animation: agy-slide-up 200ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .agy-fade-in,
+  .agy-pop-down,
+  .agy-pop-up,
+  .agy-modal-in,
+  .agy-slide-up {
+    animation: none !important;
+  }
+}
+
+/* Refined scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.25);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(148, 163, 184, 0.45);
+}
+
+/* High-contrast scrollbars for source code & diff viewers (light + dark) */
+.agy-code-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(100, 116, 139, 0.55) rgba(226, 232, 240, 0.7);
+}
+
+.agy-code-scroll::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+.agy-code-scroll::-webkit-scrollbar-track {
+  background: rgba(226, 232, 240, 0.7);
+}
+
+.agy-code-scroll::-webkit-scrollbar-thumb {
+  background: rgba(100, 116, 139, 0.5);
+  border-radius: 9999px;
+}
+
+.agy-code-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(71, 85, 105, 0.75);
+}
+
+.agy-code-scroll::-webkit-scrollbar-corner {
+  background: rgba(226, 232, 240, 0.7);
+}
+
+.dark .agy-code-scroll {
+  color-scheme: dark;
+  scrollbar-color: rgba(148, 163, 184, 0.55) rgba(15, 23, 42, 0.85);
+}
+
+.dark .agy-code-scroll::-webkit-scrollbar-track {
+  background: rgba(15, 23, 42, 0.85);
+}
+
+.dark .agy-code-scroll::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.5);
+}
+
+.dark .agy-code-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(203, 213, 225, 0.75);
+}
+
+.dark .agy-code-scroll::-webkit-scrollbar-corner {
+  background: rgba(15, 23, 42, 0.85);
+}
+
+/* Markdown prose tweaks */
+.agy-md {
+  line-height: 1.65;
+  word-break: break-word;
+}
+
+.agy-md > *:first-child {
+  margin-top: 0;
+}
+
+.agy-md > *:last-child {
+  margin-bottom: 0;
+}
+
+.agy-md p {
+  margin: 0.55em 0;
+}
+
+.agy-md h1,
+.agy-md h2,
+.agy-md h3,
+.agy-md h4 {
+  font-weight: 600;
+  margin-top: 1em;
+  margin-bottom: 0.4em;
+  line-height: 1.3;
+}
+
+.agy-md h1 { font-size: 1.25rem; }
+.agy-md h2 { font-size: 1.12rem; }
+.agy-md h3 { font-size: 1rem; }
+
+.agy-md ul,
+.agy-md ol {
+  margin: 0.5em 0;
+  padding-left: 1.4em;
+}
+
+.agy-md ul { list-style-type: disc; }
+.agy-md ol { list-style-type: decimal; }
+.agy-md li { margin: 0.2em 0; }
+
+.agy-md blockquote {
+  border-left: 3px solid rgb(99 102 241 / 0.6);
+  padding-left: 0.85em;
+  margin: 0.6em 0;
+  opacity: 0.9;
+}
+
+.agy-md table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 0.7em 0;
+  font-size: 0.85rem;
+  display: block;
+  overflow-x: auto;
+}
+
+.agy-md th,
+.agy-md td {
+  border: 1px solid rgb(148 163 184 / 0.25);
+  padding: 0.4em 0.65em;
+  text-align: left;
+}
+
+.agy-md th {
+  background: rgb(148 163 184 / 0.1);
+  font-weight: 600;
+}
+
+.agy-md a {
+  color: rgb(56 189 248);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.agy-md hr {
+  border-color: rgb(148 163 184 / 0.2);
+  margin: 0.9em 0;
+}
+
+.safe-pb {
+  padding-bottom: max(0.75rem, env(safe-area-inset-bottom));
+}
