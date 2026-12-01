@@ -49,6 +49,8 @@ export class CliBridge {
   private readonly inFlightInfo = new Map<string, Promise<CliCommandResult>>();
   private cachedModelOptions: AcpConfigOptionChoice[] | null = null;
   private inFlightModels: Promise<AcpConfigOptionChoice[]> | null = null;
+  private cachedConversationSizes: { value: Map<string, string>; expiresAt: number } | null = null;
+  private inFlightConversationSizes: Promise<Map<string, string>> | null = null;
 
   constructor(config: ServerConfig) {
     this.config = config;
@@ -93,6 +95,79 @@ export class CliBridge {
       });
 
     return this.inFlightModels;
+  }
+
+  private fetchConversationSizesRaw(): Promise<string> {
+    return execFileAsync(this.config.agyBin, ['conversations', 'list', '--limit', '0'], {
+      timeout: 8_000,
+      maxBuffer: 2 * 1024 * 1024,
+      windowsHide: true,
+      encoding: 'utf8',
+      env: this.config.childEnv,
+    }).then(({ stdout }) => stdout);
+  }
+
+  private startConversationSizesRefresh(): Promise<Map<string, string>> {
+    if (this.inFlightConversationSizes) return this.inFlightConversationSizes;
+
+    const task = this.fetchConversationSizesRaw()
+      .then((stdout) => {
+        const parsed = parseConversationsListSizes(stdout);
+        this.cachedConversationSizes = { value: parsed, expiresAt: Date.now() + 60_000 };
+        return parsed;
+      })
+      .catch(() => {
+        // Negative-cache failures for 60s (preserving any prior snapshot) to avoid repeated 8s stalls
+        const fallback = this.cachedConversationSizes?.value ?? new Map<string, string>();
+        this.cachedConversationSizes = { value: fallback, expiresAt: Date.now() + 60_000 };
+        return fallback;
+      })
+      .finally(() => {
+        if (this.inFlightConversationSizes === task) {
+          this.inFlightConversationSizes = null;
+        }
+      });
+
+    this.inFlightConversationSizes = task;
+    return task;
+  }
+
+  /**
+   * Reads saved conversation disk sizes via official `agy conversations list --limit 0`
+   * (pure local scan, cached 60s with single-flight deduplication, stale-while-revalidate,
+   * 60s failure backoff, and optional bounded wait budget so `/api/sessions` stays snappy).
+   */
+  async getConversationSizes(forceRefresh = false, maxWaitMs?: number): Promise<Map<string, string>> {
+    const now = Date.now();
+    if (!forceRefresh && this.cachedConversationSizes) {
+      if (now < this.cachedConversationSizes.expiresAt) {
+        return this.cachedConversationSizes.value;
+      }
+      // Stale-while-revalidate: serve previous snapshot immediately and refresh in background
+      void this.startConversationSizesRefresh();
+      return this.cachedConversationSizes.value;
+    }
+
+    const task = this.startConversationSizesRefresh();
+    if (typeof maxWaitMs === 'number' && maxWaitMs >= 0) {
+      const fallback = this.cachedConversationSizes?.value ?? new Map<string, string>();
+      if (maxWaitMs === 0) {
+        return fallback;
+      }
+      let timer: NodeJS.Timeout | null = null;
+      try {
+        return await Promise.race([
+          task,
+          new Promise<Map<string, string>>((resolve) => {
+            timer = setTimeout(() => resolve(fallback), maxWaitMs);
+            timer.unref?.();
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    }
+    return task;
   }
 
   getDefaultSessionOptions(): { configOptions: AcpConfigOption[]; modes: AcpModesState } {
@@ -519,6 +594,25 @@ export function parseAgyModelsOutput(stdout: string): AcpConfigOptionChoice[] {
     out.push({ value: baseSlug, name: baseLabel || baseSlug });
   }
   return out;
+}
+
+/**
+ * Parses `agy conversations list` tabular stdout into a `sessionId -> size` map (e.g. `"43.1 MB"`).
+ */
+export function parseConversationsListSizes(stdout: string): Map<string, string> {
+  const sizes = new Map<string, string>();
+  for (const line of stdout.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const match = trimmed.match(
+      /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[a-zA-Z0-9_-]{8,})\s+(\d+(?:\.\d+)?\s*(?:B|KB|MB|GB|TB))\s+\d{4}-\d{2}-\d{2}\s+/i
+    );
+    if (!match) continue;
+    const id = match[1];
+    const size = match[2].replace(/\s+/, ' ').toUpperCase();
+    sizes.set(id, size);
+  }
+  return sizes;
 }
 
 function normalizeThoughtLevelValue(raw: string): string | undefined {

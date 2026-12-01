@@ -5,17 +5,23 @@ import express from 'express';
 import { WebSocketServer, type WebSocket } from 'ws';
 import type { ClientWsMessage, ServerWsMessage } from '../shared/protocol.js';
 import { AcpClient } from './acp-client.js';
+import { AttachmentStore } from './attachment-store.js';
 import { AuthService } from './auth.js';
 import { CliBridge } from './cli-bridge.js';
-import { getAccessibleUrls, loadServerConfig } from './config.js';
+import { createJsonGzipMiddleware } from './compression.js';
+import { getAccessibleUrls, loadServerConfig, readWebuiVersion } from './config.js';
 import { createApiRouter } from './routes.js';
 import { SessionManager } from './session-manager.js';
 import { WorkspaceService } from './workspace-service.js';
 import { parseClientWsMessage, validateWsOrigin } from './ws-guard.js';
 
 const config = loadServerConfig();
-const auth = new AuthService(config.authToken);
+const auth = new AuthService(config.authToken, config.trustProxy, {
+  globalMaxFailures: config.authGlobalMaxFailures,
+  globalWindowMs: config.authGlobalWindowMs,
+});
 const workspaces = new WorkspaceService(config);
+const attachments = new AttachmentStore();
 const cli = new CliBridge(config);
 const acp = new AcpClient({
   agyBin: config.agyBin,
@@ -26,6 +32,7 @@ const acp = new AcpClient({
 const sessions = new SessionManager(acp, workspaces, {
   agySettingsPath: config.agySettingsPath,
   applyCliPermissions: config.applyCliPermissions,
+  attachments,
   onTurnFinished: () => {
     void cli
       .refreshUsageIfStale()
@@ -55,7 +62,16 @@ app.use((_req, res, next) => {
 });
 
 const server = http.createServer(app);
-const wss = new WebSocketServer({ noServer: true, maxPayload: 20 * 1024 * 1024 });
+const wss = new WebSocketServer({
+  noServer: true,
+  maxPayload: 20 * 1024 * 1024,
+  perMessageDeflate: {
+    threshold: 1024,
+    zlibDeflateOptions: { level: 4 },
+    clientNoContextTakeover: true,
+    serverNoContextTakeover: true,
+  },
+});
 
 function disconnectAllSockets(): void {
   for (const client of wss.clients) {
@@ -67,7 +83,11 @@ function disconnectAllSockets(): void {
   }
 }
 
-app.use('/api', createApiRouter({ config, auth, acp, cli, workspaces, sessions, disconnectAllSockets }));
+app.use(
+  '/api',
+  createJsonGzipMiddleware(),
+  createApiRouter({ config, auth, acp, cli, workspaces, sessions, attachments, disconnectAllSockets })
+);
 
 // Serve built client assets in production
 const clientDistDir = path.join(config.projectRoot, 'dist', 'client');
@@ -141,12 +161,25 @@ server.on('upgrade', (req, socket, head) => {
   }
 
   if (!validateWsOrigin(req.headers.origin, req.headers.host, config.allowedOrigins)) {
+    console.warn(`[ws] ${new Date().toISOString()} rejected reason=origin ${auth.formatClientLogMeta(req)}`);
     socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
     socket.destroy();
     return;
   }
 
-  if (!auth.isAuthenticatedRequest(req)) {
+  const authResult = auth.authenticateRequest(req);
+  if (authResult.rateLimited) {
+    const retryAfter = authResult.retryAfterSec ?? 60;
+    console.warn(
+      `[ws] ${new Date().toISOString()} rejected reason=rate-limit ${auth.formatClientLogMeta(req)} retryAfter=${retryAfter}s`
+    );
+    socket.write(`HTTP/1.1 429 Too Many Requests\r\nRetry-After: ${retryAfter}\r\n\r\n`);
+    socket.destroy();
+    return;
+  }
+
+  if (!authResult.authenticated) {
+    console.warn(`[ws] ${new Date().toISOString()} rejected reason=auth ${auth.formatClientLogMeta(req)}`);
     socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
     socket.destroy();
     return;
@@ -157,7 +190,8 @@ server.on('upgrade', (req, socket, head) => {
   });
 });
 
-wss.on('connection', (ws: WebSocket) => {
+wss.on('connection', (ws: WebSocket, req: http.IncomingMessage) => {
+  console.log(`[ws] ${new Date().toISOString()} connected ${auth.formatClientLogMeta(req)}`);
   sessions.registerSocket(ws);
 
   const acpStatus = acp.getStatus();
@@ -166,6 +200,21 @@ wss.on('connection', (ws: WebSocket) => {
     connected: acpStatus.connected,
     version: acpStatus.version,
   });
+
+  // Immediately hydrate all currently pending approvals/questions so browser refreshes & reconnects restore popups
+  const pending = sessions.getAllPendingInteractions();
+  sendWs(ws, {
+    type: 'pending_sync',
+    permissions: pending.permissions,
+    elicitations: pending.elicitations,
+  });
+
+  // Also hydrate the latest in-memory cached quota on WS connect/reconnect (zero extra CLI calls)
+  // so clients returning from background/other tabs never miss a turn-end quota_updated broadcast.
+  const cachedUsage = cli.getCachedUsage();
+  if (cachedUsage) {
+    sendWs(ws, { type: 'quota_updated', usage: cachedUsage });
+  }
 
   ws.on('message', async (raw) => {
     const parsed = parseClientWsMessage(raw.toString('utf8'));
@@ -180,15 +229,22 @@ wss.on('connection', (ws: WebSocket) => {
         case 'ping':
           sendWs(ws, { type: 'pong' });
           break;
+        case 'sync_quota': {
+          const latest = cli.getCachedUsage();
+          if (latest) {
+            sendWs(ws, { type: 'quota_updated', usage: latest });
+          }
+          break;
+        }
         case 'subscribe':
-          await sessions.subscribe(ws, msg.sessionId, msg.skipSnapshot, msg.preferredConfig);
+          await sessions.subscribe(ws, msg.sessionId, msg.skipSnapshot, msg.preferredConfig, msg.messageLimit);
           break;
         case 'unsubscribe':
           sessions.unsubscribe(ws, msg.sessionId);
           break;
         case 'prompt':
           // Fire-and-forget async turn so WS remains responsive for cancel/steering/permission responses
-          void sessions.sendPrompt(msg.sessionId, msg.text, msg.images || []).catch((err) => {
+          void sessions.sendPrompt(msg.sessionId, msg.text, msg.images || [], msg.attachmentIds || []).catch((err) => {
             sendWs(ws, {
               type: 'error',
               sessionId: msg.sessionId,
@@ -240,12 +296,13 @@ server.listen(config.port, config.host, () => {
   const trusted = workspaces.listTrusted();
   const isLoopback = config.host === '127.0.0.1' || config.host === 'localhost' || config.host === '::1';
   console.log('\n========================================');
-  console.log('  AGY WebUI (Official ACP Bridge)');
+  console.log(`  AGY WebUI v${readWebuiVersion(config.projectRoot)} (Official ACP Bridge)`);
   console.log('========================================');
   console.log('  Access URLs:');
   for (const u of urls) console.log(`    - ${u}`);
   console.log(`  Trusted workspaces: ${trusted.length} (from ${config.agySettingsPath})`);
   console.log(`  CLI permission rules: ${config.applyCliPermissions ? 'enabled (deny > ask > allow)' : 'disabled (manual review)'}`);
+  console.log(`  Trust proxy: ${config.trustProxy || 'loopback'}`);
   console.log(`  Proxy (for agy): ${config.proxySummary}`);
   if (config.authTokenGenerated) {
     console.log(`  Generated Auth Token (saved to ${config.authTokenFile}):`);
@@ -264,16 +321,18 @@ server.listen(config.port, config.host, () => {
   }
   console.log('========================================\n');
 
-  // Pre-warm ACP and local model catalog once asynchronously (quota refreshes on manual demand or stale turn completion)
+  // Pre-warm ACP, local model catalog, and conversation disk sizes once asynchronously
   void acp.ensureStarted().catch((err) => {
     console.error('[acp] initial startup failed:', err instanceof Error ? err.message : err);
   });
   void cli.prewarmModels().catch(() => {});
+  void cli.getConversationSizes().catch(() => {});
 });
 
 function shutdown(signal: string): void {
   console.log(`\n[server] Received ${signal}, shutting down...`);
   acp.dispose();
+  attachments.dispose();
   wss.close();
   server.close(() => process.exit(0));
   setTimeout(() => process.exit(0), 2000).unref();

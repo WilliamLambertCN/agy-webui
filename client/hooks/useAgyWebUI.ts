@@ -4,8 +4,8 @@ import {
   type AcpConfigOption,
   type AcpModesState,
   type ChatBlock,
+  type ChatMessage,
   type GitStatusSummary,
-  type ImageAttachment,
   type PendingElicitation,
   type PendingPermission,
   type ServerWsMessage,
@@ -17,6 +17,10 @@ import {
 } from '@shared/protocol';
 import { ApiError, ReconnectingWsClient, api } from '../lib/api';
 import { playNotificationChime, showBrowserNotification } from '../lib/format';
+
+function getAdaptiveMessageLimit(): 'auto' | 'auto-desktop' {
+  return typeof window !== 'undefined' && window.innerWidth >= 768 ? 'auto-desktop' : 'auto';
+}
 
 function readSessionIdFromHash(): string | null {
   const m = window.location.hash.match(/^#s=([a-zA-Z0-9_-]{8,})$/);
@@ -47,9 +51,16 @@ export type InfoModalTab =
 function applyDeltaToSnapshot(prev: SessionSnapshot, patch: SessionDeltaPatch): SessionSnapshot {
   switch (patch.kind) {
     case 'message_append':
+      if (prev.messages.some((m) => m.id === patch.message.id)) {
+        return prev;
+      }
       return {
         ...prev,
         messages: [...prev.messages, patch.message],
+        totalMessages:
+          typeof prev.totalMessages === 'number'
+            ? prev.totalMessages + 1
+            : prev.messages.length + 1,
       };
 
     case 'block_text_delta': {
@@ -230,6 +241,33 @@ function pickNewerUsage(a: UsageSummary | null, b: UsageSummary | null): UsageSu
   return a;
 }
 
+function mergeSessionSnapshot(prev: SessionSnapshot | null, incoming: SessionSnapshot): SessionSnapshot {
+  if (
+    !prev ||
+    prev.sessionId !== incoming.sessionId ||
+    !incoming.hasMoreMessages ||
+    prev.messages.length <= incoming.messages.length ||
+    incoming.messages.length === 0
+  ) {
+    return incoming;
+  }
+  const firstIncomingId = incoming.messages[0].id;
+  const overlapIdx = prev.messages.findIndex((m) => m.id === firstIncomingId);
+  if (overlapIdx <= 0) {
+    return incoming;
+  }
+  const incomingIds = new Set(incoming.messages.map((m) => m.id));
+  const preservedOlder = prev.messages.slice(0, overlapIdx).filter((m) => !incomingIds.has(m.id));
+  const mergedMessages = [...preservedOlder, ...incoming.messages];
+  const totalMessages = Math.max(incoming.totalMessages ?? mergedMessages.length, mergedMessages.length);
+  return {
+    ...incoming,
+    messages: mergedMessages,
+    totalMessages,
+    hasMoreMessages: mergedMessages.length < totalMessages,
+  };
+}
+
 export function useAgyWebUI() {
   const [authChecked, setAuthChecked] = useState(false);
   const [authenticated, setAuthenticated] = useState(false);
@@ -242,6 +280,7 @@ export function useAgyWebUI() {
   const [sessionsLoading, setSessionsLoading] = useState(false);
   const [activeSession, setActiveSession] = useState<SessionSnapshot | null>(null);
   const [sessionLoading, setSessionLoading] = useState(false);
+  const [loadingOlderMessages, setLoadingOlderMessages] = useState(false);
   const [draftConfigOptions, setDraftConfigOptions] = useState<AcpConfigOption[]>([]);
   const [draftModes, setDraftModes] = useState<AcpModesState | null>(null);
   const [globalPermissions, setGlobalPermissions] = useState<PendingPermission[]>([]);
@@ -263,6 +302,7 @@ export function useAgyWebUI() {
   const activeSessionMetaRef = useRef<{ title: string; cwd: string }>({ title: '', cwd: '' });
   const activeSessionConfigRef = useRef<AcpConfigOption[]>([]);
   const openRequestIdRef = useRef(0);
+  const loadingOlderRef = useRef(false);
   const soundEnabledRef = useRef(soundEnabled);
   const prevRunningRef = useRef(false);
   const statusDefaultsRef = useRef<{ configOptions: AcpConfigOption[]; modes: AcpModesState | null }>({
@@ -276,6 +316,17 @@ export function useAgyWebUI() {
     activeSessionMetaRef.current = snap ? { title: snap.title, cwd: snap.cwd } : { title: '', cwd: '' };
     activeSessionConfigRef.current = snap?.configOptions || [];
     setActiveSession(snap);
+  }, []);
+
+  const syncPendingFromSnapshot = useCallback((snap: SessionSnapshot) => {
+    setGlobalPermissions((prev) => {
+      const others = prev.filter((p) => p.sessionId !== snap.sessionId);
+      return [...others, ...snap.pendingPermissions];
+    });
+    setGlobalElicitations((prev) => {
+      const others = prev.filter((e) => e.sessionId !== snap.sessionId);
+      return [...others, ...(snap.pendingElicitations || [])];
+    });
   }, []);
 
   useEffect(() => {
@@ -322,10 +373,10 @@ export function useAgyWebUI() {
   }, []);
 
   const refreshSessions = useCallback(
-    async (workspace?: string, all = showAllWorkspacesSessions) => {
+    async (workspace?: string, all = showAllWorkspacesSessions, force = false) => {
       setSessionsLoading(true);
       try {
-        const res = await api.listSessions(all ? undefined : workspace);
+        const res = await api.listSessions(all ? undefined : workspace, force);
         setSessions(res.sessions);
         const currentId = activeSessionIdRef.current;
         if (currentId) {
@@ -391,13 +442,25 @@ export function useAgyWebUI() {
       const reqId = ++openRequestIdRef.current;
       setSessionLoading(true);
       try {
-        const snap = await api.loadSession(hashSid, undefined, false, readSessionConfigPrefs(hashSid));
+        const snap = await api.loadSession(
+          hashSid,
+          undefined,
+          false,
+          readSessionConfigPrefs(hashSid),
+          getAdaptiveMessageLimit()
+        );
         if (openRequestIdRef.current !== reqId) return;
         setActiveSessionSync(snap);
+        syncPendingFromSnapshot(snap);
         prevRunningRef.current = snap.isRunning;
         const workspaceChanged = Boolean(snap.cwd && snap.cwd !== defaultWs);
         if (snap.cwd) setSelectedWorkspace(snap.cwd);
-        wsRef.current?.send({ type: 'subscribe', sessionId: snap.sessionId, skipSnapshot: true });
+        wsRef.current?.send({
+          type: 'subscribe',
+          sessionId: snap.sessionId,
+          skipSnapshot: true,
+          messageLimit: getAdaptiveMessageLimit(),
+        });
         if (!workspaceChanged) {
           void refreshGitStatus(snap.cwd);
         }
@@ -411,7 +474,7 @@ export function useAgyWebUI() {
         }
       }
     }
-  }, [refreshGitStatus, setActiveSessionSync]);
+  }, [refreshGitStatus, setActiveSessionSync, syncPendingFromSnapshot]);
 
   // Initial auth check
   useEffect(() => {
@@ -447,11 +510,45 @@ export function useAgyWebUI() {
           if (msg.error) showError(msg.error);
           break;
         case 'quota_updated':
-          setUsage(msg.usage);
+          setUsage((curr) => pickNewerUsage(curr, msg.usage));
           break;
+        case 'pending_sync': {
+          setGlobalPermissions(msg.permissions);
+          setGlobalElicitations(msg.elicitations);
+          const permBySession = new Map<string, number>();
+          for (const p of msg.permissions) {
+            permBySession.set(p.sessionId, (permBySession.get(p.sessionId) || 0) + 1);
+          }
+          const elicitBySession = new Map<string, number>();
+          for (const e of msg.elicitations) {
+            elicitBySession.set(e.sessionId, (elicitBySession.get(e.sessionId) || 0) + 1);
+          }
+          setSessions((prev) =>
+            prev.map((s) => ({
+              ...s,
+              pendingPermissionCount: permBySession.get(s.sessionId) || 0,
+              pendingElicitationCount: elicitBySession.get(s.sessionId) || 0,
+            }))
+          );
+          setActiveSession((prev) => {
+            if (!prev) return prev;
+            return {
+              ...prev,
+              pendingPermissions: msg.permissions.filter((p) => p.sessionId === prev.sessionId),
+              pendingElicitations: msg.elicitations.filter((e) => e.sessionId === prev.sessionId),
+            };
+          });
+          break;
+        }
         case 'session_snapshot':
           if (msg.snapshot.sessionId === activeSessionIdRef.current) {
-            setActiveSessionSync(msg.snapshot);
+            setActiveSession((prev) => {
+              const merged = mergeSessionSnapshot(prev, msg.snapshot);
+              activeSessionIdRef.current = merged.sessionId;
+              activeSessionMetaRef.current = { title: merged.title, cwd: merged.cwd };
+              activeSessionConfigRef.current = merged.configOptions || [];
+              return merged;
+            });
             prevRunningRef.current = msg.snapshot.isRunning;
             // Reconcile stored per-session prefs with authoritative server snapshot (clears any rejected optimistic write)
             const stored = readSessionConfigPrefs(msg.snapshot.sessionId);
@@ -486,14 +583,7 @@ export function useAgyWebUI() {
                 : s
             )
           );
-          setGlobalPermissions((prev) => {
-            const others = prev.filter((p) => p.sessionId !== msg.snapshot.sessionId);
-            return [...others, ...msg.snapshot.pendingPermissions];
-          });
-          setGlobalElicitations((prev) => {
-            const others = prev.filter((e) => e.sessionId !== msg.snapshot.sessionId);
-            return [...others, ...(msg.snapshot.pendingElicitations || [])];
-          });
+          syncPendingFromSnapshot(msg.snapshot);
           break;
         case 'session_delta': {
           const isCurrent = msg.sessionId === activeSessionIdRef.current;
@@ -641,6 +731,7 @@ export function useAgyWebUI() {
           client.send({
             type: 'subscribe',
             sessionId: activeSessionIdRef.current,
+            messageLimit: getAdaptiveMessageLimit(),
             preferredConfig: readSessionConfigPrefs(activeSessionIdRef.current),
           });
         }
@@ -660,12 +751,16 @@ export function useAgyWebUI() {
     wsRef.current = client;
     client.connect();
 
-    // Also re-sync snapshot immediately when mobile tab returns to foreground
+    // Also re-sync snapshot & cached quota immediately when mobile/desktop tab returns to foreground
     const onVisibility = () => {
-      if (!document.hidden && activeSessionIdRef.current) {
+      if (document.hidden) return;
+      client.probeOrReconnect();
+      client.send({ type: 'sync_quota' });
+      if (activeSessionIdRef.current) {
         client.send({
           type: 'subscribe',
           sessionId: activeSessionIdRef.current,
+          messageLimit: getAdaptiveMessageLimit(),
           preferredConfig: readSessionConfigPrefs(activeSessionIdRef.current),
         });
       }
@@ -677,7 +772,7 @@ export function useAgyWebUI() {
       client.disconnect();
       wsRef.current = null;
     };
-  }, [authenticated, refreshBootstrap, refreshGitStatus, setActiveSessionSync, showError]);
+  }, [authenticated, refreshBootstrap, refreshGitStatus, setActiveSessionSync, showError, syncPendingFromSnapshot]);
 
   // Reload sessions + git status whenever workspace or filter changes
   useEffect(() => {
@@ -698,6 +793,8 @@ export function useAgyWebUI() {
 
   const logout = useCallback(async () => {
     openRequestIdRef.current += 1;
+    loadingOlderRef.current = false;
+    setLoadingOlderMessages(false);
     try {
       await api.logout();
     } catch {
@@ -727,6 +824,8 @@ export function useAgyWebUI() {
    */
   const startDraftSession = useCallback(() => {
     openRequestIdRef.current += 1;
+    loadingOlderRef.current = false;
+    setLoadingOlderMessages(false);
     const prevId = activeSessionIdRef.current;
     if (prevId) {
       wsRef.current?.send({ type: 'unsubscribe', sessionId: prevId });
@@ -746,23 +845,45 @@ export function useAgyWebUI() {
 
   const openSession = useCallback(
     async (sessionId: string, cwd?: string, forceReload = false) => {
+      if (!forceReload && activeSessionIdRef.current === sessionId) {
+        openRequestIdRef.current += 1;
+        setSessionLoading(false);
+        if (window.location.hash !== `#s=${sessionId}`) {
+          writeSessionIdToHash(sessionId);
+        }
+        return;
+      }
       const reqId = ++openRequestIdRef.current;
+      loadingOlderRef.current = false;
+      setLoadingOlderMessages(false);
       setSessionLoading(true);
       try {
         const prevId = activeSessionIdRef.current;
         if (prevId && prevId !== sessionId) {
           wsRef.current?.send({ type: 'unsubscribe', sessionId: prevId });
         }
-        const snap = await api.loadSession(sessionId, cwd, forceReload, readSessionConfigPrefs(sessionId));
+        const snap = await api.loadSession(
+          sessionId,
+          cwd,
+          forceReload,
+          readSessionConfigPrefs(sessionId),
+          getAdaptiveMessageLimit()
+        );
         if (openRequestIdRef.current !== reqId) return;
         setActiveSessionSync(snap);
+        syncPendingFromSnapshot(snap);
         prevRunningRef.current = snap.isRunning;
         writeSessionIdToHash(snap.sessionId);
         const workspaceChanged = Boolean(snap.cwd && snap.cwd !== selectedWorkspace);
         if (workspaceChanged) {
           setSelectedWorkspace(snap.cwd);
         }
-        wsRef.current?.send({ type: 'subscribe', sessionId: snap.sessionId, skipSnapshot: true });
+        wsRef.current?.send({
+          type: 'subscribe',
+          sessionId: snap.sessionId,
+          skipSnapshot: true,
+          messageLimit: getAdaptiveMessageLimit(),
+        });
         if (!workspaceChanged) {
           void refreshGitStatus(snap.cwd);
         }
@@ -776,7 +897,7 @@ export function useAgyWebUI() {
         }
       }
     },
-    [selectedWorkspace, refreshGitStatus, setActiveSessionSync, showError]
+    [selectedWorkspace, refreshGitStatus, setActiveSessionSync, showError, syncPendingFromSnapshot]
   );
 
   /**
@@ -789,11 +910,64 @@ export function useAgyWebUI() {
     await openSession(sid, activeSessionMetaRef.current.cwd || undefined, true);
   }, [openSession]);
 
+  const loadOlderMessages = useCallback(async (): Promise<boolean> => {
+    if (loadingOlderRef.current) return false;
+    const current = activeSession;
+    if (!current || !current.hasMoreMessages || current.messages.length === 0) return false;
+
+    const targetSessionId = current.sessionId;
+    const oldestId = current.messages[0].id;
+    loadingOlderRef.current = true;
+    setLoadingOlderMessages(true);
+    try {
+      const page = await api.getOlderMessages(targetSessionId, oldestId, 10, current.cwd);
+      if (activeSessionIdRef.current !== targetSessionId) return false;
+      if (page.cursorExpired) {
+        // Server restarted or reloaded session with fresh message IDs: refresh snapshot to restore a valid cursor
+        const fresh = await api.loadSession(
+          targetSessionId,
+          current.cwd,
+          false,
+          readSessionConfigPrefs(targetSessionId),
+          getAdaptiveMessageLimit()
+        );
+        if (activeSessionIdRef.current !== targetSessionId) return false;
+        setActiveSessionSync(fresh);
+        syncPendingFromSnapshot(fresh);
+        prevRunningRef.current = fresh.isRunning;
+        return true;
+      }
+      setActiveSession((prev) => {
+        if (!prev || prev.sessionId !== targetSessionId) return prev;
+        const existingIds = new Set(prev.messages.map((m) => m.id));
+        const uniqueOlder = page.messages.filter((m) => !existingIds.has(m.id));
+        const nextMessages = [...uniqueOlder, ...prev.messages];
+        return {
+          ...prev,
+          messages: nextMessages,
+          totalMessages: Math.max(page.totalMessages, nextMessages.length),
+          hasMoreMessages: page.hasMoreMessages && uniqueOlder.length > 0,
+        };
+      });
+      return true;
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        setAuthenticated(false);
+      } else if (activeSessionIdRef.current === targetSessionId) {
+        showError(err instanceof Error ? err.message : String(err));
+      }
+      return false;
+    } finally {
+      loadingOlderRef.current = false;
+      setLoadingOlderMessages(false);
+    }
+  }, [activeSession, setActiveSessionSync, showError, syncPendingFromSnapshot]);
+
   const sendPrompt = useCallback(
-    async (text: string, images: ImageAttachment[] = []): Promise<boolean> => {
+    async (text: string, files: File[] = []): Promise<boolean> => {
       const trimmed = text.trim();
       // Intercept WebUI bridged slash commands directly
-      if (trimmed.startsWith('/') && images.length === 0) {
+      if (trimmed.startsWith('/') && files.length === 0) {
         const firstToken = trimmed.split(/\s+/)[0].slice(1).toLowerCase();
         const modalMap: Record<string, InfoModalTab> = {
           usage: 'usage',
@@ -815,24 +989,49 @@ export function useAgyWebUI() {
         }
       }
 
-      let sid = activeSessionIdRef.current;
+      // Snapshot target session & draft context BEFORE async uploads so switching sessions mid-upload never misdelivers
+      const initialSessionId = activeSessionIdRef.current;
+      const initialCwd = activeSessionMetaRef.current.cwd || selectedWorkspace || undefined;
+      const initialWorkspace = selectedWorkspace;
+      const initialOpenReqId = openRequestIdRef.current;
+      const initialDraftModel = draftConfigOptions.find((o) => o.id === 'model' || o.category === 'model')?.currentValue;
+      const initialDraftThought = draftConfigOptions.find(
+        (o) => o.id === 'thought_level' || o.category === 'thought_level'
+      )?.currentValue;
+      const initialDraftMode = draftModes?.currentModeId;
+      const initialDraftOverrides = { ...draftOverridesRef.current };
+
+      let attachmentIds: string[] = [];
+      if (files.length > 0) {
+        try {
+          const uploaded = await Promise.all(files.map((f) => api.uploadAttachment(f)));
+          attachmentIds = uploaded.map((u) => u.attachmentId);
+        } catch (err) {
+          if (err instanceof ApiError && err.status === 401) {
+            setAuthenticated(false);
+            showError('登录会话已过期，请重新登录后重发（内容已保留）');
+          } else {
+            showError(err instanceof Error ? err.message : '附件上传失败');
+          }
+          return false;
+        }
+      }
+
+      let sid = initialSessionId;
+      let targetCwd = initialCwd;
       if (!sid) {
-        if (!selectedWorkspace) {
+        if (!initialWorkspace) {
           showError('请先选择一个工作空间');
           return false;
         }
-        const modelOpt = draftConfigOptions.find((o) => o.id === 'model' || o.category === 'model');
-        const thoughtOpt = draftConfigOptions.find(
-          (o) => o.id === 'thought_level' || o.category === 'thought_level'
-        );
         try {
-          const snap = await api.createSession(selectedWorkspace, {
-            model: modelOpt?.currentValue,
-            thoughtLevel: thoughtOpt?.currentValue,
-            mode: draftModes?.currentModeId,
+          const snap = await api.createSession(initialWorkspace, {
+            model: initialDraftModel,
+            thoughtLevel: initialDraftThought,
+            mode: initialDraftMode,
           });
-          if (draftOverridesRef.current.model || draftOverridesRef.current.thoughtLevel) {
-            writeSessionConfigPrefs(snap.sessionId, draftOverridesRef.current);
+          if (initialDraftOverrides.model || initialDraftOverrides.thoughtLevel) {
+            writeSessionConfigPrefs(snap.sessionId, initialDraftOverrides);
           }
           draftOverridesRef.current = {};
           if (statusDefaultsRef.current.configOptions.length > 0) {
@@ -841,26 +1040,98 @@ export function useAgyWebUI() {
           if (statusDefaultsRef.current.modes) {
             setDraftModes(statusDefaultsRef.current.modes);
           }
-          setActiveSessionSync(snap);
-          writeSessionIdToHash(snap.sessionId);
           sid = snap.sessionId;
-          wsRef.current?.send({ type: 'subscribe', sessionId: sid, skipSnapshot: true });
-          void refreshSessions(selectedWorkspace, showAllWorkspacesSessions);
+          targetCwd = snap.cwd || initialWorkspace;
+          // Only take over active view if the user stayed on the draft screen while session was created
+          if (openRequestIdRef.current === initialOpenReqId && !activeSessionIdRef.current) {
+            setActiveSessionSync(snap);
+            writeSessionIdToHash(snap.sessionId);
+            wsRef.current?.send({
+              type: 'subscribe',
+              sessionId: sid,
+              skipSnapshot: true,
+              messageLimit: getAdaptiveMessageLimit(),
+            });
+          }
+          void refreshSessions(initialWorkspace, showAllWorkspacesSessions);
         } catch (err) {
-          showError(err instanceof Error ? err.message : String(err));
+          if (err instanceof ApiError && err.status === 401) {
+            setAuthenticated(false);
+            showError('登录会话已过期，请重新登录后重发（内容已保留）');
+          } else {
+            showError(err instanceof Error ? err.message : String(err));
+          }
           return false;
         }
       }
 
-      const sent = wsRef.current?.send({ type: 'prompt', sessionId: sid, text, images });
-      if (!sent) {
-        showError('WebSocket 尚未连接，正在重连，请稍后再试');
+      const preferredConfig = readSessionConfigPrefs(sid);
+      let ack: { ok: true; message: ChatMessage; reloaded?: boolean };
+      try {
+        ack = await api.sendPrompt(sid, {
+          text,
+          attachmentIds,
+          cwd: targetCwd,
+          preferredConfig:
+            preferredConfig.model || preferredConfig.thoughtLevel ? preferredConfig : undefined,
+        });
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401) {
+          setAuthenticated(false);
+          showError('登录会话已过期，请重新登录后重发（内容已保留）');
+        } else if (err instanceof ApiError) {
+          showError(err.message);
+        } else {
+          const msg = err instanceof Error ? err.message : '';
+          showError(
+            msg.includes('发送超时')
+              ? msg
+              : '网络连接异常，消息未送达（内容已保留，请检查网络后重试）'
+          );
+        }
         return false;
       }
+
+      const acceptedMessage = ack.message;
+      // Immediately reflect server-accepted message (deduped by message.id against WS message_append)
+      if (activeSessionIdRef.current === sid) {
+        prevRunningRef.current = true;
+        setActiveSession((prev) => {
+          if (!prev || prev.sessionId !== sid) return prev;
+          const withMsg = applyDeltaToSnapshot(prev, {
+            kind: 'message_append',
+            message: acceptedMessage,
+          });
+          return applyDeltaToSnapshot(withMsg, {
+            kind: 'running_state',
+            isRunning: true,
+            lastError: null,
+          });
+        });
+        // Guarantee WS subscription exists (critical when server auto-loaded an evicted/restarted session)
+        wsRef.current?.send({
+          type: 'subscribe',
+          sessionId: sid,
+          skipSnapshot: !ack.reloaded,
+          messageLimit: getAdaptiveMessageLimit(),
+          preferredConfig:
+            preferredConfig.model || preferredConfig.thoughtLevel ? preferredConfig : undefined,
+        });
+      }
+      setSessions((prev) =>
+        prev.map((s) => (s.sessionId === sid ? { ...s, isRunning: true } : s))
+      );
+      // Probe or immediately reconnect WS so streaming deltas arrive promptly
+      wsRef.current?.probeOrReconnect();
+
       // Pin the session's active model & thought_level on first sent prompt so future settings.json
       // default changes don't retroactively overwrite a session you already conversed in.
       const existingSaved = readSessionConfigPrefs(sid);
-      if ((!existingSaved.model || !existingSaved.thoughtLevel) && activeSessionConfigRef.current.length > 0) {
+      if (
+        activeSessionIdRef.current === sid &&
+        (!existingSaved.model || !existingSaved.thoughtLevel) &&
+        activeSessionConfigRef.current.length > 0
+      ) {
         const m = activeSessionConfigRef.current.find((o) => o.id === 'model' || o.category === 'model')?.currentValue;
         const t = activeSessionConfigRef.current.find(
           (o) => o.id === 'thought_level' || o.category === 'thought_level'
@@ -888,8 +1159,21 @@ export function useAgyWebUI() {
   const cancelTurn = useCallback(() => {
     const sid = activeSessionIdRef.current;
     if (!sid) return;
-    wsRef.current?.send({ type: 'cancel', sessionId: sid });
-  }, []);
+    void api
+      .cancelTurn(sid)
+      .then(() => {
+        wsRef.current?.probeOrReconnect();
+      })
+      .catch((err) => {
+        wsRef.current?.probeOrReconnect();
+        if (err instanceof ApiError && err.status === 401) {
+          setAuthenticated(false);
+          showError('登录会话已过期，请重新登录');
+        } else {
+          showError(err instanceof Error ? err.message : '中断请求发送失败，请重试');
+        }
+      });
+  }, [showError]);
 
   const setConfigOption = useCallback(
     (configId: string, value: string) => {
@@ -952,15 +1236,28 @@ export function useAgyWebUI() {
 
   const respondPermission = useCallback(
     (sessionId: string, requestId: string, outcome: 'selected' | 'cancelled', optionId?: string) => {
-      wsRef.current?.send({
-        type: 'permission_response',
-        sessionId,
-        requestId,
-        outcome,
-        optionId,
-      });
+      void api
+        .respondPermission(sessionId, requestId, outcome, optionId)
+        .then(() => {
+          setGlobalPermissions((prev) => prev.filter((p) => p.requestId !== requestId));
+          setActiveSession((prev) =>
+            prev && prev.sessionId === sessionId
+              ? { ...prev, pendingPermissions: prev.pendingPermissions.filter((p) => p.requestId !== requestId) }
+              : prev
+          );
+          wsRef.current?.probeOrReconnect();
+        })
+        .catch((err) => {
+          wsRef.current?.probeOrReconnect();
+          if (err instanceof ApiError && err.status === 401) {
+            setAuthenticated(false);
+            showError('登录会话已过期，请重新登录');
+          } else {
+            showError(err instanceof Error ? err.message : '权限响应发送失败，请重试');
+          }
+        });
     },
-    []
+    [showError]
   );
 
   const respondElicitation = useCallback(
@@ -970,15 +1267,31 @@ export function useAgyWebUI() {
       action: 'accept' | 'decline' | 'cancel',
       content?: Record<string, unknown>
     ) => {
-      wsRef.current?.send({
-        type: 'elicitation_response',
-        sessionId,
-        requestId,
-        action,
-        content,
-      });
+      void api
+        .respondElicitation(sessionId, requestId, action, content)
+        .then(() => {
+          setGlobalElicitations((prev) => prev.filter((e) => e.requestId !== requestId));
+          setActiveSession((prev) =>
+            prev && prev.sessionId === sessionId
+              ? {
+                  ...prev,
+                  pendingElicitations: (prev.pendingElicitations || []).filter((e) => e.requestId !== requestId),
+                }
+              : prev
+          );
+          wsRef.current?.probeOrReconnect();
+        })
+        .catch((err) => {
+          wsRef.current?.probeOrReconnect();
+          if (err instanceof ApiError && err.status === 401) {
+            setAuthenticated(false);
+            showError('登录会话已过期，请重新登录');
+          } else {
+            showError(err instanceof Error ? err.message : '回答提交失败，请重试');
+          }
+        });
     },
-    []
+    [showError]
   );
 
   return {
@@ -999,6 +1312,8 @@ export function useAgyWebUI() {
     refreshSessions,
     activeSession,
     sessionLoading,
+    loadingOlderMessages,
+    loadOlderMessages,
     draftConfigOptions,
     draftModes,
     draftCommands: WEBUI_BRIDGED_COMMANDS,

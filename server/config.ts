@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import dotenv from 'dotenv';
 import type { WorkspaceInfo } from '../shared/protocol.js';
+import { parseTrustProxyMode, type TrustProxyMode } from './auth.js';
 
 export interface ServerConfig {
   host: string;
@@ -14,10 +15,16 @@ export interface ServerConfig {
   authTokenWeak: boolean;
   authTokenFile: string;
   allowedOrigins: string[];
+  trustProxy?: TrustProxyMode;
+  authGlobalMaxFailures?: number;
+  authGlobalWindowMs?: number;
+  sessionSizeWaitMs?: number;
+  sessionSizeRefreshWaitMs?: number;
   agyBin: string;
   agySettingsPath: string;
   applyCliPermissions: boolean;
   extraWorkspaces: string[];
+  extraLogDirs?: string[];
   processPerSession: boolean;
   quotaCacheTtlMs: number;
   projectRoot: string;
@@ -127,6 +134,26 @@ export function resolveProjectRoot(startDir: string = import.meta.dirname): stri
   return path.resolve(import.meta.dirname, '..');
 }
 
+const cachedWebuiVersions = new Map<string, string>();
+
+export function readWebuiVersion(projectRoot?: string): string {
+  const root = projectRoot || resolveProjectRoot();
+  const cached = cachedWebuiVersions.get(root);
+  if (cached) return cached;
+  try {
+    const pkgPath = path.join(root, 'package.json');
+    const parsed = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as { version?: unknown };
+    if (typeof parsed.version === 'string' && parsed.version.trim()) {
+      const version = parsed.version.trim();
+      cachedWebuiVersions.set(root, version);
+      return version;
+    }
+  } catch {
+    // Fallback below
+  }
+  return '0.1.0';
+}
+
 function resolveOrCreateAuthToken(projectRoot: string): { token: string; generated: boolean; tokenFile: string } {
   const tokenFile = path.join(projectRoot, '.agy-webui.token');
   const fromEnv = process.env.AUTH_TOKEN?.trim();
@@ -158,6 +185,32 @@ export function loadServerConfig(argv: string[] = process.argv.slice(2)): Server
     .split(',')
     .map((s) => s.trim().replace(/\/+$/, ''))
     .filter(Boolean);
+  const parsedTrustProxy = parseTrustProxyMode(process.env.TRUST_PROXY);
+  if (parsedTrustProxy.invalidRaw) {
+    console.warn(
+      `[config] Unrecognized TRUST_PROXY="${parsedTrustProxy.invalidRaw}"; falling back to "loopback" (valid: off, loopback, cloudflare)`
+    );
+  }
+  const trustProxy = parsedTrustProxy.mode;
+  const rawGlobalMax = Number(process.env.AUTH_GLOBAL_MAX_FAILURES);
+  const authGlobalMaxFailures =
+    Number.isFinite(rawGlobalMax) && rawGlobalMax >= 15 ? Math.floor(rawGlobalMax) : 60;
+  const rawGlobalWinSec = Number(process.env.AUTH_GLOBAL_WINDOW_SEC);
+  const authGlobalWindowMs =
+    (Number.isFinite(rawGlobalWinSec) && rawGlobalWinSec >= 10 ? Math.floor(rawGlobalWinSec) : 60) * 1000;
+  const rawSizeWait = process.env.SESSION_SIZE_WAIT_MS?.trim();
+  const parsedSizeWait = rawSizeWait !== undefined && rawSizeWait !== '' ? Number(rawSizeWait) : Number.NaN;
+  const sessionSizeWaitMs =
+    Number.isFinite(parsedSizeWait) && parsedSizeWait >= 0 && parsedSizeWait <= 8000
+      ? Math.floor(parsedSizeWait)
+      : 500;
+  const rawSizeRefreshWait = process.env.SESSION_SIZE_REFRESH_WAIT_MS?.trim();
+  const parsedSizeRefreshWait =
+    rawSizeRefreshWait !== undefined && rawSizeRefreshWait !== '' ? Number(rawSizeRefreshWait) : Number.NaN;
+  const sessionSizeRefreshWaitMs =
+    Number.isFinite(parsedSizeRefreshWait) && parsedSizeRefreshWait >= 0 && parsedSizeRefreshWait <= 8000
+      ? Math.floor(parsedSizeRefreshWait)
+      : 2000;
   const defaultBin = process.platform === 'win32' ? 'agy.exe' : 'agy';
   const agyBin = process.env.AGY_BIN?.trim() || defaultBin;
   const agySettingsPath =
@@ -166,6 +219,10 @@ export function loadServerConfig(argv: string[] = process.argv.slice(2)): Server
   const rawApplyPerms = (process.env.APPLY_CLI_PERMISSIONS ?? 'true').trim().toLowerCase();
   const applyCliPermissions = rawApplyPerms !== 'false' && rawApplyPerms !== '0';
   const extraWorkspaces = (process.env.EXTRA_WORKSPACES || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const extraLogDirs = (process.env.EXTRA_LOG_DIRS || '')
     .split(',')
     .map((s) => s.trim())
     .filter(Boolean);
@@ -182,10 +239,16 @@ export function loadServerConfig(argv: string[] = process.argv.slice(2)): Server
     authTokenWeak,
     authTokenFile: tokenFile,
     allowedOrigins,
+    trustProxy,
+    authGlobalMaxFailures,
+    authGlobalWindowMs,
+    sessionSizeWaitMs,
+    sessionSizeRefreshWaitMs,
     agyBin,
     agySettingsPath,
     applyCliPermissions,
     extraWorkspaces,
+    extraLogDirs,
     processPerSession,
     quotaCacheTtlMs,
     projectRoot,

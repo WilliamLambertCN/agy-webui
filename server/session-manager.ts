@@ -1,5 +1,9 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import fsp from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
+import readline from 'node:readline';
 import type { WebSocket } from 'ws';
 import {
   WEBUI_BRIDGED_COMMANDS,
@@ -16,11 +20,17 @@ import {
   type PlanEntry,
   type ServerWsMessage,
   type SessionDeltaPatch,
+  type SessionMessagesPage,
   type SessionSnapshot,
   type SessionSummary,
   type ToolCallItem,
 } from '../shared/protocol.js';
 import type { AcpClient, AcpServerRequestEvent } from './acp-client.js';
+import {
+  INLINE_TEXT_MAX_BYTES,
+  type AttachmentStore,
+  type StoredAttachment,
+} from './attachment-store.js';
 import { extractSettingsModelPrefs } from './cli-bridge.js';
 import { normalizeWorkspacePath, readAgySettingsFile, toNativePath } from './config.js';
 import {
@@ -137,7 +147,112 @@ export interface SessionManagerOptions {
   maxIdleSessions?: number;
   agySettingsPath?: string;
   applyCliPermissions?: boolean;
+  attachments?: AttachmentStore;
+  brainRoots?: string[];
   onTurnFinished?: (sessionId: string) => void;
+}
+
+export const DEFAULT_SESSION_PAGE_LIMIT = 10;
+export type AdaptiveViewportProfile = 'mobile' | 'desktop';
+export type SessionMessageLimit = number | 'auto' | 'auto-desktop' | undefined;
+const SESSION_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+const ADAPTIVE_PROFILES: Record<
+  AdaptiveViewportProfile,
+  {
+    minCount: number;
+    maxCount: number;
+    targetScreens: number;
+    charsPerLine: number;
+    lineUnit: number;
+    cardUnit: number;
+    baseUnit: number;
+  }
+> = {
+  mobile: {
+    minCount: 2,
+    maxCount: 10,
+    targetScreens: 1.5,
+    charsPerLine: 36,
+    lineUnit: 0.04,
+    cardUnit: 0.075,
+    baseUnit: 0.1,
+  },
+  desktop: {
+    minCount: 4,
+    maxCount: 16,
+    targetScreens: 1.8,
+    charsPerLine: 84,
+    lineUnit: 0.028,
+    cardUnit: 0.052,
+    baseUnit: 0.07,
+  },
+};
+
+/**
+ * Estimates how many viewport screens a single message occupies when rendered
+ * with tool/thought/attachment cards collapsed by default.
+ */
+export function estimateMessageVisualUnits(
+  msg: ChatMessage,
+  profile: AdaptiveViewportProfile = 'mobile'
+): number {
+  const p = ADAPTIVE_PROFILES[profile];
+  let units = p.baseUnit;
+  for (const block of msg.blocks) {
+    if (block.kind === 'text') {
+      const lines = block.text
+        .split(/\r?\n/)
+        .reduce((sum, line) => sum + Math.max(1, Math.ceil(line.length / p.charsPerLine)), 0);
+      units += Math.min(3, lines * p.lineUnit);
+    } else if (block.kind === 'thought') {
+      units += p.cardUnit * 1.05;
+    } else if (block.kind === 'tool') {
+      units += p.cardUnit;
+    } else if (block.kind === 'image' || block.kind === 'file') {
+      units += p.cardUnit * 1.3;
+    } else if (block.kind === 'plan') {
+      units += p.cardUnit * 1.3 + block.entries.length * p.lineUnit;
+    }
+  }
+  return units;
+}
+
+/**
+ * Selects the minimal trailing message window that comfortably fills at least one screen:
+ * - Uses tighter mobile geometry for `mobile` (`2–10` msgs) and wider/taller geometry for `desktop` (`4–16` msgs)
+ * - Expands backward for short messages until reaching `targetScreens` or `maxCount`
+ * - Avoids starting on an orphaned assistant message by including its immediate preceding user prompt when under cap
+ */
+export function selectAdaptiveTailMessages(
+  messages: ChatMessage[],
+  profile: AdaptiveViewportProfile = 'mobile'
+): ChatMessage[] {
+  const p = ADAPTIVE_PROFILES[profile];
+  if (messages.length <= p.minCount) return messages;
+  let start = messages.length;
+  let units = 0;
+
+  while (start > 0 && messages.length - start < p.maxCount) {
+    const count = messages.length - start;
+    if (count >= p.minCount && units >= p.targetScreens) {
+      break;
+    }
+    start -= 1;
+    units += estimateMessageVisualUnits(messages[start], profile);
+  }
+
+  // Keep Q&A pairs intact when the oldest included message is an assistant reply and room allows
+  if (
+    start > 0 &&
+    messages[start].role === 'assistant' &&
+    messages[start - 1].role === 'user' &&
+    messages.length - start < p.maxCount
+  ) {
+    start -= 1;
+  }
+
+  return messages.slice(start);
 }
 
 export interface PreferredSessionConfig {
@@ -169,7 +284,8 @@ export function mergeSlashCommands(acpCommands: AcpSlashCommand[]): AcpSlashComm
  */
 export function applyAcpSessionUpdate(
   state: ManagedSessionState,
-  update: Record<string, unknown>
+  update: Record<string, unknown>,
+  attachments?: AttachmentStore
 ): SessionDeltaPatch[] {
   const patches: SessionDeltaPatch[] = [];
   const updateType = String(update.sessionUpdate || '');
@@ -178,7 +294,9 @@ export function applyAcpSessionUpdate(
     const last = state.messages[state.messages.length - 1];
     if (last && last.role === role) return last;
     const msg: ChatMessage = {
-      id: `msg_${crypto.randomBytes(6).toString('hex')}`,
+      id: state.isReplaying
+        ? `msg_r_${state.sessionId.slice(0, 8)}_${state.messages.length}`
+        : `msg_${crypto.randomBytes(6).toString('hex')}`,
       role,
       timestamp: new Date().toISOString(),
       blocks: [],
@@ -216,7 +334,15 @@ export function applyAcpSessionUpdate(
   };
 
   if (updateType === 'user_message_chunk') {
-    const content = update.content as { type?: string; text?: string; data?: string; mimeType?: string } | undefined;
+    const content = update.content as
+      | {
+          type?: string;
+          text?: string;
+          data?: string;
+          mimeType?: string;
+          resource?: { uri?: string; mimeType?: string; text?: string; blob?: string };
+        }
+      | undefined;
     if (content?.type === 'text' && typeof content.text === 'string') {
       // Avoid duplicating prompts we already appended locally during a live prompt turn (supports steering queue)
       if (!state.isReplaying && state.pendingLocalPromptTexts.length > 0) {
@@ -233,12 +359,61 @@ export function applyAcpSessionUpdate(
       return patches;
     } else if (content?.type === 'image' && typeof content.data === 'string') {
       const msg = ensureMessage('user');
-      msg.blocks.push({
-        id: `blk_${crypto.randomBytes(5).toString('hex')}`,
-        kind: 'image',
-        mimeType: content.mimeType || 'image/png',
-        data: content.data,
-      });
+      const mimeType = content.mimeType || 'image/png';
+      const stored = attachments?.saveBase64Sync(content.data, undefined, mimeType);
+      if (stored) {
+        msg.blocks.push({
+          id: `blk_${crypto.randomBytes(5).toString('hex')}`,
+          kind: 'image',
+          mimeType: stored.mimeType,
+          attachmentId: stored.attachmentId,
+          name: stored.name,
+          size: stored.size,
+        });
+      } else {
+        msg.blocks.push({
+          id: `blk_${crypto.randomBytes(5).toString('hex')}`,
+          kind: 'image',
+          mimeType,
+          data: content.data,
+        });
+      }
+    } else if (content?.type === 'resource' && content.resource && typeof content.resource === 'object') {
+      if (!state.isReplaying) return patches;
+      const resObj = content.resource;
+      const uriName =
+        typeof resObj.uri === 'string'
+          ? decodeURIComponentSafe(resObj.uri.replace(/\\/g, '/').split('/').pop() || 'attachment.txt')
+          : 'attachment.txt';
+      const resMime = typeof resObj.mimeType === 'string' ? resObj.mimeType : 'text/plain';
+      const stored =
+        typeof resObj.text === 'string'
+          ? attachments?.saveTextSync(resObj.text, uriName, resMime)
+          : typeof resObj.blob === 'string'
+            ? attachments?.saveBase64Sync(resObj.blob, uriName, resMime)
+            : null;
+      const msg = ensureMessage('user');
+      if (stored) {
+        msg.blocks.push({
+          id: `blk_${crypto.randomBytes(5).toString('hex')}`,
+          kind: 'file',
+          attachmentId: stored.attachmentId,
+          name: stored.name,
+          mimeType: stored.mimeType,
+          size: stored.size,
+          isText: stored.isText,
+        });
+      } else {
+        const fallbackSize = typeof resObj.text === 'string' ? Buffer.byteLength(resObj.text, 'utf8') : 0;
+        msg.blocks.push({
+          id: `blk_${crypto.randomBytes(5).toString('hex')}`,
+          kind: 'file',
+          name: uriName,
+          mimeType: resMime,
+          size: fallbackSize,
+          isText: typeof resObj.text === 'string',
+        });
+      }
     }
     return patches;
   }
@@ -404,10 +579,12 @@ export class SessionManager {
   private readonly maxIdleSessions: number;
   private readonly agySettingsPath?: string;
   private readonly applyCliPermissions: boolean;
+  private readonly attachments?: AttachmentStore;
+  private readonly brainRoots: string[];
   private readonly onTurnFinished?: (sessionId: string) => void;
   private readonly sessions = new Map<string, ManagedSessionState>();
   private readonly loadedInCurrentAcp = new Set<string>();
-  private readonly loadingPromises = new Map<string, Promise<SessionSnapshot>>();
+  private readonly loadingPromises = new Map<string, Promise<ManagedSessionState>>();
   private readonly rehydratePromises = new Map<string, Promise<void>>();
   private readonly alignPromises = new Map<string, Promise<void>>();
   private readonly knownTitles = new Map<string, string>();
@@ -416,6 +593,7 @@ export class SessionManager {
   private lastKnownModes: AcpModesState | null = null;
   private inFlightRawList: Promise<Array<{ sessionId?: string; cwd?: string; title?: string; updatedAt?: string }>> | null = null;
   private readonly allSockets = new Set<WebSocket>();
+  private readonly subscriberLimits = new WeakMap<WebSocket, SessionMessageLimit>();
 
   constructor(acp: AcpClient, workspaces: WorkspaceService, options: SessionManagerOptions = {}) {
     this.acp = acp;
@@ -424,6 +602,11 @@ export class SessionManager {
     this.maxIdleSessions = options.maxIdleSessions ?? 15;
     this.agySettingsPath = options.agySettingsPath;
     this.applyCliPermissions = options.applyCliPermissions ?? Boolean(options.agySettingsPath);
+    this.attachments = options.attachments;
+    this.brainRoots = options.brainRoots ?? [
+      path.join(os.homedir(), '.gemini', 'antigravity-cli', 'brain'),
+      path.join(os.homedir(), '.gemini', 'antigravity', 'brain'),
+    ];
     this.onTurnFinished = options.onTurnFinished;
 
     this.acp.on('notification', (evt: { method: string; params: Record<string, unknown> }) => {
@@ -679,11 +862,15 @@ export class SessionManager {
     sessionId: string,
     rawCwd?: string,
     forceReload = false,
-    preferredConfig?: PreferredSessionConfig
+    preferredConfig?: PreferredSessionConfig,
+    messageLimit?: SessionMessageLimit
   ): Promise<SessionSnapshot> {
     // Check single-flight in-flight load FIRST so concurrent callers share the exact same reload/load lifecycle
     const inFlight = this.loadingPromises.get(sessionId);
-    if (inFlight) return inFlight;
+    if (inFlight) {
+      const state = await inFlight;
+      return this.buildSnapshot(state, messageLimit);
+    }
 
     const existing = this.sessions.get(sessionId);
     if (existing && !existing.isReplaying) {
@@ -697,7 +884,7 @@ export class SessionManager {
         if (!existing.isRunning && existing.configOptions.length > 0) {
           await this.alignCachedSessionConfigSerialized(existing, preferredConfig);
         }
-        return this.buildSnapshot(existing);
+        return this.buildSnapshot(existing, messageLimit);
       }
     }
 
@@ -707,7 +894,65 @@ export class SessionManager {
       }
     });
     this.loadingPromises.set(sessionId, task);
-    return task;
+    const loadedState = await task;
+    return this.buildSnapshot(loadedState, messageLimit);
+  }
+
+  async getMessagesBefore(
+    sessionId: string,
+    beforeMessageId: string,
+    limit = DEFAULT_SESSION_PAGE_LIMIT,
+    rawCwd?: string
+  ): Promise<SessionMessagesPage> {
+    if (!this.sessions.has(sessionId)) {
+      await this.loadOrGetSession(sessionId, rawCwd, false);
+    }
+    const state = this.sessions.get(sessionId);
+    if (!state) {
+      throw new Error(`Session not found: ${sessionId}`);
+    }
+    state.lastActiveAt = Date.now();
+    const safeLimit = Math.max(1, Math.min(200, Math.floor(limit || DEFAULT_SESSION_PAGE_LIMIT)));
+    const idx = beforeMessageId ? state.messages.findIndex((m) => m.id === beforeMessageId) : -1;
+    if (idx === -1) {
+      return {
+        messages: [],
+        totalMessages: state.messages.length,
+        hasMoreMessages: state.messages.length > 0,
+        cursorExpired: true,
+      };
+    }
+    if (idx === 0) {
+      return {
+        messages: [],
+        totalMessages: state.messages.length,
+        hasMoreMessages: false,
+      };
+    }
+    const start = Math.max(0, idx - safeLimit);
+    return {
+      messages: state.messages.slice(start, idx).map((m) => cloneMessage(m, true)),
+      totalMessages: state.messages.length,
+      hasMoreMessages: start > 0,
+    };
+  }
+
+  async getToolCallDetail(
+    sessionId: string,
+    toolCallId: string,
+    rawCwd?: string
+  ): Promise<ToolCallItem | null> {
+    if (!toolCallId) return null;
+    if (!this.sessions.has(sessionId)) {
+      await this.loadOrGetSession(sessionId, rawCwd, false);
+    }
+    const state = this.sessions.get(sessionId);
+    if (!state) {
+      throw new Error(`Session not found: ${sessionId}`);
+    }
+    state.lastActiveAt = Date.now();
+    const found = this.findToolCallInState(state, toolCallId);
+    return found ? { ...found } : null;
   }
 
   private async alignCachedSessionConfigSerialized(
@@ -747,7 +992,7 @@ export class SessionManager {
     rawCwd?: string,
     forceReload = false,
     preferredConfig?: PreferredSessionConfig
-  ): Promise<SessionSnapshot> {
+  ): Promise<ManagedSessionState> {
     const previousState = this.sessions.get(sessionId);
     let preservedSubscribers: Set<WebSocket> | undefined;
     let preservedPrefs: PreferredSessionConfig | undefined;
@@ -882,7 +1127,7 @@ export class SessionManager {
     preferredConfig?: PreferredSessionConfig,
     callerTakesPrecedence = false,
     preservedModeId?: string
-  ): Promise<SessionSnapshot> {
+  ): Promise<ManagedSessionState> {
     let resolvedCwd = rawCwd;
     let knownTitle = this.knownTitles.get(sessionId) || '';
     if (!resolvedCwd || !knownTitle) {
@@ -937,7 +1182,10 @@ export class SessionManager {
       this.loadedInCurrentAcp.add(sessionId);
       state.isReplaying = false;
       state.lastActiveAt = Date.now();
-      await this.waitForInitialMeta(state, this.initialMetaWaitMs);
+      await Promise.all([
+        this.waitForInitialMeta(state, this.initialMetaWaitMs),
+        this.hydrateHistoricalUploadedImages(state),
+      ]);
       await this.applyPreferredConfigOptions(state, preferredConfig, callerTakesPrecedence);
       if (
         preservedModeId &&
@@ -950,9 +1198,24 @@ export class SessionManager {
         await this.syncSessionModeFromSettings(state);
       }
       this.evictIdleSessionsIfNeeded(sessionId);
-      const snapshot = this.buildSnapshot(state);
-      this.broadcastSession(state, { type: 'session_snapshot', snapshot });
-      return snapshot;
+      if (state.subscribers.size > 0) {
+        const snapshotCache = new Map<string, string>();
+        for (const ws of state.subscribers) {
+          if (ws.readyState !== ws.OPEN) continue;
+          const limit = this.subscriberLimits.get(ws) ?? 'auto';
+          const cacheKey = limit === undefined ? 'all' : String(limit);
+          let serialized = snapshotCache.get(cacheKey);
+          if (!serialized) {
+            serialized = JSON.stringify({
+              type: 'session_snapshot',
+              snapshot: this.buildSnapshot(state, limit),
+            } satisfies ServerWsMessage);
+            snapshotCache.set(cacheKey, serialized);
+          }
+          ws.send(serialized);
+        }
+      }
+      return state;
     } catch (err) {
       this.sessions.delete(sessionId);
       throw err;
@@ -1011,19 +1274,22 @@ export class SessionManager {
     ws: WebSocket,
     sessionId: string,
     skipSnapshot = false,
-    preferredConfig?: PreferredSessionConfig
+    preferredConfig?: PreferredSessionConfig,
+    messageLimit: SessionMessageLimit = 'auto'
   ): Promise<void> {
     if (ws.readyState !== ws.OPEN) return;
+    const effectiveLimit: SessionMessageLimit = messageLimit === 0 ? undefined : messageLimit;
+    this.subscriberLimits.set(ws, effectiveLimit);
     const state = this.sessions.get(sessionId);
     if (state) {
       state.subscribers.add(ws);
       state.lastActiveAt = Date.now();
       if (!skipSnapshot) {
-        this.sendWs(ws, { type: 'session_snapshot', snapshot: this.buildSnapshot(state) });
+        this.sendWs(ws, { type: 'session_snapshot', snapshot: this.buildSnapshot(state, effectiveLimit) });
       }
       return;
     }
-    const snapshot = await this.loadOrGetSession(sessionId, undefined, false, preferredConfig);
+    const snapshot = await this.loadOrGetSession(sessionId, undefined, false, preferredConfig, effectiveLimit);
     if (ws.readyState !== ws.OPEN) return;
     const loaded = this.sessions.get(sessionId);
     if (loaded) {
@@ -1035,24 +1301,98 @@ export class SessionManager {
     }
   }
 
-  getCachedSnapshot(sessionId: string): SessionSnapshot | null {
+  getCachedSnapshot(sessionId: string, messageLimit: SessionMessageLimit = 'auto'): SessionSnapshot | null {
     const state = this.sessions.get(sessionId);
-    return state ? this.buildSnapshot(state) : null;
+    const effectiveLimit: SessionMessageLimit = messageLimit === 0 ? undefined : messageLimit;
+    return state ? this.buildSnapshot(state, effectiveLimit) : null;
+  }
+
+  /**
+   * Returns all currently pending permission approvals and elicitation forms across all loaded sessions
+   * so freshly refreshed or reconnected clients immediately restore every waiting popup & badge.
+   */
+  getAllPendingInteractions(): {
+    permissions: PendingPermission[];
+    elicitations: PendingElicitation[];
+  } {
+    const permissions: PendingPermission[] = [];
+    const elicitations: PendingElicitation[] = [];
+    for (const s of this.sessions.values()) {
+      for (const entry of s.pendingPermissions.values()) {
+        permissions.push(entry.permission);
+      }
+      for (const entry of s.pendingElicitations.values()) {
+        elicitations.push(entry.elicitation);
+      }
+    }
+    return { permissions, elicitations };
   }
 
   unsubscribe(ws: WebSocket, sessionId: string): void {
     this.sessions.get(sessionId)?.subscribers.delete(ws);
   }
 
-  async sendPrompt(sessionId: string, text: string, images: ImageAttachment[] = []): Promise<void> {
-    const state = this.sessions.get(sessionId);
-    if (!state) {
-      throw new Error(`Session not loaded: ${sessionId}`);
+  async sendPrompt(
+    sessionId: string,
+    text: string,
+    images: ImageAttachment[] = [],
+    attachmentIds: string[] = [],
+    rawCwd?: string,
+    preferredConfig?: PreferredSessionConfig
+  ): Promise<void> {
+    const { completion } = await this.acceptAndStartPrompt(
+      sessionId,
+      text,
+      images,
+      attachmentIds,
+      rawCwd,
+      preferredConfig
+    );
+    await completion;
+  }
+
+  /**
+   * Validates inputs, auto-loads the session if evicted/unloaded, appends the user message,
+   * broadcasts `message_append` + `running_state`, and immediately returns an ACK with the
+   * accepted user message while the long-running ACP `session/prompt` turn runs asynchronously.
+   */
+  async acceptAndStartPrompt(
+    sessionId: string,
+    text: string,
+    images: ImageAttachment[] = [],
+    attachmentIds: string[] = [],
+    rawCwd?: string,
+    preferredConfig?: PreferredSessionConfig
+  ): Promise<{ message: ChatMessage; reloaded: boolean; completion: Promise<void> }> {
+    const trimmed = text.trim();
+    const resolvedAttachments: StoredAttachment[] = [];
+    if (this.attachments && attachmentIds.length > 0) {
+      const seen = new Set<string>();
+      for (const id of attachmentIds) {
+        if (seen.has(id)) continue;
+        seen.add(id);
+        const found = this.attachments.get(id);
+        if (found) resolvedAttachments.push(found);
+      }
     }
 
-    const trimmed = text.trim();
-    if (!trimmed && images.length === 0) {
+    if (!trimmed && images.length === 0 && resolvedAttachments.length === 0) {
+      if (attachmentIds.length > 0) {
+        throw new Error('附件已失效或不可读，请重新上传后再发送');
+      }
       throw new Error('Prompt cannot be empty');
+    }
+
+    // Auto-load session when not yet in memory (e.g. after server restart or idle eviction)
+    let reloaded = false;
+    let state = this.sessions.get(sessionId);
+    if (!state) {
+      reloaded = true;
+      await this.loadOrGetSession(sessionId, rawCwd, false, preferredConfig);
+      state = this.sessions.get(sessionId);
+      if (!state) {
+        throw new Error(`Session not loaded: ${sessionId}`);
+      }
     }
 
     // Auto-rehydrate session in ACP if the child process restarted or recycled
@@ -1070,11 +1410,17 @@ export class SessionManager {
       }
     }
 
-    // Build ACP prompt content blocks
+    // Build ACP prompt content blocks + lightweight lazy-loaded UI blocks
     const promptBlocks: Array<Record<string, unknown>> = [];
+    const uiBlocks: ChatBlock[] = [];
+    const localTextsToSuppress: string[] = [];
+
     if (trimmed) {
       promptBlocks.push({ type: 'text', text: trimmed });
+      uiBlocks.push({ id: `blk_${crypto.randomBytes(5).toString('hex')}`, kind: 'text', text: trimmed });
+      localTextsToSuppress.push(trimmed);
     }
+
     for (const img of images) {
       if (!img.data || !img.mimeType) continue;
       promptBlocks.push({
@@ -1082,39 +1428,98 @@ export class SessionManager {
         data: img.data,
         mimeType: img.mimeType,
       });
+      const stored = this.attachments?.saveBase64Sync(img.data, img.name, img.mimeType);
+      if (stored) {
+        uiBlocks.push({
+          id: `blk_${crypto.randomBytes(5).toString('hex')}`,
+          kind: 'image',
+          mimeType: stored.mimeType,
+          attachmentId: stored.attachmentId,
+          name: stored.name,
+          size: stored.size,
+        });
+      } else {
+        uiBlocks.push({
+          id: `blk_${crypto.randomBytes(5).toString('hex')}`,
+          kind: 'image',
+          mimeType: img.mimeType,
+          data: img.data,
+          name: img.name,
+        });
+      }
     }
 
-    // Optimistically record user message immediately for responsive mobile UX
+    for (const att of resolvedAttachments) {
+      const buf = this.attachments ? await this.attachments.readBuffer(att.attachmentId) : null;
+      if (!buf) continue;
+      if (att.kind === 'image') {
+        promptBlocks.push({
+          type: 'image',
+          data: buf.toString('base64'),
+          mimeType: att.mimeType,
+        });
+        uiBlocks.push({
+          id: `blk_${crypto.randomBytes(5).toString('hex')}`,
+          kind: 'image',
+          mimeType: att.mimeType,
+          attachmentId: att.attachmentId,
+          name: att.name,
+          size: att.size,
+        });
+      } else {
+        if (att.isText && att.size <= INLINE_TEXT_MAX_BYTES) {
+          const fileText = buf.toString('utf8');
+          const fileUri = `file:///${att.diskPath.replace(/\\/g, '/').replace(/^\/+/, '')}`;
+          promptBlocks.push({
+            type: 'resource',
+            resource: {
+              uri: fileUri,
+              mimeType: att.mimeType,
+              text: fileText,
+            },
+          });
+        } else {
+          const refNote = `[用户上传了附件「${att.name}」（${att.mimeType}，${formatAttachmentBytes(att.size)}），已保存至临时路径：${att.diskPath}。如需查看或分析该文件内容，请使用 read_file 或合适工具读取。]`;
+          promptBlocks.push({ type: 'text', text: refNote });
+          localTextsToSuppress.push(refNote);
+        }
+        uiBlocks.push({
+          id: `blk_${crypto.randomBytes(5).toString('hex')}`,
+          kind: 'file',
+          attachmentId: att.attachmentId,
+          name: att.name,
+          mimeType: att.mimeType,
+          size: att.size,
+          isText: att.isText,
+        });
+      }
+    }
+
+    if (promptBlocks.length === 0) {
+      throw new Error('附件已失效或不可读，请重新上传后再发送');
+    }
+
+    // Record user message immediately so HTTP 202 ACK and WS subscribers share the exact message id
     const userMsg: ChatMessage = {
       id: `msg_${crypto.randomBytes(6).toString('hex')}`,
       role: 'user',
       timestamp: new Date().toISOString(),
-      blocks: [
-        ...(trimmed
-          ? [{ id: `blk_${crypto.randomBytes(5).toString('hex')}`, kind: 'text' as const, text: trimmed }]
-          : []),
-        ...images.map((img) => ({
-          id: `blk_${crypto.randomBytes(5).toString('hex')}`,
-          kind: 'image' as const,
-          mimeType: img.mimeType,
-          data: img.data,
-          name: img.name,
-        })),
-      ],
+      blocks: uiBlocks,
     };
     state.messages.push(userMsg);
-    if (trimmed) {
-      state.pendingLocalPromptTexts.push(trimmed);
+    for (const localText of localTextsToSuppress) {
+      state.pendingLocalPromptTexts.push(localText);
     }
     state.lastActiveAt = Date.now();
     state.lastError = null;
     state.activePromptCount += 1;
     state.isRunning = true;
 
+    const acceptedMessage = cloneMessage(userMsg);
     this.broadcastSession(state, {
       type: 'session_delta',
       sessionId,
-      patch: { kind: 'message_append', message: cloneMessage(userMsg) },
+      patch: { kind: 'message_append', message: acceptedMessage },
     });
     this.broadcastSession(state, {
       type: 'session_delta',
@@ -1122,29 +1527,33 @@ export class SessionManager {
       patch: { kind: 'running_state', isRunning: true, lastError: null },
     });
 
-    try {
-      // No timeout: long-running agent tasks can run for tens of minutes
-      await this.acp.request('session/prompt', { sessionId, prompt: promptBlocks }, 0);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      state.lastError = msg;
-      this.broadcastSession(state, { type: 'error', sessionId, message: msg });
-    } finally {
-      state.activePromptCount = Math.max(0, state.activePromptCount - 1);
-      state.isRunning = state.activePromptCount > 0;
-      state.lastActiveAt = Date.now();
-      if (!state.isRunning) {
-        state.pendingLocalPromptTexts.length = 0;
+    const completion = (async () => {
+      try {
+        // No timeout: long-running agent tasks can run for tens of minutes
+        await this.acp.request('session/prompt', { sessionId, prompt: promptBlocks }, 0);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        state.lastError = msg;
+        this.broadcastSession(state, { type: 'error', sessionId, message: msg });
+      } finally {
+        state.activePromptCount = Math.max(0, state.activePromptCount - 1);
+        state.isRunning = state.activePromptCount > 0;
+        state.lastActiveAt = Date.now();
+        if (!state.isRunning) {
+          state.pendingLocalPromptTexts.length = 0;
+        }
+        this.broadcastSession(state, {
+          type: 'session_delta',
+          sessionId,
+          patch: { kind: 'running_state', isRunning: state.isRunning, lastError: state.lastError },
+        });
+        if (!state.isRunning && !state.lastError) {
+          this.onTurnFinished?.(sessionId);
+        }
       }
-      this.broadcastSession(state, {
-        type: 'session_delta',
-        sessionId,
-        patch: { kind: 'running_state', isRunning: state.isRunning, lastError: state.lastError },
-      });
-      if (!state.isRunning && !state.lastError) {
-        this.onTurnFinished?.(sessionId);
-      }
-    }
+    })();
+
+    return { message: acceptedMessage, reloaded, completion };
   }
 
   async cancelTurn(sessionId: string): Promise<void> {
@@ -1424,7 +1833,7 @@ export class SessionManager {
       }
     }
 
-    const patches = applyAcpSessionUpdate(state, updateObj);
+    const patches = applyAcpSessionUpdate(state, updateObj, this.attachments);
     if (state.isReplaying || state.silentRehydrate) return;
 
     for (const patch of patches) {
@@ -1591,6 +2000,118 @@ export class SessionManager {
     await this.setMode(state.sessionId, targetMode).catch(() => {});
   }
 
+  /**
+   * Restores historical uploaded image cards for sessions reloaded via `session/load`.
+   * Official `agy acp` omits image blocks when replaying `user_message_chunk`, while persisting
+   * the user's images under `~/.gemini/antigravity(-cli)/brain/<uuid>/.user_uploaded/` and recording
+   * turn-to-image links in `transcript_full.jsonl` / `transcript.jsonl`.
+   * Images are registered lazily by read-only path reference (zero image bytes read until clicked).
+   */
+  private async hydrateHistoricalUploadedImages(state: ManagedSessionState): Promise<void> {
+    if (!this.attachments || !SESSION_UUID_RE.test(state.sessionId)) return;
+
+    try {
+      for (const brainRoot of this.brainRoots) {
+        const sessionDir = path.join(brainRoot, state.sessionId);
+        const uploadDir = path.join(sessionDir, '.user_uploaded');
+        let realUploadDir: string;
+        try {
+          const st = await fsp.stat(uploadDir);
+          if (!st.isDirectory()) continue;
+          realUploadDir = await fsp.realpath(uploadDir);
+        } catch {
+          continue;
+        }
+
+        const logsDir = path.join(sessionDir, '.system_generated', 'logs');
+        const fullTranscript = path.join(logsDir, 'transcript_full.jsonl');
+        const compactTranscript = path.join(logsDir, 'transcript.jsonl');
+        const transcriptPath = fs.existsSync(fullTranscript)
+          ? fullTranscript
+          : fs.existsSync(compactTranscript)
+            ? compactTranscript
+            : null;
+        if (!transcriptPath) continue;
+
+        const records = await extractTranscriptImageRecords(transcriptPath);
+        if (records.length === 0) continue;
+
+        const userMessages = state.messages.filter((m) => m.role === 'user');
+        if (userMessages.length === 0) return;
+
+        let cursor = 0;
+        for (const rec of records) {
+          const reqNorm = normalizePromptText(rec.requestText);
+          let matchIdx = -1;
+
+          // Pass 1: exact normalized text match from cursor forward (disambiguate duplicate short prompts by closest userTurnIndex)
+          let bestExactDist = Number.POSITIVE_INFINITY;
+          for (let i = cursor; i < userMessages.length; i++) {
+            if (getUserMessageText(userMessages[i]) === reqNorm) {
+              const dist = Math.abs(i - rec.userTurnIndex);
+              if (dist < bestExactDist) {
+                bestExactDist = dist;
+                matchIdx = i;
+              }
+            }
+          }
+
+          // Pass 2: prefix match fallback for long prompts
+          if (matchIdx === -1 && reqNorm.length >= 24) {
+            const reqPrefix = reqNorm.slice(0, 80);
+            for (let i = cursor; i < userMessages.length; i++) {
+              const msgText = getUserMessageText(userMessages[i]);
+              if (msgText.length >= 24 && (msgText.startsWith(reqPrefix) || reqNorm.startsWith(msgText.slice(0, 80)))) {
+                matchIdx = i;
+                break;
+              }
+            }
+          }
+
+          if (matchIdx === -1) continue;
+          cursor = matchIdx + 1;
+          const targetMsg = userMessages[matchIdx];
+
+          for (const rawPath of rec.imagePaths) {
+            try {
+              const nativePath = toNativePath(rawPath);
+              if (!nativePath) continue;
+              const realImg = await fsp.realpath(nativePath);
+              const rel = path.relative(realUploadDir, realImg);
+              if (!rel || rel === '.' || rel.startsWith('..') || path.isAbsolute(rel)) {
+                continue;
+              }
+              const st = await fsp.stat(realImg);
+              if (!st.isFile()) continue;
+
+              const stored = this.attachments.registerReadOnlyImage(realImg, st.size, path.basename(realImg));
+              if (!stored) continue;
+
+              const alreadyAttached = targetMsg.blocks.some(
+                (b) => b.kind === 'image' && b.attachmentId === stored.attachmentId
+              );
+              if (!alreadyAttached) {
+                targetMsg.blocks.push({
+                  id: `blk_${crypto.randomBytes(5).toString('hex')}`,
+                  kind: 'image',
+                  mimeType: stored.mimeType,
+                  attachmentId: stored.attachmentId,
+                  name: stored.name,
+                  size: stored.size,
+                });
+              }
+            } catch {
+              // Skip missing or inaccessible image files gracefully
+            }
+          }
+        }
+        return;
+      }
+    } catch {
+      // Never fail session load due to optional historical image hydration
+    }
+  }
+
   private async waitForInitialMeta(state: ManagedSessionState, maxWaitMs: number): Promise<void> {
     const deadline = Date.now() + maxWaitMs;
     while (Date.now() < deadline) {
@@ -1622,7 +2143,19 @@ export class SessionManager {
     };
   }
 
-  private buildSnapshot(state: ManagedSessionState): SessionSnapshot {
+  private buildSnapshot(state: ManagedSessionState, messageLimit?: SessionMessageLimit): SessionSnapshot {
+    const totalMessages = state.messages.length;
+    let sliced: ChatMessage[];
+    if (messageLimit === 'auto') {
+      sliced = selectAdaptiveTailMessages(state.messages, 'mobile');
+    } else if (messageLimit === 'auto-desktop') {
+      sliced = selectAdaptiveTailMessages(state.messages, 'desktop');
+    } else if (typeof messageLimit === 'number' && messageLimit > 0 && totalMessages > messageLimit) {
+      sliced = state.messages.slice(-messageLimit);
+    } else {
+      sliced = state.messages;
+    }
+    const hasMoreMessages = sliced.length < totalMessages;
     return {
       sessionId: state.sessionId,
       cwd: state.cwd,
@@ -1632,7 +2165,9 @@ export class SessionManager {
       configOptions: state.configOptions,
       modes: state.modes,
       availableCommands: mergeSlashCommands(state.acpCommands),
-      messages: state.messages.map(cloneMessage),
+      messages: sliced.map((m) => cloneMessage(m, true)),
+      totalMessages,
+      hasMoreMessages,
       pendingPermissions: Array.from(state.pendingPermissions.values()).map((e) => e.permission),
       pendingElicitations: Array.from(state.pendingElicitations.values()).map((e) => e.elicitation),
       lastError: state.lastError,
@@ -1686,9 +2221,108 @@ function normalizeConfigOptions(raw: unknown): AcpConfigOption[] {
     }));
 }
 
-function cloneMessage(msg: ChatMessage): ChatMessage {
+function cloneMessage(msg: ChatMessage, stripToolDetails = false): ChatMessage {
   return {
     ...msg,
-    blocks: msg.blocks.map((b) => ({ ...b })),
+    blocks: msg.blocks.map((b) => {
+      if (b.kind === 'tool' && stripToolDetails) {
+        const t = b.tool;
+        const hasDetail =
+          t.rawInput !== undefined ||
+          t.rawOutput !== undefined ||
+          (Array.isArray(t.content) && t.content.length > 0) ||
+          (Array.isArray(t.locations) && t.locations.length > 0);
+        return {
+          id: b.id,
+          kind: 'tool',
+          tool: {
+            toolCallId: t.toolCallId,
+            name: t.name,
+            title: t.title,
+            kind: t.kind,
+            status: t.status,
+            ...(hasDetail ? { detailOmitted: true } : {}),
+          },
+        };
+      }
+      return { ...b };
+    }),
   };
+}
+
+function decodeURIComponentSafe(val: string): string {
+  try {
+    return decodeURIComponent(val);
+  } catch {
+    return val;
+  }
+}
+
+function formatAttachmentBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function normalizePromptText(raw: string): string {
+  return raw.replace(/\r\n/g, '\n').trim();
+}
+
+function getUserMessageText(msg: ChatMessage): string {
+  const parts: string[] = [];
+  for (const b of msg.blocks) {
+    if (b.kind === 'text') parts.push(b.text);
+  }
+  return normalizePromptText(parts.join('\n'));
+}
+
+async function extractTranscriptImageRecords(
+  transcriptPath: string
+): Promise<Array<{ requestText: string; imagePaths: string[]; userTurnIndex: number }>> {
+  const out: Array<{ requestText: string; imagePaths: string[]; userTurnIndex: number }> = [];
+  const stream = fs.createReadStream(transcriptPath, { encoding: 'utf8' });
+  const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
+  let seenUserTurns = 0;
+  try {
+    for await (const line of rl) {
+      // Fast substring pre-filter skips 99%+ of non-user lines without JSON.parse
+      if (!line.includes('"USER_INPUT"')) continue;
+      let parsed: { type?: string; content?: string };
+      try {
+        parsed = JSON.parse(line) as { type?: string; content?: string };
+      } catch {
+        continue;
+      }
+      if (parsed.type !== 'USER_INPUT' || typeof parsed.content !== 'string') continue;
+
+      const hasRequestTag = parsed.content.includes('<USER_REQUEST>');
+      const turnIdx = seenUserTurns;
+      if (hasRequestTag) {
+        seenUserTurns += 1;
+      }
+      if (!parsed.content.includes('.user_uploaded')) continue;
+
+      const metaMatch = parsed.content.match(
+        /The user has uploaded \d+ image\(s\):\r?\n([\s\S]*?)(?:\r?\nYou can embed|\r?\n<\/ADDITIONAL_METADATA>|$)/
+      );
+      if (!metaMatch) continue;
+
+      const imagePaths = metaMatch[1]
+        .split(/\r?\n/)
+        .map((s) => s.replace(/^-\s*/, '').trim())
+        .filter((s) => s.length > 0 && s.includes('.user_uploaded'));
+      if (imagePaths.length === 0) continue;
+
+      const reqMatch = parsed.content.match(/<USER_REQUEST>\r?\n([\s\S]*?)\r?\n<\/USER_REQUEST>/);
+      out.push({
+        requestText: reqMatch ? reqMatch[1] : '',
+        imagePaths,
+        userTurnIndex: turnIdx,
+      });
+    }
+  } finally {
+    rl.close();
+    stream.destroy();
+  }
+  return out;
 }

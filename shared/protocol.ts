@@ -32,6 +32,21 @@ export interface FilePreviewRequest {
   cwd?: string;
   startLine?: number;
   endLine?: number;
+  attachmentId?: string;
+  localContent?: {
+    content: string;
+    truncated?: boolean;
+    isMarkdown?: boolean;
+  };
+}
+
+export interface AttachmentMeta {
+  attachmentId: string;
+  kind: 'image' | 'file';
+  name: string;
+  mimeType: string;
+  size: number;
+  isText: boolean;
 }
 
 export interface QuotaBucket {
@@ -66,6 +81,7 @@ export interface UsageSummary {
 }
 
 export interface SystemStatus {
+  webuiVersion?: string;
   agyVersion: string;
   acpServerName: string;
   acpConnected: boolean;
@@ -85,6 +101,7 @@ export interface SessionSummary {
   workspaceName: string;
   title: string;
   updatedAt: string;
+  size?: string;
   isTrustedWorkspace: boolean;
   isRunning?: boolean;
   pendingPermissionCount?: number;
@@ -153,6 +170,7 @@ export interface ToolCallItem {
     content?: { type?: string; text?: string };
   }>;
   locations?: Array<{ path: string; line?: number }>;
+  detailOmitted?: boolean;
 }
 
 export interface PlanEntry {
@@ -164,7 +182,24 @@ export interface PlanEntry {
 export type ChatBlock =
   | { id: string; kind: 'text'; text: string }
   | { id: string; kind: 'thought'; text: string }
-  | { id: string; kind: 'image'; mimeType: string; data: string; name?: string }
+  | {
+      id: string;
+      kind: 'image';
+      mimeType: string;
+      data?: string;
+      attachmentId?: string;
+      name?: string;
+      size?: number;
+    }
+  | {
+      id: string;
+      kind: 'file';
+      attachmentId?: string;
+      name: string;
+      mimeType: string;
+      size: number;
+      isText?: boolean;
+    }
   | { id: string; kind: 'tool'; tool: ToolCallItem }
   | { id: string; kind: 'plan'; entries: PlanEntry[] };
 
@@ -242,9 +277,18 @@ export interface SessionSnapshot {
   modes: AcpModesState | null;
   availableCommands: AcpSlashCommand[];
   messages: ChatMessage[];
+  totalMessages?: number;
+  hasMoreMessages?: boolean;
   pendingPermissions: PendingPermission[];
   pendingElicitations: PendingElicitation[];
   lastError?: string | null;
+}
+
+export interface SessionMessagesPage {
+  messages: ChatMessage[];
+  totalMessages: number;
+  hasMoreMessages: boolean;
+  cursorExpired?: boolean;
 }
 
 export type ClientWsMessage =
@@ -252,10 +296,11 @@ export type ClientWsMessage =
       type: 'subscribe';
       sessionId: string;
       skipSnapshot?: boolean;
+      messageLimit?: number | 'auto' | 'auto-desktop';
       preferredConfig?: { model?: string; thoughtLevel?: string };
     }
   | { type: 'unsubscribe'; sessionId: string }
-  | { type: 'prompt'; sessionId: string; text: string; images?: ImageAttachment[] }
+  | { type: 'prompt'; sessionId: string; text: string; images?: ImageAttachment[]; attachmentIds?: string[] }
   | { type: 'cancel'; sessionId: string }
   | { type: 'set_config'; sessionId: string; configId: string; value: string }
   | { type: 'set_mode'; sessionId: string; modeId: string }
@@ -273,6 +318,7 @@ export type ClientWsMessage =
       action: 'accept' | 'decline' | 'cancel';
       content?: Record<string, unknown>;
     }
+  | { type: 'sync_quota' }
   | { type: 'ping' };
 
 export type ServerWsMessage =
@@ -283,6 +329,7 @@ export type ServerWsMessage =
   | { type: 'permission_resolved'; sessionId: string; requestId: string }
   | { type: 'elicitation_requested'; elicitation: PendingElicitation }
   | { type: 'elicitation_resolved'; sessionId: string; requestId: string }
+  | { type: 'pending_sync'; permissions: PendingPermission[]; elicitations: PendingElicitation[] }
   | { type: 'quota_updated'; usage: UsageSummary }
   | { type: 'acp_status'; connected: boolean; version: string; error?: string }
   | { type: 'error'; sessionId?: string; message: string };

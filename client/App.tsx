@@ -6,12 +6,14 @@ import { Composer } from './components/Composer';
 import { ElicitationBar } from './components/ElicitationBar';
 import { FileViewerDrawer } from './components/FileViewerDrawer';
 import { GitDrawer } from './components/GitDrawer';
+import { ImageLightbox, type ImagePreviewTarget } from './components/ImageLightbox';
 import { InfoModal } from './components/InfoModal';
 import { LoginScreen } from './components/LoginScreen';
 import { PermissionBar } from './components/PermissionBar';
 import { Sidebar } from './components/Sidebar';
 import { TopBar } from './components/TopBar';
 import { useAgyWebUI } from './hooks/useAgyWebUI';
+import { applyDocumentTheme, readStoredDarkTheme } from './lib/theme';
 
 export default function App() {
   const ui = useAgyWebUI();
@@ -20,40 +22,38 @@ export default function App() {
   const [gitDrawerMounted, setGitDrawerMounted] = useState(false);
   const [filePreviewReq, setFilePreviewReq] = useState<FilePreviewRequest | null>(null);
   const [fileDrawerMounted, setFileDrawerMounted] = useState(false);
+  const [previewImage, setPreviewImage] = useState<ImagePreviewTarget | null>(null);
 
   const openFilePreview = React.useCallback((req: FilePreviewRequest) => {
     setFileDrawerMounted(true);
     setFilePreviewReq(req);
   }, []);
-  const [dark, setDark] = useState<boolean>(() => {
-    try {
-      return localStorage.getItem('agy_webui_theme') !== 'light';
-    } catch {
-      return true;
-    }
-  });
+  const closeImagePreview = React.useCallback(() => {
+    setPreviewImage(null);
+  }, []);
+  const [dark, setDark] = useState<boolean>(readStoredDarkTheme);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const composerInputRef = useRef<HTMLTextAreaElement | null>(null);
 
   useEffect(() => {
-    document.documentElement.classList.toggle('dark', dark);
-    try {
-      localStorage.setItem('agy_webui_theme', dark ? 'dark' : 'light');
-    } catch {
-      // ignore
-    }
+    applyDocumentTheme(dark, true);
   }, [dark]);
+
+  const activeSessionTitle = ui.authenticated ? ui.activeSession?.title?.trim() || '' : '';
+  useEffect(() => {
+    document.title = activeSessionTitle ? `${activeSessionTitle} - AGY WebUI` : 'AGY WebUI';
+  }, [activeSessionTitle]);
 
   if (!ui.authChecked) {
     return (
-      <div className="flex h-full w-full items-center justify-center bg-slate-950 text-slate-400">
+      <div className="flex h-full w-full items-center justify-center bg-slate-50 text-slate-400 dark:bg-slate-950">
         <Loader2 className="h-6 w-6 animate-spin text-indigo-500" />
       </div>
     );
   }
 
   if (!ui.authenticated) {
-    return <LoginScreen onLogin={ui.login} />;
+    return <LoginScreen onLogin={ui.login} dark={dark} onToggleDark={() => setDark((v) => !v)} />;
   }
 
   const workspaces = ui.status?.workspaces || [];
@@ -87,6 +87,7 @@ export default function App() {
       <Sidebar
         open={sidebarOpen}
         onClose={() => setSidebarOpen(false)}
+        webuiVersion={ui.status?.webuiVersion}
         agyVersion={ui.status?.agyVersion}
         workspaces={workspaces}
         selectedWorkspace={ui.selectedWorkspace}
@@ -96,7 +97,7 @@ export default function App() {
         sessions={ui.sessions}
         sessionsLoading={ui.sessionsLoading}
         activeSessionId={ui.activeSession?.sessionId || null}
-        onRefreshSessions={() => void ui.refreshSessions(ui.selectedWorkspace, ui.showAllWorkspacesSessions)}
+        onRefreshSessions={() => void ui.refreshSessions(ui.selectedWorkspace, ui.showAllWorkspacesSessions, true)}
         onCreateSession={() => {
           ui.startDraftSession();
           window.setTimeout(() => composerInputRef.current?.focus(), 180);
@@ -157,11 +158,14 @@ export default function App() {
           <ChatArea
             session={ui.activeSession}
             sessionLoading={ui.sessionLoading}
+            loadingOlderMessages={ui.loadingOlderMessages}
             selectedWorkspaceName={selectedWorkspaceName}
             recentSessions={ui.sessions}
             onFocusComposer={handleFocusComposer}
             onOpenSession={(id, cwd) => void ui.openSession(id, cwd)}
+            onLoadOlderMessages={ui.loadOlderMessages}
             onOpenFile={openFilePreview}
+            onPreviewImage={setPreviewImage}
           />
 
           <PermissionBar
@@ -182,7 +186,7 @@ export default function App() {
         <Composer
           cwd={activeCwd}
           isRunning={Boolean(ui.activeSession?.isRunning)}
-          disabled={!ui.wsConnected}
+          disabled={false}
           configOptions={effectiveConfigOptions}
           modes={effectiveModes}
           availableCommands={effectiveCommands}
@@ -191,6 +195,8 @@ export default function App() {
           onSetConfig={ui.setConfigOption}
           onSetMode={ui.setMode}
           onOpenResume={handleOpenResume}
+          onPreviewImage={setPreviewImage}
+          onOpenFile={openFilePreview}
           onError={ui.showError}
           inputRef={composerInputRef}
         />
@@ -226,6 +232,7 @@ export default function App() {
           onRefreshUsage={() => void ui.refreshUsage(true)}
         />
       )}
+      <ImageLightbox image={previewImage} onClose={closeImagePreview} />
     </div>
   );
 }

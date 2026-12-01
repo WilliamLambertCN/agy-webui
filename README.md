@@ -2,7 +2,7 @@
 
 一个可自托管的远程 Web 控制台，基于 Google Antigravity CLI（`agy`）官方公开的 ACP 协议与命令行子命令，让你可以在手机、平板或其他电脑的浏览器中操控本机的 `agy`。
 
-> **合规边界与风险提示**：本项目仅调用官方公开的 **`agy acp`**（Agent Client Protocol 标准 stdio 接口）和官方 CLI 只读查询命令（`agy --version` / `agy models` / `agy agents` / `agy plugin list` / `agy changelog` / `agy -p "/<cmd>" --output-format json`），不读取、不解析、不转发任何 OAuth 凭证，不调用任何未公开内部接口，也不绕过权限审批。本项目仅供**个人私有远程操控本机环境**，请勿对外开放多用户共享、公开暴露端口或用于商业/代调用。对于个人消费级 OAuth 订阅账号，任何通过第三方前端远程驱动本机 CLI 的行为仍可能受厂商政策调整影响；如需官方托管远程控制或完全零政策风险的接口，建议同时关注官方 `agy remote-control` 或改用 `GEMINI_API_KEY` / Vertex AI 计费方案。
+> **合规边界与使用约束**：根据现行 *Google Antigravity Additional Terms of Service*（`https://antigravity.google/terms/`），官方已明确允许通过官方支持接口运行未修改的 Antigravity harness（包括通过 **ACP / Agent Client Protocol** 封装第三方 UI 及以 headless 模式调用 CLI）。本项目严格遵守官方条款：仅调用原版 **`agy acp`** 标准 stdio 接口与官方 CLI 只读查询命令（`agy --version` / `agy models` / `agy conversations list` / `agy agents` / `agy plugin list` / `agy changelog` / `agy -p "/<cmd>" --output-format json`），绝不读取、解析或转发任何 OAuth 凭证，不修改/绕过官方运行时与权限审批，也不存在自定义模型代理循环。请务必将本项目限定为**本人单人私有远程操控本机环境**，严禁多用户共享、汇集（pooling）或转售个人订阅配额，严禁公开暴露未认证端口；如需官方托管方案或企业级 API 计费条款，可同时参考官方 `agy remote-control` 或 `GEMINI_API_KEY` / Vertex AI。
 
 ---
 
@@ -14,8 +14,8 @@
 - **完整指令支持**：
   - `/` 自动补全 ACP 原生指令（`/plan`、`/compact`、`/goal`、`/boost`、`/swarm` 及 Skills 等）与 WebUI 桥接指令（`/resume`、`/usage`、`/credits`、`/config`、`/permissions`、`/skills`、`/agents`、`/plugin`、`/hooks`、`/changelog`、`/help`）；
   - `@` 快速检索当前工作空间文件并插入路径引用；
-  - 支持图片粘贴/手机相册上传、运行中插话纠偏（Steering）和一键中断（Cancel）。
-- **状态监控面板**：展示 `agy` 版本号、当前会话上下文窗口占用（实时 tokens / 1M 进度条）、**Gemini & 3P 模型 5H / 7D 额度与刷新倒计时**、AI Credits 余额、以及当前工作区的 Git 分支与变更 Diff 审查抽屉。
+  - 支持图片与文件附件上传（图片直传视觉模型、中小文本通过 ACP `embeddedContext` 注入、PDF/大文件保存至独立临时目录零污染 Git 工作区；历史附件默认懒加载、预选与历史图片均支持点击灯箱查看原图）、运行中插话纠偏（Steering）和一键中断（Cancel）。
+- **大会话自适应分页与工具懒加载**：首屏按内容长度动态截取最近 2–10 条消息（凑满至少一屏），上滑无感锚定加载更多；折叠态工具调用详情（`rawInput`/`rawOutput`/Diff）默认剥离并在点击展开时按需拉取，大幅压缩移动端流量与首屏渲染开销；实时展示 `agy` 版本号、上下文窗口占用（tokens / 1M 进度条）、**Gemini & 3P 模型 5H / 7D 额度与刷新倒计时**（切标签/重连自动同步缓存额度）、AI Credits 余额、以及当前工作区的 Git 分支与变更 Diff 审查抽屉。
 - **移动端优化与断线恢复**：支持 PWA 添加到手机主屏幕；切后台/锁屏/断网重连后自动恢复当前会话流与待审批权限卡片。
 
 ---
@@ -59,7 +59,7 @@ npm run start:lan  # 等价于 node dist/server/server/index.js --host 0.0.0.0
 **强烈不建议**将本服务通过端口映射直接暴露在公网。推荐以下任意一种私有通道：
 
 1. **Tailscale / ZeroTier（最推荐）**：宿主机和手机/平板安装 Tailscale 登录同一账号，启动时指定 Tailscale IP 或 `npm run start:lan`，手机直接访问 `http://<Tailscale-IP>:3080`。
-2. **Cloudflare Tunnel + Zero Trust**：宿主机保持默认 `127.0.0.1:3080`，通过 `cloudflared` 映射并叠加邮箱/OTP 认证。
+2. **Cloudflare Tunnel**：宿主机保持默认 `127.0.0.1:3080`，通过 `cloudflared` 发布到私有域名（在 `.env` 配置 `TRUST_PROXY=cloudflare` 即可启用 `CF-Connecting-IP` 与 `CF-IPCountry` 日志，按 IPv4 / IPv6 `/64` 独立限流，推荐优先叠加 Cloudflare Access 邮箱 OTP 或免费 WAF + Rate Limiting 规则）。完整配置步骤参见 [docs/CLOUDFLARE_TUNNEL.md](docs/CLOUDFLARE_TUNNEL.md)。
 3. **局域网直连**：手机和电脑连同一 Wi-Fi，运行 `npm run start:lan`，访问启动日志打印的局域网 IP 地址。
 
 **手机端 PWA 安装**：
@@ -78,10 +78,16 @@ npm run start:lan  # 等价于 node dist/server/server/index.js --host 0.0.0.0
 | `PORT` | `3080` | 监听端口 |
 | `AUTH_TOKEN` | 自动生成 | 登录口令；留空自动生成高熵口令并保存到 `.agy-webui.token`（弱口令会打印安全警告） |
 | `ALLOWED_ORIGINS` | 空 | 反向代理场景下额外允许的 WebSocket `Origin` 白名单（逗号分隔）；同 Host 默认放行 |
+| `TRUST_PROXY` | `loopback` | 反代请求头信任模式（`off` / `loopback` / `cloudflare`）；`loopback` 仅认本机回环代理追加的最右端 `X-Forwarded-For`，Cloudflare Tunnel 请显式设为 `cloudflare` 以信任 `CF-Connecting-IP` / `CF-IPCountry` |
+| `AUTH_GLOBAL_MAX_FAILURES` | `60` | 全站认证失败全局限流阈值（最小 `15`，防止多 IP 分布式爆破，不影响已登录 Cookie 会话） |
+| `AUTH_GLOBAL_WINDOW_SEC` | `60` | 全站认证失败限流时间窗口（秒，最小 `10`） |
+| `SESSION_SIZE_WAIT_MS` | `500` | `GET /api/sessions` 冷启动时等待会话磁盘体积查询的最大预算（毫秒，`0`–`8000`；`0` 表示纯非阻塞后台刷新） |
+| `SESSION_SIZE_REFRESH_WAIT_MS` | `2000` | 手动刷新历史会话（`refresh=1`）时等待体积查询的最大预算（毫秒，`0`–`8000`） |
 | `AGY_BIN` | `agy.exe` / `agy` | 若 `agy` 不在 `PATH` 中，可填绝对路径 |
 | `AGY_SETTINGS_PATH` | `~/.gemini/antigravity-cli/settings.json` | Antigravity CLI 配置文件路径 |
 | `APPLY_CLI_PERMISSIONS` | `true` | 是否按 `settings.json` 的 `permissions`（`deny > ask > allow`，异常默认回退人工弹窗）评估 ACP 权限请求；设为 `false` 则全部人工弹窗 |
 | `EXTRA_WORKSPACES` | 空 | 额外允许的工作目录（逗号分隔），追加到 `trustedWorkspaces` |
+| `EXTRA_LOG_DIRS` | 空 | 额外允许只读预览的日志目录（逗号分隔，仅放行 `.log`/`.txt`，不会作为工作空间加载） |
 | `AGY_ACP_PROCESS_PER_SESSION` | `false` | 设为 `true` 时传 `--process-per-session` 给 `agy acp` |
 | `QUOTA_CACHE_TTL_SEC` | `300` | 5H/7D 额度缓存 TTL（秒，默认 300s / 最小 60s；支持手动刷新及对话回合结束缓存过期后按需刷新，无后台定时轮询） |
 | `AGY_PROXY` | 自动检测 | 为 `agy` 子进程指定代理（如 `http://127.0.0.1:7890`）；Windows 未设置 `HTTP_PROXY`/`HTTPS_PROXY` 时会自动读取系统代理，设为 `direct` 可强制直连 |

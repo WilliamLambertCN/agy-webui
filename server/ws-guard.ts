@@ -1,4 +1,5 @@
 import type { ClientWsMessage, ImageAttachment } from '../shared/protocol.js';
+import { isValidAttachmentId } from './attachment-store.js';
 
 /**
  * Validates the WebSocket Upgrade `Origin` header against the target `Host` header
@@ -38,7 +39,7 @@ function isNonEmptyString(val: unknown): val is string {
   return typeof val === 'string' && val.length > 0;
 }
 
-function parseImages(raw: unknown): ImageAttachment[] | null {
+export function parseImages(raw: unknown): ImageAttachment[] | null {
   if (raw === undefined) return [];
   if (!Array.isArray(raw) || raw.length > 10) return null;
   const out: ImageAttachment[] = [];
@@ -53,6 +54,30 @@ function parseImages(raw: unknown): ImageAttachment[] | null {
     });
   }
   return out;
+}
+
+export function parseAttachmentIds(raw: unknown): string[] | null {
+  if (raw === undefined) return [];
+  if (!Array.isArray(raw) || raw.length > 10) return null;
+  const out: string[] = [];
+  for (const item of raw) {
+    if (!isValidAttachmentId(item)) return null;
+    out.push(item);
+  }
+  return out;
+}
+
+export function parsePreferredConfig(
+  raw: unknown
+): { model?: string; thoughtLevel?: string } | null | undefined {
+  if (raw === undefined) return undefined;
+  if (!isPlainObject(raw)) return null;
+  const model =
+    typeof raw.model === 'string' && raw.model.trim() ? raw.model.trim() : undefined;
+  const thoughtLevel =
+    typeof raw.thoughtLevel === 'string' && raw.thoughtLevel.trim() ? raw.thoughtLevel.trim() : undefined;
+  if (!model && !thoughtLevel) return undefined;
+  return { model, thoughtLevel };
 }
 
 /**
@@ -77,30 +102,32 @@ export function parseClientWsMessage(
     case 'ping':
       return { ok: true, msg: { type: 'ping' } };
 
+    case 'sync_quota':
+      return { ok: true, msg: { type: 'sync_quota' } };
+
     case 'subscribe': {
       if (!isNonEmptyString(parsed.sessionId)) {
         return { ok: false, error: 'subscribe requires a non-empty string sessionId' };
       }
-      let preferredConfig: { model?: string; thoughtLevel?: string } | undefined;
-      if (isPlainObject(parsed.preferredConfig)) {
-        const model =
-          typeof parsed.preferredConfig.model === 'string' && parsed.preferredConfig.model.trim()
-            ? parsed.preferredConfig.model.trim()
-            : undefined;
-        const thoughtLevel =
-          typeof parsed.preferredConfig.thoughtLevel === 'string' && parsed.preferredConfig.thoughtLevel.trim()
-            ? parsed.preferredConfig.thoughtLevel.trim()
-            : undefined;
-        if (model || thoughtLevel) {
-          preferredConfig = { model, thoughtLevel };
-        }
+      let messageLimit: number | 'auto' | 'auto-desktop' | undefined;
+      if (parsed.messageLimit === 'auto' || parsed.messageLimit === 'auto-desktop') {
+        messageLimit = parsed.messageLimit;
+      } else if (
+        typeof parsed.messageLimit === 'number' &&
+        Number.isFinite(parsed.messageLimit) &&
+        parsed.messageLimit >= 0
+      ) {
+        messageLimit = Math.min(500, Math.floor(parsed.messageLimit));
       }
+      const parsedPreferred = parsePreferredConfig(parsed.preferredConfig);
+      const preferredConfig = parsedPreferred || undefined;
       return {
         ok: true,
         msg: {
           type: 'subscribe',
           sessionId: parsed.sessionId,
           skipSnapshot: parsed.skipSnapshot === true,
+          messageLimit,
           preferredConfig,
         },
       };
@@ -120,9 +147,13 @@ export function parseClientWsMessage(
       if (images === null) {
         return { ok: false, error: 'prompt images must be an array of valid image attachments' };
       }
+      const attachmentIds = parseAttachmentIds(parsed.attachmentIds);
+      if (attachmentIds === null) {
+        return { ok: false, error: 'prompt attachmentIds must be an array of valid attachment IDs' };
+      }
       return {
         ok: true,
-        msg: { type: 'prompt', sessionId: parsed.sessionId, text: parsed.text, images },
+        msg: { type: 'prompt', sessionId: parsed.sessionId, text: parsed.text, images, attachmentIds },
       };
     }
 

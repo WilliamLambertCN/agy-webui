@@ -3,7 +3,9 @@ import {
   Brain,
   Cpu,
   FileCode2,
-  ImagePlus,
+  FileText,
+  Image as ImageIcon,
+  Paperclip,
   Send,
   ShieldCheck,
   Slash,
@@ -14,10 +16,11 @@ import type {
   AcpConfigOption,
   AcpModesState,
   AcpSlashCommand,
-  ImageAttachment,
+  FilePreviewRequest,
 } from '@shared/protocol';
 import { api } from '../lib/api';
 import { CustomSelect } from './CustomSelect';
+import type { ImagePreviewTarget } from './ImageLightbox';
 
 interface ComposerProps {
   cwd: string;
@@ -26,18 +29,47 @@ interface ComposerProps {
   configOptions: AcpConfigOption[];
   modes: AcpModesState | null;
   availableCommands: AcpSlashCommand[];
-  onSend: (text: string, images: ImageAttachment[]) => Promise<boolean>;
+  onSend: (text: string, files: File[]) => Promise<boolean>;
   onCancel: () => void;
   onSetConfig: (configId: string, value: string) => void;
   onSetMode: (modeId: string) => void;
   onOpenResume: () => void;
+  onPreviewImage: (img: ImagePreviewTarget) => void;
+  onOpenFile: (req: FilePreviewRequest) => void;
   onError?: (msg: string) => void;
   inputRef?: React.RefObject<HTMLTextAreaElement | null>;
 }
 
-const MAX_IMAGES = 4;
-const MAX_SINGLE_IMAGE_BYTES = 10 * 1024 * 1024;
-const MAX_TOTAL_IMAGE_BYTES = 12 * 1024 * 1024;
+interface PendingAttachment {
+  id: string;
+  file: File;
+  kind: 'image' | 'file';
+  previewUrl?: string;
+}
+
+const MAX_ATTACHMENTS = 5;
+const MAX_SINGLE_FILE_BYTES = 15 * 1024 * 1024;
+const MAX_TOTAL_ATTACHMENTS_BYTES = 20 * 1024 * 1024;
+const SAFE_RASTER_IMAGE_MIMES = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+  'image/gif',
+  'image/avif',
+]);
+const SAFE_RASTER_IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif|avif)$/i;
+
+function formatFileSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function triggerViewportResync(): void {
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new Event('agy:resync-viewport'));
+  }
+}
 
 function useIsTouchDevice(): boolean {
   const [isTouch, setIsTouch] = useState<boolean>(() => {
@@ -68,21 +100,71 @@ export function Composer({
   onSetConfig,
   onSetMode,
   onOpenResume,
+  onPreviewImage,
+  onOpenFile,
   onError,
   inputRef,
 }: ComposerProps) {
   const isTouchDevice = useIsTouchDevice();
   const [text, setText] = useState('');
-  const [images, setImages] = useState<ImageAttachment[]>([]);
+  const [attachments, setAttachments] = useState<PendingAttachment[]>([]);
+  const [attachMenuOpen, setAttachMenuOpen] = useState(false);
+  const [dragActive, setDragActive] = useState(false);
   const [sending, setSending] = useState(false);
   const [fileSuggestions, setFileSuggestions] = useState<string[]>([]);
   const [activeMention, setActiveMention] = useState<{ start: number; query: string } | null>(null);
   const [selectedIndex, setSelectedIndex] = useState(0);
   const internalTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const textareaRef = inputRef || internalTextareaRef;
+  const imageInputRef = useRef<HTMLInputElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const pendingImageBytesRef = useRef(0);
-  const pendingImageCountRef = useRef(0);
+  const attachMenuRef = useRef<HTMLDivElement | null>(null);
+  const attachmentsRef = useRef<PendingAttachment[]>([]);
+
+  useEffect(() => {
+    attachmentsRef.current = attachments;
+  }, [attachments]);
+
+  // Revoke any remaining local ObjectURLs on unmount
+  useEffect(() => {
+    return () => {
+      for (const att of attachmentsRef.current) {
+        if (att.previewUrl) URL.revokeObjectURL(att.previewUrl);
+      }
+    };
+  }, []);
+
+  // Re-sync viewport when user cancels the native mobile file/image picker
+  useEffect(() => {
+    const imgInput = imageInputRef.current;
+    const fileInput = fileInputRef.current;
+    const onCancelPicker = () => triggerViewportResync();
+    imgInput?.addEventListener('cancel', onCancelPicker);
+    fileInput?.addEventListener('cancel', onCancelPicker);
+    return () => {
+      imgInput?.removeEventListener('cancel', onCancelPicker);
+      fileInput?.removeEventListener('cancel', onCancelPicker);
+    };
+  }, []);
+
+  // Close attachment picker popover on outside click / Escape
+  useEffect(() => {
+    if (!attachMenuOpen) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (attachMenuRef.current && !attachMenuRef.current.contains(e.target as Node)) {
+        setAttachMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setAttachMenuOpen(false);
+    };
+    document.addEventListener('pointerdown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [attachMenuOpen]);
 
   const modelOpt = configOptions.find((o) => o.id === 'model' || o.category === 'model');
   const thoughtOpt = configOptions.find((o) => o.id === 'thought_level' || o.category === 'thought_level');
@@ -184,20 +266,26 @@ export function Composer({
   const handleSend = async () => {
     if (sending) return;
     const trimmed = text.trim();
-    if (!trimmed && images.length === 0) return;
-    if (trimmed === '/resume') {
+    if (!trimmed && attachments.length === 0) return;
+    if (trimmed === '/resume' && attachments.length === 0) {
       setText('');
       onOpenResume();
       return;
     }
     const payloadText = text;
-    const payloadImages = images;
+    const payloadItems = attachments;
+    const payloadIds = new Set(payloadItems.map((a) => a.id));
+    const payloadFiles = payloadItems.map((a) => a.file);
+    setAttachMenuOpen(false);
     setSending(true);
     try {
-      const ok = await onSend(payloadText, payloadImages);
+      const ok = await onSend(payloadText, payloadFiles);
       if (ok) {
+        for (const item of payloadItems) {
+          if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
+        }
         setText('');
-        setImages([]);
+        setAttachments((prev) => prev.filter((a) => !payloadIds.has(a.id)));
         setActiveMention(null);
       }
     } finally {
@@ -258,70 +346,131 @@ export function Composer({
     }
   };
 
-  const addImageFiles = (files: FileList | File[]) => {
-    const list = Array.from(files).filter((f) => f.type.startsWith('image/'));
+  const addFiles = (files: FileList | File[]) => {
+    if (sending) return;
+    const list = Array.from(files);
     if (list.length === 0) return;
 
-    const currentBytes =
-      images.reduce((acc, img) => acc + Math.ceil((img.data.length * 3) / 4), 0) +
-      pendingImageBytesRef.current;
-    let projectedBytes = currentBytes;
-    let remainingSlots = MAX_IMAGES - images.length - pendingImageCountRef.current;
+    let projectedBytes = attachmentsRef.current.reduce((acc, a) => acc + a.file.size, 0);
+    let remainingSlots = MAX_ATTACHMENTS - attachmentsRef.current.length;
 
     if (remainingSlots <= 0) {
-      onError?.(`单条消息最多附加 ${MAX_IMAGES} 张图片`);
+      onError?.(`单条消息最多附加 ${MAX_ATTACHMENTS} 个附件`);
       return;
     }
 
+    const added: PendingAttachment[] = [];
     for (const file of list) {
       if (remainingSlots <= 0) {
-        onError?.(`超出上限，已仅保留前 ${MAX_IMAGES} 张图片`);
+        onError?.(`超出上限，已仅保留前 ${MAX_ATTACHMENTS} 个附件`);
         break;
       }
-      if (file.size > MAX_SINGLE_IMAGE_BYTES) {
-        onError?.(`图片「${file.name}」超过 10 MB 限制，已跳过`);
+      if (file.size === 0) {
+        onError?.(`文件「${file.name || '未命名'}」为空，已跳过`);
         continue;
       }
-      if (projectedBytes + file.size > MAX_TOTAL_IMAGE_BYTES) {
-        onError?.('图片总大小超过 12 MB 限制，请减少图片或压缩后重试');
+      if (file.size > MAX_SINGLE_FILE_BYTES) {
+        onError?.(`附件「${file.name}」超过 15 MB 限制，已跳过`);
+        continue;
+      }
+      if (projectedBytes + file.size > MAX_TOTAL_ATTACHMENTS_BYTES) {
+        onError?.('附件总大小超过 20 MB 限制，请减少附件或压缩后重试');
         continue;
       }
       projectedBytes += file.size;
       remainingSlots -= 1;
-      pendingImageBytesRef.current += file.size;
-      pendingImageCountRef.current += 1;
+      const rawMime = (file.type || '').split(';')[0].trim().toLowerCase();
+      const mimeLower = rawMime === 'image/jpg' ? 'image/jpeg' : rawMime;
+      const isRasterImage =
+        SAFE_RASTER_IMAGE_MIMES.has(mimeLower) ||
+        ((!mimeLower || mimeLower === 'application/octet-stream') &&
+          SAFE_RASTER_IMAGE_EXT_RE.test(file.name || ''));
+      added.push({
+        id: `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+        file,
+        kind: isRasterImage ? 'image' : 'file',
+        previewUrl: isRasterImage ? URL.createObjectURL(file) : undefined,
+      });
+    }
 
-      const reader = new FileReader();
-      const releasePending = () => {
-        pendingImageBytesRef.current = Math.max(0, pendingImageBytesRef.current - file.size);
-        pendingImageCountRef.current = Math.max(0, pendingImageCountRef.current - 1);
-      };
-      reader.onload = () => {
-        releasePending();
-        const result = String(reader.result || '');
-        const comma = result.indexOf(',');
-        if (comma < 0) return;
-        const base64 = result.slice(comma + 1);
-        setImages((prev) =>
-          prev.length >= MAX_IMAGES
-            ? prev
-            : [...prev, { name: file.name, mimeType: file.type, data: base64 }]
-        );
-      };
-      reader.onerror = releasePending;
-      reader.onabort = releasePending;
-      reader.readAsDataURL(file);
+    if (added.length > 0) {
+      setAttachments((prev) => [...prev, ...added]);
+    }
+  };
+
+  const removeAttachment = (id: string) => {
+    if (sending) return;
+    setAttachments((prev) => {
+      const target = prev.find((a) => a.id === id);
+      if (target?.previewUrl) URL.revokeObjectURL(target.previewUrl);
+      return prev.filter((a) => a.id !== id);
+    });
+  };
+
+  const openPicker = (ref: React.RefObject<HTMLInputElement | null>) => {
+    if (sending) return;
+    setAttachMenuOpen(false);
+    if (isTouchDevice) {
+      // Blur textarea cleanly BEFORE launching native mobile picker so returning on Cancel never traps --app-height
+      textareaRef.current?.blur();
+    }
+    ref.current?.click();
+  };
+
+  const previewPendingFile = async (file: File) => {
+    const maxPreviewBytes = 512 * 1024;
+    try {
+      const slice = file.slice(0, maxPreviewBytes);
+      const buf = new Uint8Array(await slice.arrayBuffer());
+      const sampleLen = Math.min(buf.length, 8192);
+      for (let i = 0; i < sampleLen; i++) {
+        if (buf[i] === 0) {
+          onError?.(`「${file.name}」为二进制文件，发送后可由 Agent 读取分析`);
+          return;
+        }
+      }
+      const content = new TextDecoder('utf-8', { fatal: false }).decode(buf);
+      onOpenFile({
+        path: file.name,
+        localContent: {
+          content,
+          truncated: file.size > maxPreviewBytes,
+          isMarkdown: /\.(md|markdown|mdx)$/i.test(file.name),
+        },
+      });
+    } catch {
+      onError?.(`无法预览文件「${file.name}」`);
     }
   };
 
   const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
     const items = e.clipboardData?.files;
     if (items && items.length > 0) {
-      const imageFiles = Array.from(items).filter((f) => f.type.startsWith('image/'));
-      if (imageFiles.length > 0) {
-        e.preventDefault();
-        addImageFiles(imageFiles);
-      }
+      e.preventDefault();
+      if (!sending) addFiles(items);
+    }
+  };
+
+  const handleDragOver = (e: React.DragEvent<HTMLDivElement>) => {
+    if (sending) return;
+    if (e.dataTransfer?.types?.includes('Files')) {
+      e.preventDefault();
+      if (!dragActive) setDragActive(true);
+    }
+  };
+
+  const handleDragLeave = (e: React.DragEvent<HTMLDivElement>) => {
+    if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+      setDragActive(false);
+    }
+  };
+
+  const handleDrop = (e: React.DragEvent<HTMLDivElement>) => {
+    setDragActive(false);
+    const files = e.dataTransfer?.files;
+    if (files && files.length > 0) {
+      e.preventDefault();
+      if (!sending) addFiles(files);
     }
   };
 
@@ -452,51 +601,145 @@ export function Composer({
           </div>
         )}
 
-        {/* Attached Image Previews */}
-        {images.length > 0 && (
-          <div className="mb-2 flex flex-wrap gap-2">
-            {images.map((img, idx) => (
-              <div key={idx} className="relative">
-                <img
-                  src={`data:${img.mimeType};base64,${img.data}`}
-                  alt={img.name || 'image'}
-                  className="h-16 w-16 rounded-lg border border-slate-300 object-cover dark:border-slate-700"
-                />
-                <button
-                  type="button"
-                  onClick={() => setImages((prev) => prev.filter((_, i) => i !== idx))}
-                  className="absolute -top-1.5 -right-1.5 flex h-5 w-5 items-center justify-center rounded-full bg-slate-900 text-white shadow"
-                  aria-label="移除图片"
+        {/* Pending Attachment Previews (click image thumbnail to view original; click text file to preview) */}
+        {attachments.length > 0 && (
+          <div className="mb-2 flex flex-wrap items-center gap-2">
+            {attachments.map((att) =>
+              att.kind === 'image' && att.previewUrl ? (
+                <div key={att.id} className="group relative">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onPreviewImage({
+                        src: att.previewUrl!,
+                        name: att.file.name,
+                        size: att.file.size,
+                      })
+                    }
+                    className="block overflow-hidden rounded-lg border border-slate-300 transition hover:ring-2 hover:ring-indigo-500/50 dark:border-slate-700"
+                    title="点击查看原图"
+                    aria-label={`查看原图：${att.file.name}`}
+                  >
+                    <img
+                      src={att.previewUrl}
+                      alt={att.file.name || 'image'}
+                      className="h-16 w-16 object-cover"
+                    />
+                  </button>
+                  <button
+                    type="button"
+                    disabled={sending}
+                    onClick={() => removeAttachment(att.id)}
+                    className="absolute -top-1.5 -right-1.5 flex h-5 w-5 items-center justify-center rounded-full bg-slate-900 text-white shadow disabled:cursor-not-allowed disabled:opacity-40"
+                    aria-label="移除图片"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                </div>
+              ) : (
+                <div
+                  key={att.id}
+                  className="flex max-w-[220px] items-center gap-1.5 rounded-xl border border-slate-300 bg-slate-100/90 py-1.5 pr-1.5 pl-2.5 text-xs text-slate-700 dark:border-slate-700 dark:bg-slate-800/80 dark:text-slate-200"
                 >
-                  <X className="h-3 w-3" />
-                </button>
-              </div>
-            ))}
+                  <button
+                    type="button"
+                    onClick={() => void previewPendingFile(att.file)}
+                    className="flex min-w-0 flex-1 items-center gap-1.5 text-left hover:text-indigo-600 dark:hover:text-indigo-300"
+                    title="点击预览文本附件"
+                  >
+                    <FileText className="h-3.5 w-3.5 shrink-0 text-indigo-500 dark:text-indigo-400" />
+                    <div className="min-w-0">
+                      <div className="truncate font-medium">{att.file.name}</div>
+                      <div className="font-mono text-[10px] text-slate-400">{formatFileSize(att.file.size)}</div>
+                    </div>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={sending}
+                    onClick={() => removeAttachment(att.id)}
+                    className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-slate-400 transition hover:bg-slate-200 hover:text-slate-700 disabled:cursor-not-allowed disabled:opacity-40 dark:hover:bg-slate-700 dark:hover:text-white"
+                    aria-label={`移除附件 ${att.file.name}`}
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                </div>
+              )
+            )}
           </div>
         )}
 
         {/* Input Box */}
-        <div className="flex items-end gap-2 rounded-2xl border border-slate-300 bg-slate-50 px-2.5 py-2 focus-within:border-indigo-500 focus-within:ring-2 focus-within:ring-indigo-500/20 dark:border-slate-700 dark:bg-slate-950">
+        <div
+          onDragOver={handleDragOver}
+          onDragLeave={handleDragLeave}
+          onDrop={handleDrop}
+          className={`flex items-end gap-2 rounded-2xl border bg-slate-50 px-2.5 py-2 transition focus-within:border-indigo-500 focus-within:ring-2 focus-within:ring-indigo-500/20 dark:bg-slate-950 ${
+            dragActive
+              ? 'border-indigo-500 ring-2 ring-indigo-500/30'
+              : 'border-slate-300 dark:border-slate-700'
+          }`}
+        >
           <input
-            ref={fileInputRef}
+            ref={imageInputRef}
             type="file"
             accept="image/*"
             multiple
             className="hidden"
             onChange={(e) => {
-              if (e.target.files) addImageFiles(e.target.files);
+              if (e.target.files) addFiles(e.target.files);
               e.target.value = '';
+              triggerViewportResync();
             }}
           />
-          <button
-            type="button"
-            onClick={() => fileInputRef.current?.click()}
-            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl text-slate-500 transition hover:bg-slate-200 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
-            title="上传图片或截图"
-            aria-label="上传图片或截图"
-          >
-            <ImagePlus className="h-4 w-4" />
-          </button>
+          <input
+            ref={fileInputRef}
+            type="file"
+            multiple
+            className="hidden"
+            onChange={(e) => {
+              if (e.target.files) addFiles(e.target.files);
+              e.target.value = '';
+              triggerViewportResync();
+            }}
+          />
+
+          <div ref={attachMenuRef} className="relative shrink-0">
+            {attachMenuOpen && (
+              <div className="agy-pop-up absolute bottom-full left-0 z-30 mb-2 w-40 rounded-xl border border-slate-200 bg-white/95 p-1 shadow-xl backdrop-blur-md dark:border-slate-700 dark:bg-slate-900/95">
+                <button
+                  type="button"
+                  onClick={() => openPicker(imageInputRef)}
+                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-slate-700 transition hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
+                >
+                  <ImageIcon className="h-3.5 w-3.5 text-sky-500" />
+                  <span>图片 / 相册</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => openPicker(fileInputRef)}
+                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-slate-700 transition hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
+                >
+                  <FileText className="h-3.5 w-3.5 text-indigo-500" />
+                  <span>选择文件</span>
+                </button>
+              </div>
+            )}
+            <button
+              type="button"
+              disabled={disabled || sending}
+              onClick={() => setAttachMenuOpen((v) => !v)}
+              className={`flex h-8 w-8 items-center justify-center rounded-xl transition disabled:cursor-not-allowed disabled:opacity-40 ${
+                attachMenuOpen
+                  ? 'bg-indigo-600/15 text-indigo-600 dark:text-indigo-300'
+                  : 'text-slate-500 hover:bg-slate-200 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100'
+              }`}
+              title="添加图片或文件附件"
+              aria-label="添加图片或文件附件"
+              aria-expanded={attachMenuOpen}
+            >
+              <Paperclip className="h-4 w-4" />
+            </button>
+          </div>
 
           <textarea
             ref={textareaRef}
@@ -512,6 +755,7 @@ export function Composer({
               }
             }}
             disabled={disabled}
+            readOnly={sending}
             placeholder={
               isRunning
                 ? '运行中：输入内容可实时插话纠偏，或点右侧停止...'
@@ -538,12 +782,14 @@ export function Composer({
             <button
               type="button"
               onClick={() => void handleSend()}
-              disabled={disabled || sending || (!text.trim() && images.length === 0)}
+              disabled={disabled || sending || (!text.trim() && attachments.length === 0)}
               className="flex h-8 items-center gap-1 rounded-xl bg-indigo-600 px-3 text-xs font-medium text-white transition hover:bg-indigo-500 disabled:cursor-not-allowed disabled:opacity-40"
               title={isRunning ? '插话纠偏 (Steer)' : '发送'}
             >
               <Send className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">{isRunning ? '插话' : '发送'}</span>
+              <span className="hidden sm:inline">
+                {sending ? '发送中...' : isRunning ? '插话' : '发送'}
+              </span>
             </button>
           </div>
         </div>

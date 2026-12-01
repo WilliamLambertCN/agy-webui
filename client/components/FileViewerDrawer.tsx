@@ -59,8 +59,31 @@ export function FileViewerDrawer({ request, onOpenFile, onClose }: FileViewerDra
     setRenderMd(false);
     setPathPopoverOpen(false);
 
-    void api
-      .getFilePreview(request.path, request.cwd)
+    if (request.localContent) {
+      const content = request.localContent.content;
+      const totalLines = content.length === 0 ? 0 : content.split(/\r?\n/).length;
+      const isMd = Boolean(request.localContent.isMarkdown || /\.(md|markdown|mdx)$/i.test(request.path));
+      setData({
+        path: request.path,
+        displayPath: request.path,
+        workspaceName: '待发送附件',
+        content,
+        totalLines,
+        truncated: Boolean(request.localContent.truncated),
+        isMarkdown: isMd,
+      });
+      if (isMd && !request.startLine) {
+        setRenderMd(true);
+      }
+      setLoading(false);
+      return;
+    }
+
+    const reqPromise = request.attachmentId
+      ? api.getAttachmentPreview(request.attachmentId)
+      : api.getFilePreview(request.path, request.cwd);
+
+    void reqPromise
       .then((res) => {
         if (cancelled) return;
         setData(res);

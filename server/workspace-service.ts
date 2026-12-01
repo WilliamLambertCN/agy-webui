@@ -276,7 +276,7 @@ export class WorkspaceService {
     const allowed = await this.resolveAllowedFileScope(realTarget);
     if (!allowed) {
       throw new WorkspaceError(
-        '该文件不在 trustedWorkspaces 白名单或会话产物目录内，已拒绝远程读取',
+        '该文件不在 trustedWorkspaces 白名单、会话产物目录或允许的只读日志目录（仅 .log/.txt）内，已拒绝远程读取',
         403
       );
     }
@@ -359,22 +359,38 @@ export class WorkspaceService {
       }
     }
 
-    // Allow read-only CLI diagnostic logs under ~/.gemini/antigravity-cli/log/*.log
-    const cliLogRoot = path.join(os.homedir(), '.gemini', 'antigravity-cli', 'log');
-    try {
-      const realLogRoot = await fs.realpath(cliLogRoot);
-      const rel = path.relative(realLogRoot, realTarget).replace(/\\/g, '/');
-      if (rel && !isRelativePathOutsideRoot(rel)) {
-        const ext = path.extname(realTarget).toLowerCase();
-        if (ext === '.log' || ext === '.txt') {
-          return {
-            displayPath: rel,
-            workspaceName: 'CLI Log',
-          };
+    // Allow read-only diagnostic logs under ~/.gemini/antigravity-cli/log/*.log and configured EXTRA_LOG_DIRS
+    // (does NOT expose these directories as workspaces, and only permits .log / .txt preview).
+    const logRoots: Array<{ root: string; workspaceName: string }> = [
+      {
+        root: path.join(os.homedir(), '.gemini', 'antigravity-cli', 'log'),
+        workspaceName: 'CLI Log',
+      },
+      ...(this.config.extraLogDirs ?? [])
+        .map((raw) => toNativePath(raw))
+        .filter(Boolean)
+        .map((dir) => ({
+          root: dir,
+          workspaceName: `Log (${path.basename(dir) || dir})`,
+        })),
+    ];
+
+    const ext = path.extname(realTarget).toLowerCase();
+    if (ext === '.log' || ext === '.txt') {
+      for (const entry of logRoots) {
+        try {
+          const realLogRoot = await fs.realpath(entry.root);
+          const rel = path.relative(realLogRoot, realTarget).replace(/\\/g, '/');
+          if (rel && !isRelativePathOutsideRoot(rel)) {
+            return {
+              displayPath: rel,
+              workspaceName: entry.workspaceName,
+            };
+          }
+        } catch {
+          // log dir may not exist
         }
       }
-    } catch {
-      // log dir may not exist
     }
 
     return null;

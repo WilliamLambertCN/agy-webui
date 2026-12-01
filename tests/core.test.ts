@@ -4,13 +4,30 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import zlib from 'node:zlib';
 import express from 'express';
 import { WebSocket, WebSocketServer } from 'ws';
 import { buildElicitationContent } from '../client/lib/elicitation.js';
 import { parseFileLinkHref } from '../client/lib/fileLinks.js';
 import { AcpClient } from '../server/acp-client.js';
-import { AuthService, parseCookies } from '../server/auth.js';
-import { CliBridge, extractSettingsModelPrefs, parseAgyModelsOutput } from '../server/cli-bridge.js';
+import { AttachmentStore } from '../server/attachment-store.js';
+import {
+  AuthService,
+  formatClientLogMeta,
+  getClientIp,
+  isHttpsRequest,
+  isLoopbackAddress,
+  parseCookies,
+  parseTrustProxyMode,
+  toRateLimitKey,
+} from '../server/auth.js';
+import {
+  CliBridge,
+  extractSettingsModelPrefs,
+  parseAgyModelsOutput,
+  parseConversationsListSizes,
+} from '../server/cli-bridge.js';
+import { acceptsGzip, createJsonGzipMiddleware } from '../server/compression.js';
 import {
   isWeakAuthToken,
   normalizeWorkspacePath,
@@ -28,6 +45,7 @@ import { createApiRouter, sanitizeSettingsForDisplay } from '../server/routes.js
 import {
   applyAcpSessionUpdate,
   clampToolOutput,
+  selectAdaptiveTailMessages,
   SessionManager,
   type ManagedSessionState,
 } from '../server/session-manager.js';
@@ -631,9 +649,15 @@ test('SessionManager handles ACP elicitation/create requests and returns accept 
   assert.equal(snap.pendingElicitations.length, 1);
   const reqId = snap.pendingElicitations[0].requestId;
 
+  // getAllPendingInteractions exposes pending elicitations across sessions for refresh/reconnect hydration
+  const allPendingBefore = mgr.getAllPendingInteractions();
+  assert.equal(allPendingBefore.elicitations.length, 1);
+  assert.equal(allPendingBefore.elicitations[0].requestId, reqId);
+
   const ok = mgr.respondElicitation('sess-elicit-1', reqId, 'accept', { q1: '1' });
   assert.equal(ok, true);
   assert.deepEqual(repliedPayload, { action: 'accept', content: { q1: '1' } });
+  assert.equal(mgr.getAllPendingInteractions().elicitations.length, 0);
   assert.equal(fakeAcp.recycleCount, 0);
 
   // Now that session is idle, an explicit reload=true recycles ACP to reconcile fresh CLI turns from disk
@@ -654,6 +678,20 @@ test('parseAgyModelsOutput collapses effort-suffixed slugs into base ACP model c
     { value: 'gemini-pro-orchestrator-neon', name: 'Orchestrator (Neon)' },
     { value: 'gpt-oss-120b-medium', name: 'GPT-OSS 120B (Medium)' },
   ]);
+});
+
+test('parseConversationsListSizes extracts session disk sizes cleanly from agy conversations list stdout', () => {
+  const sample = [
+    'Saved conversations: 2 (total 44.0 MB)',
+    '',
+    'ID                                    SIZE     MODIFIED          STATUS  TITLE',
+    '0650ea73-80b0-4a8b-9d93-dad40baa8ded  43.1 MB  2026-11-30 01:41  idle    [agy-webui] feat & fix',
+    '5b87be64-b316-4c32-b6e2-ce4971029f9a  920 KB   2026-11-30 01:02  active  Tool Call Generation Request',
+  ].join('\n');
+  const map = parseConversationsListSizes(sample);
+  assert.equal(map.size, 2);
+  assert.equal(map.get('0650ea73-80b0-4a8b-9d93-dad40baa8ded'), '43.1 MB');
+  assert.equal(map.get('5b87be64-b316-4c32-b6e2-ce4971029f9a'), '920 KB');
 });
 
 test('evaluateCliPermission enforces deny > ask > allow with Go regex flags, ../* containment, and fail-closed safety', () => {
@@ -2192,6 +2230,1400 @@ test('G2-01, G2-02, G2-03, G2-04: WS upgrade auth/origin & server rollback, base
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('R7-02: TRUST_PROXY modes, rightmost XFF, isHttpsRequest loopback guard, IPv6 /64 bucketing, and rate-limit isolation', async () => {
+  assert.equal(isLoopbackAddress('127.0.0.1'), true);
+  assert.equal(isLoopbackAddress('::1'), true);
+  assert.equal(isLoopbackAddress('::ffff:127.0.0.1'), true);
+  assert.equal(isLoopbackAddress('192.168.31.10'), false);
+  assert.equal(isLoopbackAddress('203.0.113.5'), false);
+
+  assert.deepEqual(parseTrustProxyMode(undefined), { mode: 'loopback' });
+  assert.deepEqual(parseTrustProxyMode('off'), { mode: 'off' });
+  assert.deepEqual(parseTrustProxyMode('cloudflare'), { mode: 'cloudflare' });
+  assert.equal(parseTrustProxyMode('typo-mode').mode, 'loopback');
+  assert.equal(parseTrustProxyMode('typo-mode').invalidRaw, 'typo-mode');
+
+  const makeReq = (remoteAddress: string, headers: Record<string, string>) =>
+    ({ socket: { remoteAddress }, headers }) as unknown as http.IncomingMessage;
+
+  // Default `loopback` mode ignores spoofable CF-Connecting-IP/CF-IPCountry and picks RIGHTMOST X-Forwarded-For
+  assert.equal(
+    getClientIp(
+      makeReq('::ffff:127.0.0.1', {
+        'cf-connecting-ip': '198.51.100.99',
+        'x-forwarded-for': '198.51.100.7, 203.0.113.42',
+      })
+    ),
+    '203.0.113.42'
+  );
+  assert.equal(
+    formatClientLogMeta(
+      makeReq('127.0.0.1', {
+        'cf-connecting-ip': '198.51.100.99',
+        'cf-ipcountry': 'US',
+        'x-forwarded-for': '203.0.113.42',
+      })
+    ),
+    'ip=203.0.113.42'
+  );
+
+  // `off` mode ignores all proxy headers even on loopback
+  assert.equal(
+    getClientIp(
+      makeReq('127.0.0.1', { 'cf-connecting-ip': '203.0.113.42', 'x-forwarded-for': '203.0.113.42' }),
+      'off'
+    ),
+    '127.0.0.1'
+  );
+
+  // `cloudflare` mode on loopback trusts single-value CF-Connecting-IP & CF-IPCountry
+  assert.equal(
+    getClientIp(
+      makeReq('::ffff:127.0.0.1', { 'cf-connecting-ip': '203.0.113.42', 'x-forwarded-for': '198.51.100.1' }),
+      'cloudflare'
+    ),
+    '203.0.113.42'
+  );
+  assert.equal(
+    formatClientLogMeta(
+      makeReq('127.0.0.1', { 'cf-connecting-ip': '2001:db8::1', 'cf-ipcountry': 'cn' }),
+      'cloudflare'
+    ),
+    'ip=2001:db8::1 country=CN'
+  );
+
+  // `cloudflare` fallback to rightmost X-Forwarded-For when CF-Connecting-IP is absent or invalid
+  assert.equal(
+    getClientIp(
+      makeReq('::1', { 'cf-connecting-ip': 'not-an-ip\r\nforged', 'x-forwarded-for': '198.51.100.7, 203.0.113.8' }),
+      'cloudflare'
+    ),
+    '203.0.113.8'
+  );
+  assert.equal(
+    formatClientLogMeta(
+      makeReq('127.0.0.1', { 'cf-connecting-ip': '203.0.113.42', 'cf-ipcountry': 'CN\nINJECT' }),
+      'cloudflare'
+    ),
+    'ip=203.0.113.42'
+  );
+
+  // Direct LAN/non-loopback peer CANNOT spoof CF-Connecting-IP, XFF, CF-IPCountry, or X-Forwarded-Proto
+  assert.equal(
+    getClientIp(makeReq('::ffff:192.168.31.88', { 'cf-connecting-ip': '1.1.1.1', 'cf-ipcountry': 'US' }), 'cloudflare'),
+    '192.168.31.88'
+  );
+  assert.equal(
+    formatClientLogMeta(
+      makeReq('::ffff:192.168.31.88', { 'cf-connecting-ip': '1.1.1.1', 'cf-ipcountry': 'US' }),
+      'cloudflare'
+    ),
+    'ip=192.168.31.88'
+  );
+  assert.equal(isHttpsRequest(makeReq('192.168.31.88', { 'x-forwarded-proto': 'https' }), 'cloudflare'), false);
+  assert.equal(isHttpsRequest(makeReq('127.0.0.1', { 'x-forwarded-proto': 'https' }), 'off'), false);
+  assert.equal(isHttpsRequest(makeReq('127.0.0.1', { 'x-forwarded-proto': 'http, https' }), 'loopback'), true);
+  assert.equal(isHttpsRequest(makeReq('127.0.0.1', { 'x-forwarded-proto': 'https, http' }), 'loopback'), false);
+
+  // IPv6 /64 prefix bucketing prevents interface-ID rotation bypass
+  assert.equal(toRateLimitKey('2001:db8:abcd:1234::1'), '2001:0db8:abcd:1234::/64');
+  assert.equal(toRateLimitKey('2001:0db8:abcd:1234:ffff:eeee:dddd:cccc'), '2001:0db8:abcd:1234::/64');
+  assert.notEqual(toRateLimitKey('2001:db8:abcd:1234::1'), toRateLimitKey('2001:db8:abcd:5678::1'));
+  assert.equal(toRateLimitKey('::ffff:203.0.113.10'), '203.0.113.10');
+
+  // Integration: attacker IP hitting 429 via Cloudflare loopback proxy does NOT lock out another IP,
+  // and rotating IPv6 within the same /64 shares the exact same lockout bucket.
+  const auth = new AuthService('strong-cf-test-token-987654', 'cloudflare');
+  const app = express();
+  app.use(express.json());
+  app.use(
+    '/api',
+    createApiRouter({
+      config: { agySettingsPath: '/nonexistent', processPerSession: false, trustProxy: 'cloudflare' } as unknown as ServerConfig,
+      auth,
+      acp: { getStatus: () => ({ connected: false, version: 'unknown', serverName: 'test' }) } as unknown as AcpClient,
+      cli: {} as unknown as CliBridge,
+      workspaces: { listTrusted: () => [] } as unknown as WorkspaceService,
+      sessions: {} as unknown as SessionManager,
+    })
+  );
+
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+  const addr = server.address() as { port: number };
+  const base = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    for (let i = 0; i < 15; i++) {
+      const res = await fetch(`${base}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': `2001:db8:abcd:1234::${i + 1}` },
+        body: JSON.stringify({ token: 'wrong-token' }),
+      });
+      assert.equal(res.status, 401);
+    }
+
+    // 16th request from a brand-new host address in the SAME /64 is rate-limited
+    const blockedV6 = await fetch(`${base}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '2001:db8:abcd:1234::9999' },
+      body: JSON.stringify({ token: 'strong-cf-test-token-987654' }),
+    });
+    assert.equal(blockedV6.status, 429);
+
+    // Legitimate owner from another IPv4 still succeeds cleanly
+    const ownerRes = await fetch(`${base}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '203.0.113.10', 'CF-IPCountry': 'CN' },
+      body: JSON.stringify({ token: 'strong-cf-test-token-987654' }),
+    });
+    assert.equal(ownerRes.status, 200);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test('R7-01 & R7-02: Bearer auth shares rate-limit/logging across /api/auth/me, /api/*, /ws, and enforces global failure cap', async () => {
+  const auth = new AuthService('strong-bearer-token-abc12345', 'loopback');
+  const app = express();
+  app.use(express.json());
+  app.use(
+    '/api',
+    createApiRouter({
+      config: { agySettingsPath: '/nonexistent', processPerSession: false, trustProxy: 'loopback' } as unknown as ServerConfig,
+      auth,
+      acp: { getStatus: () => ({ connected: false, version: 'unknown', serverName: 'test' }) } as unknown as AcpClient,
+      cli: {
+        getVersion: async () => '1.5.20',
+        getDefaultSessionOptions: () => ({ configOptions: [], modes: { currentModeId: 'default', availableModes: [] } }),
+      } as unknown as CliBridge,
+      workspaces: { listTrusted: () => [] } as unknown as WorkspaceService,
+      sessions: { getLearnedDefaults: () => ({}) } as unknown as SessionManager,
+    })
+  );
+
+  const server = http.createServer(app);
+  const wss = new WebSocketServer({ noServer: true });
+  server.on('upgrade', (req, socket, head) => {
+    const res = auth.authenticateRequest(req);
+    if (res.rateLimited) {
+      socket.write(`HTTP/1.1 429 Too Many Requests\r\nRetry-After: ${res.retryAfterSec ?? 60}\r\n\r\n`);
+      socket.destroy();
+      return;
+    }
+    if (!res.authenticated) {
+      socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+    wss.handleUpgrade(req, socket, head, (ws) => ws.close());
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+  const addr = server.address() as { port: number };
+  const base = `http://127.0.0.1:${addr.port}`;
+  const wsUrl = `ws://127.0.0.1:${addr.port}/ws`;
+
+  const origWarn = console.warn;
+  const warnings: string[] = [];
+  console.warn = (...args: unknown[]) => {
+    warnings.push(args.map(String).join(' '));
+  };
+
+  try {
+    // 10 failed Bearer probes on /api/auth/me + 5 on /api/status = 15 attempts for attacker IP 198.51.100.55
+    for (let i = 0; i < 10; i++) {
+      const r = await fetch(`${base}/api/auth/me`, {
+        headers: { Authorization: `Bearer guess-${i}`, 'X-Forwarded-For': '198.51.100.55' },
+      });
+      assert.equal(r.status, 200);
+      assert.deepEqual(await r.json(), { authenticated: false });
+    }
+    for (let i = 0; i < 5; i++) {
+      const r = await fetch(`${base}/api/status`, {
+        headers: { Authorization: `Bearer guess-status-${i}`, 'X-Forwarded-For': '198.51.100.55' },
+      });
+      assert.equal(r.status, 401);
+    }
+
+    // 16th attempt from same IP is 429 across /api/auth/me, /api/status, /api/auth/login, AND /ws Upgrade
+    const meBlocked = await fetch(`${base}/api/auth/me`, {
+      headers: { Authorization: 'Bearer strong-bearer-token-abc12345', 'X-Forwarded-For': '198.51.100.55' },
+    });
+    assert.equal(meBlocked.status, 429);
+    assert.ok(Number(meBlocked.headers.get('retry-after')) >= 1);
+
+    const statusBlocked = await fetch(`${base}/api/status`, {
+      headers: { Authorization: 'Bearer strong-bearer-token-abc12345', 'X-Forwarded-For': '198.51.100.55' },
+    });
+    assert.equal(statusBlocked.status, 429);
+
+    const loginBlocked = await fetch(`${base}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '198.51.100.55' },
+      body: JSON.stringify({ token: 'strong-bearer-token-abc12345' }),
+    });
+    assert.equal(loginBlocked.status, 429);
+
+    const wsBlockedCode = await new Promise<number>((resolve) => {
+      const ws = new WebSocket(wsUrl, {
+        headers: { Authorization: 'Bearer strong-bearer-token-abc12345', 'X-Forwarded-For': '198.51.100.55' },
+      });
+      ws.on('unexpected-response', (_req, res) => resolve(res.statusCode || 0));
+    });
+    assert.equal(wsBlockedCode, 429);
+
+    // Audit logs recorded failed bearer attempts and rate-limits
+    assert.ok(warnings.some((w) => w.includes('bearer failed') && w.includes('198.51.100.55')));
+    assert.ok(warnings.some((w) => w.includes('bearer rate-limited') && w.includes('198.51.100.55')));
+
+    // Valid cookie session from the SAME IP is never disrupted by Bearer rate limits
+    const validCookie = auth.createSessionCookieValue();
+    const cookieOk = await fetch(`${base}/api/auth/me`, {
+      headers: { Cookie: `agy_webui_session=${validCookie}`, 'X-Forwarded-For': '198.51.100.55' },
+    });
+    assert.equal(cookieOk.status, 200);
+    assert.deepEqual(await cookieOk.json(), { authenticated: true });
+
+    // Global failure cap: configurable threshold & window (e.g. 20 failures per 30s) blocks next brand-new IP
+    const globalAuth = new AuthService('strong-global-cap-token-12345', 'loopback', {
+      globalMaxFailures: 20,
+      globalWindowMs: 30_000,
+    });
+    const t0 = 1_800_000_000_000;
+    for (let i = 0; i < 20; i++) {
+      assert.equal(globalAuth.checkLoginRateLimit(`198.51.100.${i + 1}`, t0).allowed, true);
+      globalAuth.recordGlobalAuthFailure(t0);
+    }
+    const globalBlocked = globalAuth.checkLoginRateLimit('203.0.113.200', t0 + 1000);
+    assert.equal(globalBlocked.allowed, false);
+    assert.ok((globalBlocked.retryAfterSec ?? 0) > 0 && (globalBlocked.retryAfterSec ?? 0) <= 30);
+    // Recovers after the configured 30s global window expires
+    assert.equal(globalAuth.checkLoginRateLimit('203.0.113.200', t0 + 31_000).allowed, true);
+  } finally {
+    console.warn = origWarn;
+    wss.close();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test('EXTRA_LOG_DIRS allows read-only .log/.txt preview without exposing the directory as a workspace', async () => {
+  const wsDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-ws-main-'));
+  const logDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-extra-logs-'));
+  const outsideDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-outside-'));
+  try {
+    const outLog = path.join(logDir, 'server.out.log');
+    const txtFile = path.join(logDir, 'notes.txt');
+    const ps1File = path.join(logDir, 'setup.ps1');
+    const outsideLog = path.join(outsideDir, 'other.log');
+    await fs.writeFile(outLog, '[ws] connected ip=203.0.113.10 country=CN\n', 'utf8');
+    await fs.writeFile(txtFile, 'diagnostic text\n', 'utf8');
+    await fs.writeFile(ps1File, 'Write-Host secret\n', 'utf8');
+    await fs.writeFile(outsideLog, 'outside\n', 'utf8');
+
+    const cfg: ServerConfig = {
+      host: '127.0.0.1',
+      port: 3080,
+      authToken: 'test-token-1234567890',
+      authTokenGenerated: false,
+      authTokenWeak: false,
+      authTokenFile: path.join(wsDir, '.agy-webui.token'),
+      allowedOrigins: [],
+      agyBin: 'agy',
+      agySettingsPath: path.join(wsDir, 'nonexistent-settings.json'),
+      applyCliPermissions: true,
+      extraWorkspaces: [wsDir],
+      extraLogDirs: [logDir],
+      processPerSession: false,
+      quotaCacheTtlMs: 300_000,
+      projectRoot: wsDir,
+      childEnv: process.env,
+      proxySummary: 'none',
+    };
+    const ws = new WorkspaceService(cfg);
+
+    // Not listed or accepted as a trusted workspace
+    assert.equal(ws.listTrusted().length, 1);
+    assert.equal(ws.isTrusted(logDir), false);
+    assert.throws(() => ws.assertTrusted(logDir), /trustedWorkspaces/);
+
+    // .log and .txt inside extraLogDirs are readable
+    const logPreview = await ws.readFilePreview(outLog);
+    assert.equal(logPreview.content, '[ws] connected ip=203.0.113.10 country=CN\n');
+    assert.equal(logPreview.displayPath, 'server.out.log');
+    assert.equal(logPreview.workspaceName, `Log (${path.basename(logDir)})`);
+
+    const txtPreview = await ws.readFilePreview(txtFile);
+    assert.equal(txtPreview.content, 'diagnostic text\n');
+
+    // Non-log files in the same directory (.ps1) and logs outside the directory are rejected
+    await assert.rejects(() => ws.readFilePreview(ps1File), /拒绝远程读取/);
+    await assert.rejects(() => ws.readFilePreview(outsideLog), /拒绝远程读取/);
+  } finally {
+    await fs.rm(wsDir, { recursive: true, force: true });
+    await fs.rm(logDir, { recursive: true, force: true });
+    await fs.rm(outsideDir, { recursive: true, force: true });
+  }
+});
+
+test('createJsonGzipMiddleware compresses large JSON responses when gzip is accepted and skips small/identity responses', async () => {
+  assert.equal(acceptsGzip('gzip, deflate, br'), true);
+  assert.equal(acceptsGzip('br, x-gzip;q=0.5'), true);
+  assert.equal(acceptsGzip('gzip;q=0, br'), false);
+  assert.equal(acceptsGzip('identity'), false);
+  assert.equal(acceptsGzip(undefined), false);
+
+  const app = express();
+  app.use('/api', createJsonGzipMiddleware(1024));
+  app.get('/api/small', (_req, res) => {
+    res.json({ ok: true });
+  });
+  const bigPayload = {
+    sessionId: 'sess-big',
+    messages: Array.from({ length: 60 }, (_, idx) => ({
+      id: `m_${idx}`,
+      text: `Repeated tool output and markdown line ${idx} `.repeat(10),
+    })),
+  };
+  app.get('/api/big', (_req, res) => {
+    res.json(bigPayload);
+  });
+  app.get('/api/double-json', (_req, res) => {
+    res.json(bigPayload);
+    // Second synchronous res.json call while gzip is in-flight must be ignored safely (R7-03)
+    res.json({ overwritten: true });
+  });
+
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+  const addr = server.address() as { port: number };
+
+  const rawHttpGet = (reqPath: string, acceptEncoding: string, method = 'GET') =>
+    new Promise<{ status: number; headers: http.IncomingHttpHeaders; body: Buffer }>((resolve, reject) => {
+      const req = http.request(
+        {
+          hostname: '127.0.0.1',
+          port: addr.port,
+          path: reqPath,
+          method,
+          headers: { 'Accept-Encoding': acceptEncoding },
+        },
+        (res) => {
+          const chunks: Buffer[] = [];
+          res.on('data', (c: Buffer) => chunks.push(c));
+          res.on('end', () =>
+            resolve({
+              status: res.statusCode || 0,
+              headers: res.headers,
+              body: Buffer.concat(chunks),
+            })
+          );
+        }
+      );
+      req.on('error', reject);
+      req.end();
+    });
+
+  try {
+    // Small JSON stays uncompressed and still advertises Vary: Accept-Encoding
+    const smallRes = await rawHttpGet('/api/small', 'gzip');
+    assert.equal(smallRes.status, 200);
+    assert.equal(smallRes.headers['content-encoding'], undefined);
+    assert.match(String(smallRes.headers.vary || ''), /Accept-Encoding/i);
+    assert.deepEqual(JSON.parse(smallRes.body.toString('utf8')), { ok: true });
+
+    // Large JSON with gzip accepted is compressed and significantly smaller
+    const bigGzip = await rawHttpGet('/api/big', 'gzip, br');
+    assert.equal(bigGzip.status, 200);
+    assert.equal(bigGzip.headers['content-encoding'], 'gzip');
+    assert.match(String(bigGzip.headers.vary || ''), /Accept-Encoding/i);
+    const inflated = zlib.gunzipSync(bigGzip.body).toString('utf8');
+    assert.ok(bigGzip.body.length < Buffer.byteLength(inflated, 'utf8') * 0.25);
+    assert.deepEqual(JSON.parse(inflated), bigPayload);
+
+    // Large JSON with identity only stays uncompressed AND includes Vary: Accept-Encoding (R7-03)
+    const bigPlain = await rawHttpGet('/api/big', 'identity');
+    assert.equal(bigPlain.status, 200);
+    assert.equal(bigPlain.headers['content-encoding'], undefined);
+    assert.match(String(bigPlain.headers.vary || ''), /Accept-Encoding/i);
+    assert.deepEqual(JSON.parse(bigPlain.body.toString('utf8')), bigPayload);
+
+    // HEAD request also advertises Vary: Accept-Encoding
+    const headRes = await rawHttpGet('/api/big', 'gzip', 'HEAD');
+    assert.equal(headRes.status, 200);
+    assert.match(String(headRes.headers.vary || ''), /Accept-Encoding/i);
+
+    // Re-entrant res.json(big) does not crash with ERR_HTTP_HEADERS_SENT
+    const doubleRes = await rawHttpGet('/api/double-json', 'gzip');
+    assert.equal(doubleRes.status, 200);
+    assert.equal(doubleRes.headers['content-encoding'], 'gzip');
+    assert.deepEqual(JSON.parse(zlib.gunzipSync(doubleRes.body).toString('utf8')), bigPayload);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test('R7-04: CliBridge.getConversationSizes applies failure negative-cache, stale-while-revalidate, and bounded wait budget', async () => {
+  const cfg = {
+    agyBin: 'agy',
+    agySettingsPath: '/nonexistent',
+    quotaCacheTtlMs: 300_000,
+    childEnv: process.env,
+    proxySummary: 'none',
+  } as unknown as ServerConfig;
+  const cli = new CliBridge(cfg);
+
+  // 1. Failure negative-cache prevents repeated subprocess retries for 60s
+  let calls = 0;
+  let mode: 'fail' | 'slow' | 'fast' = 'fail';
+  let slowResolve: ((v: string) => void) | null = null;
+  (cli as unknown as { fetchConversationSizesRaw: () => Promise<string> }).fetchConversationSizesRaw = async () => {
+    calls += 1;
+    if (mode === 'fail') throw new Error('simulated cli failure');
+    if (mode === 'slow') {
+      return new Promise<string>((resolve) => {
+        slowResolve = resolve;
+      });
+    }
+    return '0650ea73-80b0-4a8b-9d93-dad40baa8ded  43.1 MB  2026-11-29 18:10  Demo\n';
+  };
+
+  const rFail1 = await cli.getConversationSizes(false);
+  assert.equal(rFail1.size, 0);
+  assert.equal(calls, 1);
+
+  // Second call hits 60s negative cache -> zero additional subprocess spawns
+  const rFail2 = await cli.getConversationSizes(false);
+  assert.equal(rFail2.size, 0);
+  assert.equal(calls, 1);
+
+  // 2. Bounded maxWaitMs (including 0ms non-blocking mode) returns fallback fast while letting background warm finish
+  mode = 'slow';
+  const tZeroStart = Date.now();
+  const rZero = await cli.getConversationSizes(true, 0);
+  assert.equal(rZero.size, 0);
+  assert.ok(Date.now() - tZeroStart < 50);
+  assert.equal(calls, 2);
+
+  const tStart = Date.now();
+  const rSlow = await cli.getConversationSizes(true, 40);
+  assert.equal(rSlow.size, 0);
+  assert.ok(Date.now() - tStart < 300);
+  assert.equal(calls, 2); // Reuses in-flight refresh started by the 0ms call
+
+  // Complete slow background fetch -> cache is now warm
+  assert.ok(slowResolve);
+  (slowResolve as (v: string) => void)('0650ea73-80b0-4a8b-9d93-dad40baa8ded  12.5 MB  2026-11-29 18:10  Demo\n');
+  await new Promise((r) => setTimeout(r, 20));
+  const rWarm = await cli.getConversationSizes(false);
+  assert.equal(rWarm.get('0650ea73-80b0-4a8b-9d93-dad40baa8ded'), '12.5 MB');
+  assert.equal(calls, 2);
+
+  // 3. Stale-while-revalidate serves stale snapshot immediately and updates cache in background
+  mode = 'fast';
+  (cli as unknown as { cachedConversationSizes: { value: Map<string, string>; expiresAt: number } }).cachedConversationSizes.expiresAt =
+    Date.now() - 1;
+  const rStale = await cli.getConversationSizes(false);
+  assert.equal(rStale.get('0650ea73-80b0-4a8b-9d93-dad40baa8ded'), '12.5 MB');
+  await new Promise((r) => setTimeout(r, 20));
+  const rRefreshed = await cli.getConversationSizes(false);
+  assert.equal(rRefreshed.get('0650ea73-80b0-4a8b-9d93-dad40baa8ded'), '43.1 MB');
+  assert.equal(calls, 3);
+});
+
+test('Session adaptive pagination, cursor slicing, and lazy ToolCall detail endpoint', async () => {
+  const { EventEmitter } = await import('node:events');
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-webui-page-'));
+  try {
+    // 1. Adaptive window selects 2 messages when the latest turn already fills >= 1.5 screens,
+    //    and expands up to 10 messages when recent turns are short
+    const longHistory = Array.from({ length: 12 }, (_, idx) => ({
+      id: `lm_${idx + 1}`,
+      role: (idx % 2 === 0 ? 'user' : 'assistant') as 'user' | 'assistant',
+      timestamp: '2026-12-01T00:00:00.000Z',
+      blocks: [
+        {
+          id: `lb_${idx + 1}`,
+          kind: 'text' as const,
+          text: idx === 11 ? '详细分析行\n'.repeat(45) : `短消息 ${idx + 1}`,
+        },
+      ],
+    }));
+    const adaptiveLong = selectAdaptiveTailMessages(longHistory, 'mobile');
+    assert.equal(adaptiveLong.length, 2);
+    assert.equal(adaptiveLong[0].id, 'lm_11');
+    assert.equal(adaptiveLong[1].id, 'lm_12');
+
+    // Desktop profile loads wider minimum (>= 4 msgs) & expands further for short turns (up to 16)
+    const adaptiveLongDesktop = selectAdaptiveTailMessages(longHistory, 'desktop');
+    assert.ok(adaptiveLongDesktop.length >= 4);
+
+    const shortHistory = Array.from({ length: 20 }, (_, idx) => ({
+      id: `sm_${idx + 1}`,
+      role: (idx % 2 === 0 ? 'user' : 'assistant') as 'user' | 'assistant',
+      timestamp: '2026-12-01T00:00:00.000Z',
+      blocks: [{ id: `sb_${idx + 1}`, kind: 'text' as const, text: '好' }],
+    }));
+    const adaptiveShort = selectAdaptiveTailMessages(shortHistory, 'mobile');
+    assert.equal(adaptiveShort.length, 10);
+    assert.equal(adaptiveShort[0].id, 'sm_11');
+    const adaptiveShortDesktop = selectAdaptiveTailMessages(shortHistory, 'desktop');
+    assert.equal(adaptiveShortDesktop.length, 16);
+    assert.equal(adaptiveShortDesktop[0].id, 'sm_5');
+
+    // 2. End-to-end HTTP test: adaptive default, explicit limit, cursor paging, and lazy ToolCall detail fetch
+    const fakeAcp = Object.assign(new EventEmitter(), {
+      async recycle() {},
+      async request(method: string, params: Record<string, unknown>) {
+        if (method === 'session/load') {
+          const sid = String(params.sessionId);
+          for (let i = 1; i <= 55; i++) {
+            fakeAcp.emit('notification', {
+              method: 'session/update',
+              params: {
+                sessionId: sid,
+                update: {
+                  sessionUpdate: i % 2 === 1 ? 'user_message_chunk' : 'agent_message_chunk',
+                  content: { type: 'text', text: `msg-${i}` },
+                },
+              },
+            });
+            if (i === 54) {
+              fakeAcp.emit('notification', {
+                method: 'session/update',
+                params: {
+                  sessionId: sid,
+                  update: {
+                    sessionUpdate: 'tool_call',
+                    toolCallId: 'tool-heavy-54',
+                    name: 'read_file',
+                    title: 'Read large file',
+                    status: 'completed',
+                    rawInput: { Path: 'src/index.ts' },
+                    rawOutput: { content: 'huge output '.repeat(500) },
+                  },
+                },
+              });
+            }
+          }
+          return { sessionId: sid, configOptions: [] };
+        }
+        return {};
+      },
+    });
+    const norm = normalizeWorkspacePath(tmpDir);
+    const fakeWorkspaces = {
+      listTrusted: () => [{ id: '1', name: 'tmp', path: tmpDir, normalizedPath: norm, exists: true, source: 'env' as const }],
+      assertTrusted: () => ({ id: '1', name: 'tmp', path: tmpDir, normalizedPath: norm, exists: true, source: 'env' as const }),
+    };
+
+    const mgr = new SessionManager(fakeAcp as never, fakeWorkspaces as never, { initialMetaWaitMs: 0 });
+    const auth = new AuthService('strong-page-token-12345678');
+    const app = express();
+    app.use(express.json());
+    app.use(
+      '/api',
+      createApiRouter({
+        config: { agySettingsPath: '/nonexistent', processPerSession: false } as unknown as ServerConfig,
+        auth,
+        acp: fakeAcp as unknown as AcpClient,
+        cli: {} as unknown as CliBridge,
+        workspaces: fakeWorkspaces as unknown as WorkspaceService,
+        sessions: mgr,
+      })
+    );
+    const server = http.createServer(app);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    const addr = server.address() as { port: number };
+    const base = `http://127.0.0.1:${addr.port}`;
+    const headers = { Authorization: 'Bearer strong-page-token-12345678' };
+
+    try {
+      // Default GET /api/sessions/:id uses adaptive window (10 short messages: 46..55) and strips tool details
+      const resAuto = await fetch(`${base}/api/sessions/sess-page-1?cwd=${encodeURIComponent(tmpDir)}`, { headers });
+      assert.equal(resAuto.status, 200);
+      const snapAuto = (await resAuto.json()) as {
+        messages: Array<{ id: string; blocks: Array<{ kind: string; text?: string; tool?: Record<string, unknown> }> }>;
+        totalMessages: number;
+        hasMoreMessages: boolean;
+      };
+      assert.equal(snapAuto.messages.length, 10);
+      assert.equal(snapAuto.totalMessages, 55);
+      assert.equal(snapAuto.hasMoreMessages, true);
+      const toolMsg = snapAuto.messages.find((m) => m.blocks.some((b) => b.kind === 'tool'));
+      assert.ok(toolMsg);
+      const strippedTool = toolMsg.blocks.find((b) => b.kind === 'tool')?.tool;
+      assert.equal(strippedTool?.toolCallId, 'tool-heavy-54');
+      assert.equal(strippedTool?.detailOmitted, true);
+      assert.equal(strippedTool?.rawOutput, undefined);
+      assert.equal(strippedTool?.rawInput, undefined);
+
+      // Lazy tool detail endpoint returns full rawInput/rawOutput on demand
+      const resTool = await fetch(`${base}/api/sessions/sess-page-1/tools/tool-heavy-54`, { headers });
+      assert.equal(resTool.status, 200);
+      const toolDetail = (await resTool.json()) as { tool: { rawInput: unknown; rawOutput: { content: string } } };
+      assert.deepEqual(toolDetail.tool.rawInput, { Path: 'src/index.ts' });
+      assert.match(toolDetail.tool.rawOutput.content, /^huge output /);
+
+      // Explicit limit=20 returns tail 20 messages (36..55)
+      const res1 = await fetch(`${base}/api/sessions/sess-page-1?limit=20`, { headers });
+      assert.equal(res1.status, 200);
+      const snap1 = (await res1.json()) as {
+        messages: Array<{ id: string; blocks: Array<{ kind: string; text?: string }> }>;
+        totalMessages: number;
+        hasMoreMessages: boolean;
+      };
+      assert.equal(snap1.messages.length, 20);
+      assert.equal(snap1.totalMessages, 55);
+      assert.equal(snap1.hasMoreMessages, true);
+      assert.equal(snap1.messages[0].blocks[0].text, 'msg-36');
+      assert.equal(snap1.messages[19].blocks[0].text, 'msg-55');
+
+      // Append a live tail message before fetching older page -> cursor stays exact with zero shift
+      await mgr.sendPrompt('sess-page-1', 'live-msg-56');
+
+      // Page 2: before msg-36 -> gets msg-16..msg-35
+      const res2 = await fetch(
+        `${base}/api/sessions/sess-page-1/messages?before=${encodeURIComponent(snap1.messages[0].id)}&limit=20`,
+        { headers }
+      );
+      assert.equal(res2.status, 200);
+      const page2 = (await res2.json()) as {
+        messages: Array<{ id: string; blocks: Array<{ kind: string; text?: string }> }>;
+        totalMessages: number;
+        hasMoreMessages: boolean;
+      };
+      assert.equal(page2.messages.length, 20);
+      assert.equal(page2.totalMessages, 56);
+      assert.equal(page2.hasMoreMessages, true);
+      assert.equal(page2.messages[0].blocks[0].text, 'msg-16');
+      assert.equal(page2.messages[19].blocks[0].text, 'msg-35');
+
+      // Page 3: before msg-16 -> gets remaining msg-1..msg-15 with hasMoreMessages=false
+      const res3 = await fetch(
+        `${base}/api/sessions/sess-page-1/messages?before=${encodeURIComponent(page2.messages[0].id)}&limit=20`,
+        { headers }
+      );
+      assert.equal(res3.status, 200);
+      const page3 = (await res3.json()) as {
+        messages: Array<{ id: string; blocks: Array<{ kind: string; text?: string }> }>;
+        hasMoreMessages: boolean;
+      };
+      assert.equal(page3.messages.length, 15);
+      assert.equal(page3.hasMoreMessages, false);
+      assert.equal(page3.messages[0].blocks[0].text, 'msg-1');
+      assert.equal(page3.messages[14].blocks[0].text, 'msg-15');
+
+      // limit=0 returns full history for backward compatibility
+      const resAll = await fetch(`${base}/api/sessions/sess-page-1?limit=0`, { headers });
+      const snapAll = (await resAll.json()) as { messages: unknown[]; hasMoreMessages: boolean };
+      assert.equal(snapAll.messages.length, 56);
+      assert.equal(snapAll.hasMoreMessages, false);
+
+      // WS subscribe accepts messageLimit: 'auto'
+      const subAuto = parseClientWsMessage(JSON.stringify({ type: 'subscribe', sessionId: 's1', messageLimit: 'auto' }));
+      assert.equal(subAuto.ok, true);
+      if (subAuto.ok && subAuto.msg.type === 'subscribe') {
+        assert.equal(subAuto.msg.messageLimit, 'auto');
+      }
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Attachments: upload, XSS-safe download headers, lazy-loaded history blocks, ACP image/resource/file routing, and WS guard', async () => {
+  const { EventEmitter } = await import('node:events');
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-webui-att-'));
+  const uploadDir = path.join(tmpDir, 'uploads');
+  const attachments = new AttachmentStore(uploadDir);
+
+  try {
+    // WS guard accepts sync_quota, subscribe.messageLimit, valid 24-hex attachmentIds, and rejects bad IDs
+    assert.deepEqual(parseClientWsMessage(JSON.stringify({ type: 'sync_quota' })), {
+      ok: true,
+      msg: { type: 'sync_quota' },
+    });
+    const subOk = parseClientWsMessage(JSON.stringify({ type: 'subscribe', sessionId: 's1', messageLimit: 20 }));
+    assert.equal(subOk.ok, true);
+    if (subOk.ok && subOk.msg.type === 'subscribe') {
+      assert.equal(subOk.msg.messageLimit, 20);
+    }
+    assert.equal(
+      parseClientWsMessage(
+        JSON.stringify({ type: 'prompt', sessionId: 's1', text: 'hi', attachmentIds: ['../etc/passwd'] })
+      ).ok,
+      false
+    );
+
+    const sentPrompts: Array<Array<Record<string, unknown>>> = [];
+    const fakeAcp = Object.assign(new EventEmitter(), {
+      async recycle() {},
+      async request(method: string, params: Record<string, unknown>) {
+        if (method === 'session/new') return { sessionId: 'sess-att-1', configOptions: [] };
+        if (method === 'session/prompt') {
+          sentPrompts.push(params.prompt as Array<Record<string, unknown>>);
+          return {};
+        }
+        return {};
+      },
+    });
+    const norm = normalizeWorkspacePath(tmpDir);
+    const fakeWorkspaces = {
+      listTrusted: () => [{ id: '1', name: 'tmp', path: tmpDir, normalizedPath: norm, exists: true, source: 'env' as const }],
+      assertTrusted: () => ({ id: '1', name: 'tmp', path: tmpDir, normalizedPath: norm, exists: true, source: 'env' as const }),
+    };
+
+    const mgr = new SessionManager(fakeAcp as never, fakeWorkspaces as never, {
+      initialMetaWaitMs: 0,
+      attachments,
+    });
+    const auth = new AuthService('strong-att-token-12345678');
+    const app = express();
+    app.use(express.json());
+    app.use(
+      '/api',
+      createApiRouter({
+        config: { agySettingsPath: '/nonexistent', processPerSession: false } as unknown as ServerConfig,
+        auth,
+        acp: fakeAcp as unknown as AcpClient,
+        cli: {} as unknown as CliBridge,
+        workspaces: fakeWorkspaces as unknown as WorkspaceService,
+        sessions: mgr,
+        attachments,
+      })
+    );
+    const server = http.createServer(app);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    const addr = server.address() as { port: number };
+    const base = `http://127.0.0.1:${addr.port}`;
+    const authHeader = { Authorization: 'Bearer strong-att-token-12345678' };
+
+    try {
+      // 1. Upload PNG raster image -> inline served safely
+      const pngBytes = Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex');
+      const upPng = await fetch(`${base}/api/uploads`, {
+        method: 'POST',
+        headers: { ...authHeader, 'Content-Type': 'application/octet-stream', 'X-File-Name': 'shot.png', 'X-File-Mime': 'image/png' },
+        body: pngBytes,
+      });
+      assert.equal(upPng.status, 201);
+      const pngMeta = (await upPng.json()) as { attachmentId: string; kind: string; isText: boolean };
+      assert.equal(pngMeta.kind, 'image');
+      assert.equal(pngMeta.isText, false);
+
+      const getPng = await fetch(`${base}/api/attachments/${pngMeta.attachmentId}`, { headers: authHeader });
+      assert.equal(getPng.status, 200);
+      assert.match(String(getPng.headers.get('content-disposition')), /^inline;/i);
+      assert.equal(getPng.headers.get('x-content-type-options'), 'nosniff');
+
+      // 2. Upload SVG (potential XSS vector) -> classified as text file, download forces attachment + sandbox!
+      const svgText = '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>';
+      const upSvg = await fetch(`${base}/api/uploads`, {
+        method: 'POST',
+        headers: { ...authHeader, 'Content-Type': 'application/octet-stream', 'X-File-Name': 'icon.svg', 'X-File-Mime': 'image/svg+xml' },
+        body: Buffer.from(svgText, 'utf8'),
+      });
+      assert.equal(upSvg.status, 201);
+      const svgMeta = (await upSvg.json()) as { attachmentId: string; kind: string; isText: boolean };
+      assert.equal(svgMeta.kind, 'file');
+      assert.equal(svgMeta.isText, true);
+
+      const getSvg = await fetch(`${base}/api/attachments/${svgMeta.attachmentId}`, { headers: authHeader });
+      assert.equal(getSvg.status, 200);
+      assert.match(String(getSvg.headers.get('content-disposition')), /^attachment;/i);
+      assert.equal(getSvg.headers.get('content-security-policy'), 'sandbox');
+
+      const previewSvg = await fetch(`${base}/api/attachments/${svgMeta.attachmentId}?preview=1`, { headers: authHeader });
+      assert.equal(previewSvg.status, 200);
+      const previewJson = (await previewSvg.json()) as { content: string; displayPath: string };
+      assert.equal(previewJson.content, svgText);
+      assert.equal(previewJson.displayPath, 'icon.svg');
+
+      // 3. Upload binary PDF -> isText=false, preview returns 415, download forces attachment + sandbox
+      const pdfBytes = Buffer.from('%PDF-1.4\n\0\0binary', 'latin1');
+      const upPdf = await fetch(`${base}/api/uploads`, {
+        method: 'POST',
+        headers: { ...authHeader, 'Content-Type': 'application/octet-stream', 'X-File-Name': 'spec.pdf', 'X-File-Mime': 'application/pdf' },
+        body: pdfBytes,
+      });
+      assert.equal(upPdf.status, 201);
+      const pdfMeta = (await upPdf.json()) as { attachmentId: string; kind: string; isText: boolean };
+      assert.equal(pdfMeta.kind, 'file');
+      assert.equal(pdfMeta.isText, false);
+
+      const previewPdf = await fetch(`${base}/api/attachments/${pdfMeta.attachmentId}?preview=1`, { headers: authHeader });
+      assert.equal(previewPdf.status, 415);
+
+      // 4. Send prompt with PNG + SVG text + PDF -> ACP gets image + embedded resource + temp disk path note,
+      //    while snapshot UI blocks stay lazy (attachmentId only, zero inline base64 data)
+      await mgr.createSession(tmpDir);
+      await mgr.sendPrompt('sess-att-1', '请分析这三个附件', [], [
+        pngMeta.attachmentId,
+        svgMeta.attachmentId,
+        pdfMeta.attachmentId,
+      ]);
+      assert.equal(sentPrompts.length, 1);
+      const acpBlocks = sentPrompts[0];
+      assert.equal(acpBlocks[0].type, 'text');
+      assert.equal(acpBlocks[1].type, 'image');
+      assert.equal(acpBlocks[2].type, 'resource');
+      assert.equal((acpBlocks[2].resource as { text: string }).text, svgText);
+      assert.equal(acpBlocks[3].type, 'text');
+      assert.match(String(acpBlocks[3].text), /spec\.pdf/);
+
+      const snap = mgr.getCachedSnapshot('sess-att-1');
+      assert.ok(snap);
+      const userBlocks = snap.messages[0].blocks;
+      const imgBlock = userBlocks.find((b) => b.kind === 'image');
+      assert.ok(imgBlock && imgBlock.kind === 'image');
+      assert.equal(imgBlock.attachmentId, pngMeta.attachmentId);
+      assert.equal(imgBlock.data, undefined); // Lazy-loaded: no inline base64 in snapshot!
+      const fileBlocks = userBlocks.filter((b) => b.kind === 'file');
+      assert.equal(fileBlocks.length, 2);
+
+      // 5. Replayed ACP image chunk also converts to lazy attachmentId when AttachmentStore is provided
+      const replayState = makeEmptyManagedState({ isReplaying: true, messages: [] });
+      applyAcpSessionUpdate(
+        replayState,
+        {
+          sessionUpdate: 'user_message_chunk',
+          content: { type: 'image', mimeType: 'image/png', data: pngBytes.toString('base64') },
+        },
+        attachments
+      );
+      const replayedImg = replayState.messages[0].blocks[0];
+      assert.equal(replayedImg.kind, 'image');
+      if (replayedImg.kind === 'image') {
+        assert.ok(replayedImg.attachmentId);
+        assert.equal(replayedImg.data, undefined);
+      }
+
+      // 6. Historical images omitted by ACP session/load are lazily hydrated from brain/<uuid>/.user_uploaded
+      //    while strictly rejecting paths outside .user_uploaded and NEVER deleting original files on dispose()
+      const brainRoot = path.join(tmpDir, 'brain');
+      const histSid = '0650ea73-80b0-4a8b-9d93-dad40baa8ded';
+      const histUploadDir = path.join(brainRoot, histSid, '.user_uploaded');
+      const histLogsDir = path.join(brainRoot, histSid, '.system_generated', 'logs');
+      await fs.mkdir(histUploadDir, { recursive: true });
+      await fs.mkdir(histLogsDir, { recursive: true });
+      const histImg1 = path.join(histUploadDir, 'uploaded_media_0_100.png');
+      const histImg2 = path.join(histUploadDir, 'uploaded_media_1_100.jpg');
+      const outsideImg = path.join(tmpDir, 'outside.png');
+      await fs.writeFile(histImg1, pngBytes);
+      await fs.writeFile(histImg2, Buffer.from([0xff, 0xd8, 0xff, 0xe0]));
+      await fs.writeFile(outsideImg, pngBytes);
+
+      const transcriptLine = JSON.stringify({
+        step_index: 10,
+        type: 'USER_INPUT',
+        content:
+          `<USER_REQUEST>\n看下这两张历史截图\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\n` +
+          `The user has uploaded 3 image(s):\n` +
+          `- ${histImg1.replace(/\\/g, '/')}\n` +
+          `- ${histImg2.replace(/\\/g, '/')}\n` +
+          `- ${outsideImg.replace(/\\/g, '/')}\n` +
+          `You can embed this image in an artifact.\n</ADDITIONAL_METADATA>`,
+      });
+      await fs.writeFile(path.join(histLogsDir, 'transcript_full.jsonl'), `${transcriptLine}\n`, 'utf8');
+
+      const histAcp = Object.assign(new EventEmitter(), {
+        async recycle() {},
+        async request(method: string, params: Record<string, unknown>) {
+          if (method === 'session/load') {
+            // Simulate real agy acp v1.5.20: replays text ONLY, omitting user image blocks
+            histAcp.emit('notification', {
+              method: 'session/update',
+              params: {
+                sessionId: String(params.sessionId),
+                update: { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: '看下这两张历史截图' } },
+              },
+            });
+            return { sessionId: String(params.sessionId), configOptions: [] };
+          }
+          return {};
+        },
+      });
+      const histStore = new AttachmentStore(path.join(tmpDir, 'hist-uploads'));
+      const histMgr = new SessionManager(histAcp as never, fakeWorkspaces as never, {
+        initialMetaWaitMs: 0,
+        attachments: histStore,
+        brainRoots: [brainRoot],
+      });
+      const histSnap = await histMgr.loadOrGetSession(histSid, tmpDir);
+      const histImgBlocks = histSnap.messages[0].blocks.filter((b) => b.kind === 'image');
+      assert.equal(histImgBlocks.length, 2); // Outside image strictly rejected
+      for (const blk of histImgBlocks) {
+        if (blk.kind === 'image') {
+          assert.ok(blk.attachmentId);
+          assert.equal(blk.data, undefined); // Lazy loaded
+          const loadedBuf = await histStore.readBuffer(blk.attachmentId);
+          assert.ok(loadedBuf && loadedBuf.length > 0);
+        }
+      }
+      // Disposing AttachmentStore MUST NOT delete read-only historical .user_uploaded files
+      histStore.dispose();
+      assert.ok((await fs.stat(histImg1)).isFile());
+      assert.ok((await fs.stat(histImg2)).isFile());
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  } finally {
+    attachments.dispose();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('POST /api/sessions/:id/prompt returns 202 ACK immediately, auto-loads unloaded sessions, and validates inputs', async () => {
+  const { EventEmitter } = await import('node:events');
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-webui-http-prompt-'));
+  const attachments = new AttachmentStore(path.join(tmpDir, 'uploads'));
+  try {
+    let releasePrompt: (() => void) | null = null;
+    let acpLoadCount = 0;
+    const acpPrompts: Array<{ sessionId: string; prompt: Array<Record<string, unknown>> }> = [];
+
+    const fakeAcp = Object.assign(new EventEmitter(), {
+      async recycle() {},
+      async request(method: string, params: Record<string, unknown>) {
+        if (method === 'session/load') {
+          acpLoadCount += 1;
+          if (params.sessionId === 'missing-session-id') {
+            throw new Error('Session not found: missing-session-id');
+          }
+          return { sessionId: String(params.sessionId), configOptions: [] };
+        }
+        if (method === 'session/list') {
+          return {
+            sessions: [{ sessionId: 'sess-unloaded-1', cwd: tmpDir, title: 'Unloaded Session' }],
+          };
+        }
+        if (method === 'session/prompt') {
+          acpPrompts.push({
+            sessionId: String(params.sessionId),
+            prompt: params.prompt as Array<Record<string, unknown>>,
+          });
+          // Stay pending until released so we prove HTTP 202 returns BEFORE the ACP turn finishes
+          await new Promise<void>((resolve) => {
+            releasePrompt = resolve;
+          });
+          return { stopReason: 'end_turn' };
+        }
+        return {};
+      },
+    });
+    const norm = normalizeWorkspacePath(tmpDir);
+    const fakeWorkspaces = {
+      listTrusted: () => [{ id: '1', name: 'tmp', path: tmpDir, normalizedPath: norm, exists: true, source: 'env' as const }],
+      assertTrusted: () => ({ id: '1', name: 'tmp', path: tmpDir, normalizedPath: norm, exists: true, source: 'env' as const }),
+    };
+
+    const mgr = new SessionManager(fakeAcp as never, fakeWorkspaces as never, {
+      initialMetaWaitMs: 0,
+      attachments,
+    });
+    const auth = new AuthService('prompt-ack-test-token-123456');
+    const app = express();
+    app.use(express.json());
+    app.use(
+      '/api',
+      createApiRouter({
+        config: { agySettingsPath: '/nonexistent' } as unknown as ServerConfig,
+        auth,
+        acp: fakeAcp as unknown as AcpClient,
+        cli: {} as unknown as CliBridge,
+        workspaces: fakeWorkspaces as unknown as WorkspaceService,
+        sessions: mgr,
+        attachments,
+      })
+    );
+    const server = http.createServer(app);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    const { port } = server.address() as { port: number };
+    const base = `http://127.0.0.1:${port}`;
+    const headers = {
+      Authorization: 'Bearer prompt-ack-test-token-123456',
+      'Content-Type': 'application/json',
+    };
+
+    try {
+      // 1. Validation failures return 400 without loading ACP session
+      const emptyRes = await fetch(`${base}/api/sessions/sess-unloaded-1/prompt`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ text: '   ' }),
+      });
+      assert.equal(emptyRes.status, 400);
+      assert.equal(acpLoadCount, 0);
+
+      const badAttRes = await fetch(`${base}/api/sessions/sess-unloaded-1/prompt`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ text: 'hello', attachmentIds: ['../bad'] }),
+      });
+      assert.equal(badAttRes.status, 400);
+      assert.equal(acpLoadCount, 0);
+
+      // 2. Non-existent session returns 404
+      const missingRes = await fetch(`${base}/api/sessions/missing-session-id/prompt`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ text: 'hello', cwd: tmpDir }),
+      });
+      assert.equal(missingRes.status, 404);
+
+      // 3. Unloaded valid session auto-loads and returns 202 IMMEDIATELY while ACP prompt is still running
+      assert.equal(mgr.getCachedSnapshot('sess-unloaded-1'), null);
+      const okRes = await fetch(`${base}/api/sessions/sess-unloaded-1/prompt`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ text: '网络抖动也不能丢消息', cwd: tmpDir }),
+      });
+      assert.equal(okRes.status, 202);
+      const ack = (await okRes.json()) as {
+        ok: boolean;
+        message: { id: string; role: string; blocks: Array<{ kind: string; text?: string }> };
+      };
+      assert.equal(ack.ok, true);
+      assert.equal(ack.message.role, 'user');
+      assert.equal(ack.message.blocks[0]?.text, '网络抖动也不能丢消息');
+
+      // Turn is still active in background right after 202 ACK
+      const duringSnap = mgr.getCachedSnapshot('sess-unloaded-1');
+      assert.ok(duringSnap);
+      assert.equal(duringSnap.isRunning, true);
+      assert.equal(duringSnap.messages.length, 1);
+      assert.equal(duringSnap.messages[0].id, ack.message.id);
+      assert.equal(acpPrompts.length, 1);
+      assert.ok(releasePrompt);
+
+      // Release background ACP turn and confirm clean completion
+      (releasePrompt as () => void)();
+      await new Promise((r) => setTimeout(r, 20));
+      const afterSnap = mgr.getCachedSnapshot('sess-unloaded-1');
+      assert.ok(afterSnap);
+      assert.equal(afterSnap.isRunning, false);
+      assert.equal(afterSnap.lastError, null);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  } finally {
+    attachments.dispose();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('R8-01/02/03/04/06: AttachmentStore ENOENT recovery & ext fallback, HTTP control endpoints, preferredConfig, cursorExpired, desktop reload broadcast, and multi-brainRoot hydration', async () => {
+  const { EventEmitter } = await import('node:events');
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-webui-r8-'));
+  const uploadDir = path.join(tmpDir, 'uploads');
+  const attachments = new AttachmentStore(uploadDir);
+  try {
+    // 1. R8-02: Missing/octet-stream MIME falls back for safe raster image extensions (never SVG),
+    //    and survives external deletion of the temp upload directory without sticky ENOENT.
+    const pngBytes = Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex');
+    const savedNoMimePng = await attachments.saveBuffer(pngBytes, 'photo.JPG', 'application/octet-stream');
+    assert.equal(savedNoMimePng.kind, 'image');
+    assert.equal(savedNoMimePng.mimeType, 'image/jpeg');
+
+    const savedSvg = await attachments.saveBuffer(Buffer.from('<svg></svg>', 'utf8'), 'x.svg', 'application/octet-stream');
+    assert.equal(savedSvg.kind, 'file'); // Never promoted to inline image!
+
+    // Simulate OS tmpdir cleanup removing uploadDir completely (both async & sync paths recover)
+    await fs.rm(uploadDir, { recursive: true, force: true });
+    const recovered = await attachments.saveBuffer(pngBytes, 'after-clean.png', '');
+    assert.equal(recovered.kind, 'image');
+    assert.equal(recovered.mimeType, 'image/png');
+    assert.ok((await attachments.readBuffer(recovered.attachmentId))?.equals(pngBytes));
+
+    await fs.rm(uploadDir, { recursive: true, force: true });
+    const recoveredSync = attachments.saveBufferSync(pngBytes, 'after-clean-sync.webp', '');
+    assert.equal(recoveredSync.kind, 'image');
+    assert.equal(recoveredSync.mimeType, 'image/webp');
+    assert.ok((await attachments.readBuffer(recoveredSync.attachmentId))?.equals(pngBytes));
+
+    // 2. R8-01/03/04: preferredConfig on auto-load, reloaded flag, deterministic replay IDs,
+    //    cursorExpired on unknown cursor, desktop subscriber limit preservation, & HTTP cancel/permission/elicitation
+    const appliedConfigs: Array<{ configId: string; value: string }> = [];
+    const cancelledSessions: string[] = [];
+    let promptCount = 0;
+
+    const fakeAcp = Object.assign(new EventEmitter(), {
+      async recycle() {},
+      async notify(method: string, params: Record<string, unknown>) {
+        if (method === 'session/cancel') {
+          cancelledSessions.push(String(params.sessionId));
+        }
+      },
+      async request(method: string, params: Record<string, unknown>) {
+        if (method === 'session/list') {
+          return {
+            sessions: [{ sessionId: 'sess-r8-1', cwd: tmpDir, title: 'R8 Session' }],
+          };
+        }
+        if (method === 'session/load') {
+          const sid = String(params.sessionId);
+          // Emit 6 short alternating messages so mobile ('auto', 2-10 msgs) vs desktop ('auto-desktop', 4-16 msgs) behave cleanly
+          for (let i = 0; i < 6; i++) {
+            const roleUpdate = i % 2 === 0 ? 'user_message_chunk' : 'agent_message_chunk';
+            fakeAcp.emit('notification', {
+              method: 'session/update',
+              params: {
+                sessionId: sid,
+                update: { sessionUpdate: roleUpdate, content: { type: 'text', text: `msg-${i} ` + 'x'.repeat(500) } },
+              },
+            });
+          }
+          return {
+            sessionId: sid,
+            configOptions: [
+              {
+                id: 'model',
+                category: 'model',
+                name: 'Model',
+                currentValue: 'default-model',
+                options: [
+                  { value: 'default-model', name: 'Default' },
+                  { value: 'custom-pro', name: 'Custom Pro' },
+                ],
+              },
+              {
+                id: 'thought_level',
+                category: 'thought_level',
+                name: 'Thought',
+                currentValue: 'medium',
+                options: [
+                  { value: 'medium', name: 'Medium' },
+                  { value: 'high', name: 'High' },
+                ],
+              },
+            ],
+          };
+        }
+        if (method === 'session/set_config_option') {
+          appliedConfigs.push({ configId: String(params.configId), value: String(params.value) });
+          return {};
+        }
+        if (method === 'session/prompt') {
+          promptCount += 1;
+          return { stopReason: 'end_turn' };
+        }
+        return {};
+      },
+    });
+    const norm = normalizeWorkspacePath(tmpDir);
+    const fakeWorkspaces = {
+      listTrusted: () => [{ id: '1', name: 'tmp', path: tmpDir, normalizedPath: norm, exists: true, source: 'env' as const }],
+      assertTrusted: () => ({ id: '1', name: 'tmp', path: tmpDir, normalizedPath: norm, exists: true, source: 'env' as const }),
+    };
+
+    const mgr = new SessionManager(fakeAcp as never, fakeWorkspaces as never, {
+      initialMetaWaitMs: 0,
+      attachments,
+    });
+    const auth = new AuthService('r8-regression-token-123456');
+    const app = express();
+    app.use(express.json());
+    app.use(
+      '/api',
+      createApiRouter({
+        config: { agySettingsPath: '/nonexistent' } as unknown as ServerConfig,
+        auth,
+        acp: fakeAcp as unknown as AcpClient,
+        cli: {} as unknown as CliBridge,
+        workspaces: fakeWorkspaces as unknown as WorkspaceService,
+        sessions: mgr,
+        attachments,
+      })
+    );
+    const server = http.createServer(app);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    const { port } = server.address() as { port: number };
+    const base = `http://127.0.0.1:${port}`;
+    const headers = {
+      Authorization: 'Bearer r8-regression-token-123456',
+      'Content-Type': 'application/json',
+    };
+
+    try {
+      // 2a. Auto-load via POST /prompt restores preferredConfig and returns reloaded: true
+      const firstPromptRes = await fetch(`${base}/api/sessions/sess-r8-1/prompt`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          text: 'hello after restart',
+          cwd: tmpDir,
+          preferredConfig: { model: 'custom-pro', thoughtLevel: 'high' },
+        }),
+      });
+      assert.equal(firstPromptRes.status, 202);
+      const firstAck = (await firstPromptRes.json()) as { ok: boolean; reloaded: boolean };
+      assert.equal(firstAck.ok, true);
+      assert.equal(firstAck.reloaded, true);
+      assert.deepEqual(appliedConfigs, [
+        { configId: 'model', value: 'custom-pro' },
+        { configId: 'thought_level', value: 'high' },
+      ]);
+
+      // Subsequent prompt on already-loaded session returns reloaded: false
+      const secondPromptRes = await fetch(`${base}/api/sessions/sess-r8-1/prompt`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ text: 'follow up' }),
+      });
+      assert.equal(secondPromptRes.status, 202);
+      const secondAck = (await secondPromptRes.json()) as { ok: boolean; reloaded: boolean };
+      assert.equal(secondAck.reloaded, false);
+      assert.equal(promptCount, 2);
+
+      // 2b. Deterministic replay IDs & cursorExpired on unknown cursor
+      const snapAll = mgr.getCachedSnapshot('sess-r8-1', 0);
+      assert.ok(snapAll);
+      assert.equal(snapAll.messages[0].id, 'msg_r_sess-r8-_0');
+      const stalePage = await mgr.getMessagesBefore('sess-r8-1', 'msg_nonexistent_old_cursor', 10, tmpDir);
+      assert.equal(stalePage.cursorExpired, true);
+      assert.equal(stalePage.hasMoreMessages, true);
+      const topPage = await mgr.getMessagesBefore('sess-r8-1', 'msg_r_sess-r8-_0', 10, tmpDir);
+      assert.equal(topPage.cursorExpired, undefined);
+      assert.equal(topPage.hasMoreMessages, false);
+
+      // 2c. Reload broadcast respects subscriber's stored 'auto-desktop' limit instead of truncating to mobile 'auto'
+      const receivedSnapshots: number[] = [];
+      const fakeDesktopWs = {
+        readyState: 1,
+        OPEN: 1,
+        send(raw: string) {
+          const parsed = JSON.parse(raw) as { type: string; snapshot?: { messages: unknown[] } };
+          if (parsed.type === 'session_snapshot' && parsed.snapshot) {
+            receivedSnapshots.push(parsed.snapshot.messages.length);
+          }
+        },
+      };
+      await mgr.subscribe(fakeDesktopWs as never, 'sess-r8-1', true, undefined, 'auto-desktop');
+      await mgr.loadOrGetSession('sess-r8-1', tmpDir, true, undefined, 'auto-desktop');
+      assert.equal(receivedSnapshots.length, 1);
+      assert.ok(receivedSnapshots[0] >= 4, `Expected desktop broadcast >= 4 messages, got ${receivedSnapshots[0]}`);
+
+      // 2d. HTTP control endpoints: cancel, permission response, elicitation response
+      const cancelRes = await fetch(`${base}/api/sessions/sess-r8-1/cancel`, { method: 'POST', headers });
+      assert.equal(cancelRes.status, 200);
+      assert.deepEqual(cancelledSessions, ['sess-r8-1']);
+
+      let permOutcome: unknown = null;
+      fakeAcp.emit('serverRequest', {
+        id: 77,
+        method: 'session/request_permission',
+        params: {
+          sessionId: 'sess-r8-1',
+          toolCall: { toolCallId: 'tc-r8', kind: 'execute', title: 'git push' },
+          options: [{ optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' }],
+        },
+        respond: (r: unknown) => {
+          permOutcome = r;
+        },
+        reject: () => {},
+      });
+      const pendingPermId = mgr.getAllPendingInteractions().permissions[0]?.requestId;
+      assert.ok(pendingPermId);
+      const permRes = await fetch(`${base}/api/sessions/sess-r8-1/permissions/${encodeURIComponent(pendingPermId)}`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ outcome: 'selected', optionId: 'allow_once' }),
+      });
+      assert.equal(permRes.status, 200);
+      assert.deepEqual(permOutcome, { outcome: { outcome: 'selected', optionId: 'allow_once' } });
+
+      let elicitReply: unknown = null;
+      fakeAcp.emit('serverRequest', {
+        id: '88',
+        method: 'elicitation/create',
+        params: {
+          sessionId: 'sess-r8-1',
+          mode: 'form',
+          message: 'Choose option',
+          requestedSchema: { type: 'object', properties: { q1: { type: 'string' } } },
+        },
+        respond: (r: unknown) => {
+          elicitReply = r;
+        },
+        reject: () => {},
+      });
+      const pendingElicitId = mgr.getAllPendingInteractions().elicitations[0]?.requestId;
+      assert.ok(pendingElicitId);
+      const elicitRes = await fetch(`${base}/api/sessions/sess-r8-1/elicitations/${encodeURIComponent(pendingElicitId)}`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ action: 'accept', content: { q1: 'yes' } }),
+      });
+      assert.equal(elicitRes.status, 200);
+      assert.deepEqual(elicitReply, { action: 'accept', content: { q1: 'yes' } });
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+
+    // 3. R8-06: Multi-brainRoot fallback (continue instead of early return) & duplicate short prompt disambiguation
+    const brainRoot1 = path.join(tmpDir, 'brain-empty');
+    const brainRoot2 = path.join(tmpDir, 'brain-real');
+    const dupSid = '11111111-2222-3333-4444-555555555555';
+    await fs.mkdir(path.join(brainRoot1, dupSid, '.user_uploaded'), { recursive: true }); // Exists but has no transcript!
+    const realUploadDir = path.join(brainRoot2, dupSid, '.user_uploaded');
+    const realLogsDir = path.join(brainRoot2, dupSid, '.system_generated', 'logs');
+    await fs.mkdir(realUploadDir, { recursive: true });
+    await fs.mkdir(realLogsDir, { recursive: true });
+    const img2 = path.join(realUploadDir, 'second_turn.png');
+    await fs.writeFile(img2, pngBytes);
+
+    const lines = [
+      JSON.stringify({ type: 'USER_INPUT', content: '<USER_REQUEST>\n看下这个\n</USER_REQUEST>' }),
+      JSON.stringify({
+        type: 'USER_INPUT',
+        content: `<USER_REQUEST>\n看下这个\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe user has uploaded 1 image(s):\n- ${img2.replace(/\\/g, '/')}\n</ADDITIONAL_METADATA>`,
+      }),
+    ].join('\n');
+    await fs.writeFile(path.join(realLogsDir, 'transcript_full.jsonl'), `${lines}\n`, 'utf8');
+
+    const dupAcp = Object.assign(new EventEmitter(), {
+      async recycle() {},
+      async request(method: string, params: Record<string, unknown>) {
+        if (method === 'session/load') {
+          const sid = String(params.sessionId);
+          dupAcp.emit('notification', {
+            method: 'session/update',
+            params: { sessionId: sid, update: { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: '看下这个' } } },
+          });
+          dupAcp.emit('notification', {
+            method: 'session/update',
+            params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '好的1' } } },
+          });
+          dupAcp.emit('notification', {
+            method: 'session/update',
+            params: { sessionId: sid, update: { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: '看下这个' } } },
+          });
+          return { sessionId: sid, configOptions: [] };
+        }
+        return {};
+      },
+    });
+    const dupStore = new AttachmentStore(path.join(tmpDir, 'dup-uploads'));
+    const dupMgr = new SessionManager(dupAcp as never, fakeWorkspaces as never, {
+      initialMetaWaitMs: 0,
+      attachments: dupStore,
+      brainRoots: [brainRoot1, brainRoot2],
+    });
+    const dupSnap = await dupMgr.loadOrGetSession(dupSid, tmpDir, false, undefined, 0);
+    const userMsgs = dupSnap.messages.filter((m) => m.role === 'user');
+    assert.equal(userMsgs.length, 2);
+    assert.equal(userMsgs[0].blocks.filter((b) => b.kind === 'image').length, 0);
+    assert.equal(userMsgs[1].blocks.filter((b) => b.kind === 'image').length, 1);
+    dupStore.dispose();
+  } finally {
+    attachments.dispose();
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });

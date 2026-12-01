@@ -1,12 +1,19 @@
 import os from 'node:os';
-import { Router, type Request, type Response } from 'express';
+import express, { Router, type Request, type Response } from 'express';
 import type { SystemStatus } from '../shared/protocol.js';
 import type { AcpClient } from './acp-client.js';
+import {
+  AttachmentError,
+  isSafeInlineImageMime,
+  MAX_ATTACHMENT_BYTES,
+  type AttachmentStore,
+} from './attachment-store.js';
 import type { AuthService } from './auth.js';
 import type { CliBridge } from './cli-bridge.js';
-import { readAgySettingsFile, type ServerConfig } from './config.js';
-import type { SessionManager } from './session-manager.js';
+import { readAgySettingsFile, readWebuiVersion, type ServerConfig } from './config.js';
+import { DEFAULT_SESSION_PAGE_LIMIT, type SessionManager, type SessionMessageLimit } from './session-manager.js';
 import { WorkspaceError, type WorkspaceService } from './workspace-service.js';
+import { parseAttachmentIds, parseImages, parsePreferredConfig } from './ws-guard.js';
 
 export interface RouteDeps {
   config: ServerConfig;
@@ -15,23 +22,36 @@ export interface RouteDeps {
   cli: CliBridge;
   workspaces: WorkspaceService;
   sessions: SessionManager;
+  attachments?: AttachmentStore;
   disconnectAllSockets?: () => void;
 }
 
 export function createApiRouter(deps: RouteDeps): Router {
   const router = Router();
-  const { config, auth, acp, cli, workspaces, sessions, disconnectAllSockets } = deps;
+  const { config, auth, acp, cli, workspaces, sessions, attachments, disconnectAllSockets } = deps;
 
   // Public auth endpoints
   router.get('/auth/me', (req: Request, res: Response) => {
-    res.json({ authenticated: auth.isAuthenticatedRequest(req) });
+    const result = auth.authenticateRequest(req);
+    if (result.rateLimited) {
+      const retryAfter = result.retryAfterSec ?? 60;
+      res.setHeader('Retry-After', String(retryAfter));
+      res.status(429).json({
+        authenticated: false,
+        error: `Too many authentication attempts. Retry in ${retryAfter}s.`,
+      });
+      return;
+    }
+    res.json({ authenticated: result.authenticated });
   });
 
   router.post('/auth/login', (req: Request, res: Response) => {
-    const ip = req.ip || req.socket.remoteAddress || 'unknown';
+    const ip = auth.getClientIp(req);
+    const clientMeta = auth.formatClientLogMeta(req);
     const limit = auth.checkLoginRateLimit(ip);
     if (!limit.allowed) {
       const retryAfter = limit.retryAfterSec ?? 60;
+      console.warn(`[auth] ${new Date().toISOString()} login rate-limited ${clientMeta} retryAfter=${retryAfter}s`);
       res.setHeader('Retry-After', String(retryAfter));
       res.status(429).json({
         error: `Too many login attempts. Retry in ${retryAfter}s.`,
@@ -41,17 +61,30 @@ export function createApiRouter(deps: RouteDeps): Router {
 
     const token = typeof req.body?.token === 'string' ? req.body.token : '';
     if (!auth.verifyRawToken(token)) {
+      auth.recordGlobalAuthFailure();
+      console.warn(`[auth] ${new Date().toISOString()} login failed ${clientMeta}`);
       res.status(401).json({ error: 'Invalid access token' });
       return;
     }
 
     auth.clearLoginRateLimit(ip);
     auth.setSessionCookie(res, req);
+    console.log(`[auth] ${new Date().toISOString()} login ok ${clientMeta}`);
     res.json({ ok: true });
   });
 
   router.post('/auth/logout', (req: Request, res: Response) => {
-    if (auth.isAuthenticatedRequest(req)) {
+    const result = auth.authenticateRequest(req);
+    if (result.rateLimited) {
+      const retryAfter = result.retryAfterSec ?? 60;
+      res.setHeader('Retry-After', String(retryAfter));
+      res.status(429).json({
+        error: `Too many authentication attempts. Retry in ${retryAfter}s.`,
+      });
+      return;
+    }
+    if (result.authenticated) {
+      console.log(`[auth] ${new Date().toISOString()} logout ${auth.formatClientLogMeta(req)}`);
       auth.revokeAllSessions();
       disconnectAllSockets?.();
     }
@@ -69,6 +102,7 @@ export function createApiRouter(deps: RouteDeps): Router {
       const learned = sessions.getLearnedDefaults();
       const fallback = cli.getDefaultSessionOptions();
       const payload: SystemStatus = {
+        webuiVersion: readWebuiVersion(config.projectRoot || undefined),
         agyVersion,
         acpServerName: acpStatus.serverName,
         acpConnected: acpStatus.connected,
@@ -117,12 +151,29 @@ export function createApiRouter(deps: RouteDeps): Router {
   router.get('/sessions', async (req: Request, res: Response) => {
     try {
       const workspace = typeof req.query.workspace === 'string' ? req.query.workspace : undefined;
+      const force = req.query.refresh === '1' || req.query.refresh === 'true';
       if (workspace) {
         workspaces.assertTrusted(workspace);
       }
-      // Strictly restrict session enumeration to trustedWorkspaces
-      const list = await sessions.listSessions(workspace, false);
-      res.json({ sessions: list });
+      // Strictly restrict session enumeration to trustedWorkspaces; enrich with cached/SWR local disk sizes
+      // using a bounded wait budget so slow CLI cold starts never stall sidebar loading.
+      const sizeWaitBudgetMs = force
+        ? (config.sessionSizeRefreshWaitMs ?? 2000)
+        : (config.sessionSizeWaitMs ?? 500);
+      const [list, sizeMap] = await Promise.all([
+        sessions.listSessions(workspace, false),
+        typeof cli.getConversationSizes === 'function'
+          ? cli.getConversationSizes(force, sizeWaitBudgetMs).catch(() => new Map<string, string>())
+          : Promise.resolve(new Map<string, string>()),
+      ]);
+      const enriched =
+        sizeMap.size > 0
+          ? list.map((s) => {
+              const size = sizeMap.get(s.sessionId);
+              return size ? { ...s, size } : s;
+            })
+          : list;
+      res.json({ sessions: enriched });
     } catch (err) {
       handleRouteError(res, err);
     }
@@ -147,14 +198,233 @@ export function createApiRouter(deps: RouteDeps): Router {
     try {
       const cwd = typeof req.query.cwd === 'string' ? req.query.cwd : undefined;
       const reload = req.query.reload === '1' || req.query.reload === 'true';
+      const rawLimit = typeof req.query.limit === 'string' ? req.query.limit.trim().toLowerCase() : '';
+      let messageLimit: SessionMessageLimit = 'auto';
+      if (rawLimit === 'auto-desktop') {
+        messageLimit = 'auto-desktop';
+      } else if (rawLimit !== '' && rawLimit !== 'auto') {
+        const parsed = Number(rawLimit);
+        if (Number.isFinite(parsed) && parsed === 0) {
+          messageLimit = undefined;
+        } else if (Number.isFinite(parsed) && parsed > 0) {
+          messageLimit = Math.min(500, Math.floor(parsed));
+        }
+      }
       const model = typeof req.query.model === 'string' && req.query.model.trim() ? req.query.model.trim() : undefined;
       const thoughtLevel =
         typeof req.query.thoughtLevel === 'string' && req.query.thoughtLevel.trim()
           ? req.query.thoughtLevel.trim()
           : undefined;
       const preferredConfig = model || thoughtLevel ? { model, thoughtLevel } : undefined;
-      const snapshot = await sessions.loadOrGetSession(req.params.id, cwd, reload, preferredConfig);
+      const startedAt = Date.now();
+      const snapshot = await sessions.loadOrGetSession(req.params.id, cwd, reload, preferredConfig, messageLimit);
+      const loadMs = Date.now() - startedAt;
+      console.log(
+        `[session] ${new Date().toISOString()} load id=${req.params.id.slice(0, 8)} messages=${snapshot.messages.length}/${snapshot.totalMessages ?? snapshot.messages.length} loadMs=${loadMs}`
+      );
       res.json(snapshot);
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  router.get('/sessions/:id/messages', async (req: Request, res: Response) => {
+    try {
+      const before = typeof req.query.before === 'string' ? req.query.before.trim() : '';
+      if (!before) {
+        res.status(400).json({ error: 'Missing required query parameter: before' });
+        return;
+      }
+      const cwd = typeof req.query.cwd === 'string' ? req.query.cwd : undefined;
+      const rawLimit = typeof req.query.limit === 'string' ? Number(req.query.limit) : DEFAULT_SESSION_PAGE_LIMIT;
+      const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(200, Math.floor(rawLimit)) : DEFAULT_SESSION_PAGE_LIMIT;
+      const page = await sessions.getMessagesBefore(req.params.id, before, limit, cwd);
+      res.json(page);
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  router.get('/sessions/:id/tools/:toolCallId', async (req: Request, res: Response) => {
+    try {
+      const cwd = typeof req.query.cwd === 'string' ? req.query.cwd : undefined;
+      const tool = await sessions.getToolCallDetail(req.params.id, req.params.toolCallId, cwd);
+      if (!tool) {
+        res.status(404).json({ error: 'Tool call detail not found' });
+        return;
+      }
+      res.json({ tool });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  router.post('/sessions/:id/prompt', async (req: Request, res: Response) => {
+    try {
+      const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+      if (body.text !== undefined && typeof body.text !== 'string') {
+        res.status(400).json({ error: 'prompt text must be a string' });
+        return;
+      }
+      const text = typeof body.text === 'string' ? body.text : '';
+      const cwd = typeof body.cwd === 'string' && body.cwd.trim() ? body.cwd.trim() : undefined;
+      const images = parseImages(body.images);
+      if (images === null) {
+        res.status(400).json({ error: 'prompt images must be an array of valid image attachments' });
+        return;
+      }
+      const attachmentIds = parseAttachmentIds(body.attachmentIds);
+      if (attachmentIds === null) {
+        res.status(400).json({ error: 'prompt attachmentIds must be an array of valid attachment IDs' });
+        return;
+      }
+      const preferredConfig = parsePreferredConfig(body.preferredConfig);
+      if (preferredConfig === null) {
+        res.status(400).json({ error: 'prompt preferredConfig must be an object' });
+        return;
+      }
+      const { message, reloaded, completion } = await sessions.acceptAndStartPrompt(
+        req.params.id,
+        text,
+        images,
+        attachmentIds,
+        cwd,
+        preferredConfig
+      );
+      void completion.catch(() => {});
+      res.status(202).json({ ok: true, message, reloaded });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  router.post('/sessions/:id/cancel', async (req: Request, res: Response) => {
+    try {
+      await sessions.cancelTurn(req.params.id);
+      res.json({ ok: true });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  router.post('/sessions/:id/permissions/:requestId', (req: Request, res: Response) => {
+    try {
+      const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+      const outcome = body.outcome;
+      if (outcome !== 'selected' && outcome !== 'cancelled') {
+        res.status(400).json({ error: 'permission outcome must be selected or cancelled' });
+        return;
+      }
+      const optionId = typeof body.optionId === 'string' ? body.optionId : undefined;
+      const resolved = sessions.respondPermission(req.params.id, req.params.requestId, outcome, optionId);
+      res.json({ ok: true, resolved });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  router.post('/sessions/:id/elicitations/:requestId', (req: Request, res: Response) => {
+    try {
+      const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+      const action = body.action;
+      if (action !== 'accept' && action !== 'decline' && action !== 'cancel') {
+        res.status(400).json({ error: 'elicitation action must be accept, decline, or cancel' });
+        return;
+      }
+      if (body.content !== undefined && (!body.content || typeof body.content !== 'object' || Array.isArray(body.content))) {
+        res.status(400).json({ error: 'elicitation content must be an object' });
+        return;
+      }
+      const resolved = sessions.respondElicitation(
+        req.params.id,
+        req.params.requestId,
+        action,
+        body.content as Record<string, unknown> | undefined
+      );
+      res.json({ ok: true, resolved });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  router.post(
+    '/uploads',
+    express.raw({ type: 'application/octet-stream', limit: MAX_ATTACHMENT_BYTES }),
+    async (req: Request, res: Response) => {
+      try {
+        if (!attachments) {
+          res.status(503).json({ error: 'Attachment uploads are not enabled' });
+          return;
+        }
+        if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
+          res.status(400).json({ error: 'Uploaded file body is empty' });
+          return;
+        }
+        const rawHeaderName = req.headers['x-file-name'];
+        const rawName =
+          typeof rawHeaderName === 'string'
+            ? decodeHeaderFileName(rawHeaderName)
+            : typeof req.query.name === 'string'
+              ? req.query.name
+              : undefined;
+        const rawHeaderMime = req.headers['x-file-mime'];
+        const rawMime =
+          typeof rawHeaderMime === 'string'
+            ? rawHeaderMime
+            : typeof req.query.mimeType === 'string'
+              ? req.query.mimeType
+              : undefined;
+        const stored = await attachments.saveBuffer(req.body, rawName, rawMime);
+        res.status(201).json(attachments.toPublicMeta(stored));
+      } catch (err) {
+        handleRouteError(res, err);
+      }
+    }
+  );
+
+  router.get('/attachments/:id', async (req: Request, res: Response) => {
+    try {
+      if (!attachments) {
+        res.status(404).json({ error: 'Attachment not found' });
+        return;
+      }
+      const id = req.params.id;
+      if (req.query.preview === '1' || req.query.preview === 'true') {
+        const preview = await attachments.readTextPreview(id);
+        if (!preview) {
+          res.status(404).json({ error: '附件不存在或已过期清理' });
+          return;
+        }
+        res.json(preview);
+        return;
+      }
+
+      const meta = attachments.get(id);
+      if (!meta) {
+        res.status(404).json({ error: '附件不存在或已过期清理' });
+        return;
+      }
+      const buf = await attachments.readBuffer(id);
+      if (!buf) {
+        res.status(404).json({ error: '附件文件不存在或已过期清理' });
+        return;
+      }
+
+      const forceDownload = req.query.download === '1' || req.query.download === 'true';
+      const allowInline = !forceDownload && isSafeInlineImageMime(meta.mimeType);
+      const encodedName = encodeURIComponent(meta.name);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cache-Control', 'private, max-age=3600');
+      res.setHeader('Content-Type', meta.mimeType || 'application/octet-stream');
+      if (allowInline) {
+        res.setHeader('Content-Disposition', `inline; filename*=UTF-8''${encodedName}`);
+      } else {
+        // Force sandbox + attachment disposition for non-raster files (prevents SVG/HTML stored XSS)
+        res.setHeader('Content-Security-Policy', 'sandbox');
+        res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodedName}`);
+      }
+      res.setHeader('Content-Length', String(buf.length));
+      res.end(buf);
     } catch (err) {
       handleRouteError(res, err);
     }
@@ -245,12 +515,24 @@ export function sanitizeSettingsForDisplay(value: unknown, parentKey = ''): unkn
   return value;
 }
 
+function decodeHeaderFileName(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
 function handleRouteError(res: Response, err: unknown): void {
-  if (err instanceof WorkspaceError) {
+  if (err instanceof WorkspaceError || err instanceof AttachmentError) {
     res.status(err.statusCode).json({ error: err.message });
     return;
   }
   const msg = err instanceof Error ? err.message : String(err);
-  const statusCode = /^Session not found:/i.test(msg) ? 404 : /unsupported/i.test(msg) ? 400 : 500;
+  const statusCode = /^Session not found:/i.test(msg)
+    ? 404
+    : /unsupported|^Prompt cannot be empty$|附件已失效/i.test(msg)
+      ? 400
+      : 500;
   res.status(statusCode).json({ error: msg });
 }
