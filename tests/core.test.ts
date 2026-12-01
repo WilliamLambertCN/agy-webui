@@ -8,7 +8,7 @@ import zlib from 'node:zlib';
 import express from 'express';
 import { WebSocket, WebSocketServer } from 'ws';
 import { buildElicitationContent } from '../client/lib/elicitation.js';
-import { parseFileLinkHref } from '../client/lib/fileLinks.js';
+import { formatToolCardTitle, parseFileLinkHref, toDisplayRelativePath } from '../client/lib/fileLinks.js';
 import { AcpClient } from '../server/acp-client.js';
 import { AttachmentStore } from '../server/attachment-store.js';
 import {
@@ -3563,6 +3563,26 @@ test('R8-01/02/03/04/06: AttachmentStore ENOENT recovery & ext fallback, HTTP co
       });
       assert.equal(elicitRes.status, 200);
       assert.deepEqual(elicitReply, { action: 'accept', content: { q1: 'yes' } });
+
+      // 2e. Unmatched /api/* route returns clean JSON 404 (never raw Express HTML), and selected permission requires optionId
+      const badPermRes = await fetch(`${base}/api/sessions/sess-r8-1/permissions/perm-missing-opt`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ outcome: 'selected' }),
+      });
+      assert.equal(badPermRes.status, 400);
+      assert.equal(
+        parseClientWsMessage(
+          JSON.stringify({ type: 'permission_response', sessionId: 's1', requestId: 'r1', outcome: 'selected' })
+        ).ok,
+        false
+      );
+
+      const unknownApiRes = await fetch(`${base}/api/does-not-exist`, { method: 'POST', headers });
+      assert.equal(unknownApiRes.status, 404);
+      assert.match(unknownApiRes.headers.get('content-type') || '', /application\/json/i);
+      const unknownJson = (await unknownApiRes.json()) as { error: string };
+      assert.match(unknownJson.error, /API endpoint not found/i);
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
@@ -3626,4 +3646,76 @@ test('R8-01/02/03/04/06: AttachmentStore ENOENT recovery & ext fallback, HTTP co
     attachments.dispose();
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('toDisplayRelativePath and formatToolCardTitle shorten workspace file paths and strip redundant File prefix safely', () => {
+  const winCwd = 'D:\\Projects\\VibeCodingProjects\\Demo\\agy-webui';
+
+  // Windows ACP leading-slash path inside workspace -> relative path without "File "
+  assert.equal(
+    formatToolCardTitle(
+      'File /D:/Projects/VibeCodingProjects/Demo/agy-webui/server/routes.ts',
+      winCwd,
+      'read_file',
+      'read'
+    ),
+    'server/routes.ts'
+  );
+  // Case-insensitive match + trailing suffix preserved
+  assert.equal(
+    formatToolCardTitle(
+      'File d:\\projects\\vibecodingprojects\\demo\\agy-webui\\client\\App.tsx (lines 1-50)',
+      winCwd,
+      'edit_file',
+      'edit'
+    ),
+    'client/App.tsx (lines 1-50)'
+  );
+  // Sibling directory with shared prefix MUST NOT be stripped
+  assert.equal(
+    formatToolCardTitle(
+      'File /D:/Projects/VibeCodingProjects/Demo/agy-webui-2/server/routes.ts',
+      winCwd,
+      'read_file',
+      'read'
+    ),
+    'D:/Projects/VibeCodingProjects/Demo/agy-webui-2/server/routes.ts'
+  );
+  // Outside workspace path keeps full path (with /C:/ cleaned to C:/)
+  assert.equal(
+    toDisplayRelativePath('/C:/Users/alice/AppData/Local/agy-webui/daemon.ps1', winCwd),
+    'C:/Users/alice/AppData/Local/agy-webui/daemon.ps1'
+  );
+  // POSIX workspace path
+  assert.equal(
+    formatToolCardTitle('File /Users/alice/dev/repo/src/index.ts', '/Users/alice/dev/repo', 'write_file', 'write'),
+    'src/index.ts'
+  );
+  // Shell command tool title is untouched (including UNIX `file <path>`)
+  const cmdTitle = 'npm run lint && echo /D:/Projects/VibeCodingProjects/Demo/agy-webui/server/routes.ts';
+  assert.equal(formatToolCardTitle(cmdTitle, winCwd, 'run_command', 'execute'), cmdTitle);
+  const unixFileCmd = 'file /Users/alice/dev/repo/dist/app.bin';
+  assert.equal(formatToolCardTitle(unixFileCmd, '/Users/alice/dev/repo', 'run_command', 'execute'), unixFileCmd);
+  assert.equal(formatToolCardTitle('file /etc/passwd', '/', 'bash', 'execute'), 'file /etc/passwd');
+
+  // Regex escapes inside grep_search titles MUST NOT have their backslashes mangled
+  assert.equal(
+    formatToolCardTitle(
+      'Search "\\d+\\.ts" in D:\\Projects\\VibeCodingProjects\\Demo\\agy-webui\\server\\routes.ts',
+      winCwd,
+      'grep_search',
+      'search'
+    ),
+    'Search "\\d+\\.ts" in server/routes.ts'
+  );
+
+  // Root cwd (`D:\` and `/`) avoids double-slash prefix bug, and exact workspace root collapses to `.`
+  assert.equal(toDisplayRelativePath('/D:/Projects/app.ts', 'D:\\'), 'Projects/app.ts');
+  assert.equal(toDisplayRelativePath('/etc/hosts', '/'), 'etc/hosts');
+  assert.equal(formatToolCardTitle('File /D:/Projects/app.ts', 'D:\\', 'read_file', 'read'), 'Projects/app.ts');
+  assert.equal(formatToolCardTitle('File /etc/hosts', '/', 'read_file', 'read'), 'etc/hosts');
+  assert.equal(
+    formatToolCardTitle('D:\\Projects\\VibeCodingProjects\\Demo\\agy-webui', winCwd, 'list_dir', 'read'),
+    '.'
+  );
 });

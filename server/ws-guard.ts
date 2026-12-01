@@ -186,11 +186,14 @@ export function parseClientWsMessage(
         msg: { type: 'set_mode', sessionId: parsed.sessionId, modeId: parsed.modeId },
       };
 
-    case 'permission_response':
+    case 'permission_response': {
+      const optionId =
+        typeof parsed.optionId === 'string' && parsed.optionId.trim() ? parsed.optionId.trim() : undefined;
       if (
         !isNonEmptyString(parsed.sessionId) ||
         !isNonEmptyString(parsed.requestId) ||
-        (parsed.outcome !== 'selected' && parsed.outcome !== 'cancelled')
+        (parsed.outcome !== 'selected' && parsed.outcome !== 'cancelled') ||
+        (parsed.outcome === 'selected' && !optionId)
       ) {
         return { ok: false, error: 'permission_response has invalid fields' };
       }
@@ -201,9 +204,10 @@ export function parseClientWsMessage(
           sessionId: parsed.sessionId,
           requestId: parsed.requestId,
           outcome: parsed.outcome,
-          optionId: typeof parsed.optionId === 'string' ? parsed.optionId : undefined,
+          optionId,
         },
       };
+    }
 
     case 'elicitation_response':
       if (

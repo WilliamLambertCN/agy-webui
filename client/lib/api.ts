@@ -22,6 +22,22 @@ export class ApiError extends Error {
   }
 }
 
+function parseJsonOrErrorBody(text: string, status: number): unknown {
+  if (!text) return {};
+  try {
+    return JSON.parse(text);
+  } catch {
+    const looksHtml = /^\s*<(?:!doctype|html|head|body)\b/i.test(text);
+    return {
+      error: looksHtml
+        ? status === 404
+          ? '服务端接口不存在（请确认后端服务已重启更新）'
+          : `服务端返回异常页面 (HTTP ${status})`
+        : text.slice(0, 300),
+    };
+  }
+}
+
 async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     credentials: 'same-origin',
@@ -32,14 +48,7 @@ async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
     },
   });
   const text = await res.text();
-  let data: unknown = {};
-  if (text) {
-    try {
-      data = JSON.parse(text);
-    } catch {
-      data = { error: text };
-    }
-  }
+  const data = parseJsonOrErrorBody(text, res.status);
   if (!res.ok) {
     const msg =
       data && typeof data === 'object' && 'error' in data
@@ -234,14 +243,7 @@ export const api = {
         body: file,
       });
       const text = await res.text();
-      let data: unknown = {};
-      if (text) {
-        try {
-          data = JSON.parse(text);
-        } catch {
-          data = { error: text };
-        }
-      }
+      const data = parseJsonOrErrorBody(text, res.status);
       if (!res.ok) {
         const msg =
           data && typeof data === 'object' && 'error' in data

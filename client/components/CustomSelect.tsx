@@ -44,14 +44,12 @@ export function CustomSelect({
   const rootRef = useRef<HTMLDivElement | null>(null);
 
   const toggleOpen = () => {
-    setOpen((prev) => {
-      const next = !prev;
-      if (next) {
-        const selectedIndex = options.findIndex((o) => o.value === value && !o.disabled);
-        setActiveIdx(selectedIndex >= 0 ? selectedIndex : options.findIndex((o) => !o.disabled));
-      }
-      return next;
-    });
+    const next = !open;
+    if (next) {
+      const selectedIndex = options.findIndex((o) => o.value === value && !o.disabled);
+      setActiveIdx(selectedIndex >= 0 ? selectedIndex : options.findIndex((o) => !o.disabled));
+    }
+    setOpen(next);
   };
 
   useEffect(() => {

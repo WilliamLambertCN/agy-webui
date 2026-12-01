@@ -28,6 +28,7 @@ import type {
 } from '@shared/protocol';
 import { api } from '../lib/api';
 import { copyText } from '../lib/clipboard';
+import { formatToolCardTitle, toDisplayRelativePath } from '../lib/fileLinks';
 import { formatRelativeTime } from '../lib/format';
 import type { ImagePreviewTarget } from './ImageLightbox';
 import { MarkdownContent } from './MarkdownContent';
@@ -794,6 +795,8 @@ const ToolCard = React.memo(function ToolCard({
     <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-sky-400" />
   );
 
+  const displayTitle = formatToolCardTitle(tool.title, cwd, tool.name, tool.kind);
+
   return (
     <div className="overflow-hidden rounded-xl border border-slate-200 bg-slate-50/90 dark:border-slate-800 dark:bg-slate-900/60">
       <button
@@ -806,8 +809,11 @@ const ToolCard = React.memo(function ToolCard({
         <span className="shrink-0 rounded bg-slate-200/80 px-1.5 py-0.5 font-mono text-[10px] font-medium text-slate-700 dark:bg-slate-800 dark:text-slate-300">
           {tool.name}
         </span>
-        <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-slate-600 dark:text-slate-300">
-          {tool.title}
+        <span
+          className="min-w-0 flex-1 truncate font-mono text-[11px] text-slate-600 dark:text-slate-300"
+          title={tool.title}
+        >
+          {displayTitle}
         </span>
         {expanded ? (
           <ChevronDown className="h-3.5 w-3.5 shrink-0 text-slate-400" />
@@ -846,8 +852,9 @@ const ToolCard = React.memo(function ToolCard({
                   type="button"
                   onClick={() => onOpenFile({ path: loc.path, cwd, startLine: loc.line, endLine: loc.line })}
                   className="rounded bg-indigo-500/10 px-1.5 py-0.5 font-mono text-[10px] text-indigo-600 transition hover:bg-indigo-500/20 dark:text-indigo-300"
+                  title={loc.path}
                 >
-                  {loc.path}
+                  {toDisplayRelativePath(loc.path, cwd)}
                   {loc.line ? `:${loc.line}` : ''}
                 </button>
               ))}
@@ -872,8 +879,11 @@ const ToolCard = React.memo(function ToolCard({
                   return (
                     <div key={idx} className="overflow-hidden rounded-lg border border-slate-700">
                       {item.path && (
-                        <div className="bg-slate-800 px-2.5 py-1 font-mono text-[10px] text-slate-300">
-                          Diff: {item.path}
+                        <div
+                          className="bg-slate-800 px-2.5 py-1 font-mono text-[10px] text-slate-300"
+                          title={item.path}
+                        >
+                          Diff: {toDisplayRelativePath(item.path, cwd)}
                         </div>
                       )}
                       <pre className="max-h-64 overflow-auto bg-slate-950 p-2.5 font-mono text-[11px] text-slate-200">

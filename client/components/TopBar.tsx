@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   Bell,
@@ -75,18 +75,50 @@ export function TopBar({
 }: TopBarProps) {
   const [copiedField, setCopiedField] = useState<'id' | 'path' | 'title' | null>(null);
   const [infoPopoverOpen, setInfoPopoverOpen] = useState(false);
+  const [popoverPos, setPopoverPos] = useState<{ top: number; left: number } | null>(null);
+  const titleButtonRef = useRef<HTMLButtonElement | null>(null);
   const g5h = usage?.gemini5h;
   const g7d = usage?.geminiWeekly;
   const isHealthy = wsConnected && Boolean(status?.acpConnected);
 
+  const computePopoverPos = useCallback((): { top: number; left: number } | null => {
+    if (typeof window === 'undefined' || window.innerWidth < 640) return null;
+    const rect = titleButtonRef.current?.getBoundingClientRect();
+    if (!rect) return null;
+    const popoverWidth = 384; // matches sm:w-96
+    const maxLeft = Math.max(12, window.innerWidth - popoverWidth - 12);
+    return {
+      top: Math.round(rect.bottom + 8),
+      left: Math.round(Math.max(12, Math.min(rect.left, maxLeft))),
+    };
+  }, []);
+
+  const closeInfoPopover = useCallback(() => {
+    setInfoPopoverOpen(false);
+    setPopoverPos(null);
+  }, []);
+
+  const toggleInfoPopover = useCallback(() => {
+    const next = !infoPopoverOpen;
+    setPopoverPos(next ? computePopoverPos() : null);
+    setInfoPopoverOpen(next);
+  }, [infoPopoverOpen, computePopoverPos]);
+
   useEffect(() => {
     if (!infoPopoverOpen) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setInfoPopoverOpen(false);
+      if (e.key === 'Escape') closeInfoPopover();
+    };
+    const onResize = () => {
+      setPopoverPos(computePopoverPos());
     };
     document.addEventListener('keydown', onKey);
-    return () => document.removeEventListener('keydown', onKey);
-  }, [infoPopoverOpen]);
+    window.addEventListener('resize', onResize);
+    return () => {
+      document.removeEventListener('keydown', onKey);
+      window.removeEventListener('resize', onResize);
+    };
+  }, [infoPopoverOpen, computePopoverPos, closeInfoPopover]);
 
   const copyValue = (field: 'id' | 'path' | 'title', val: string) => {
     if (!val) return;
@@ -142,8 +174,9 @@ export function TopBar({
               }
             />
             <button
+              ref={titleButtonRef}
               type="button"
-              onClick={() => setInfoPopoverOpen((v) => !v)}
+              onClick={toggleInfoPopover}
               className="min-w-0 truncate rounded-md px-1.5 py-0.5 text-left text-sm font-semibold text-slate-900 transition hover:bg-slate-100 active:scale-[0.99] dark:text-slate-100 dark:hover:bg-slate-800"
               title="点击查看完整会话名称、ID 与工作空间路径"
             >
@@ -259,7 +292,7 @@ export function TopBar({
       <div className="flex items-center justify-between gap-2 overflow-x-auto border-t border-slate-100 px-3 py-1 text-[11px] text-slate-500 dark:border-slate-800/80 dark:text-slate-400 sm:hidden">
         <button
           type="button"
-          onClick={() => setInfoPopoverOpen((v) => !v)}
+          onClick={toggleInfoPopover}
           className="flex min-w-0 max-w-44 items-center gap-1 rounded px-1 py-0.5 transition hover:bg-slate-100 active:scale-[0.98] dark:hover:bg-slate-800"
           title="点击查看完整会话与工作空间信息"
         >
@@ -292,11 +325,16 @@ export function TopBar({
       {/* Portal-rendered Session & Workspace Info Popover (never clipped by ChatArea) */}
       {infoPopoverOpen &&
         createPortal(
-          <div className="agy-fade-in fixed inset-0 z-50" onClick={() => setInfoPopoverOpen(false)}>
+          <div className="agy-fade-in fixed inset-0 z-50" onClick={closeInfoPopover}>
             <div className="fixed inset-0 bg-slate-950/25 backdrop-blur-[1px]" />
             <div
               onClick={(e) => e.stopPropagation()}
-              className="agy-pop-down fixed top-14 right-3 left-3 z-10 space-y-3 rounded-2xl border border-slate-300/90 bg-white p-4 text-xs shadow-2xl shadow-slate-900/20 ring-1 ring-slate-900/5 dark:border-slate-600 dark:bg-slate-800 dark:shadow-black/60 dark:ring-white/10 sm:right-auto sm:left-16 sm:w-96"
+              style={
+                popoverPos
+                  ? { top: `${popoverPos.top}px`, left: `${popoverPos.left}px`, right: 'auto' }
+                  : undefined
+              }
+              className="agy-pop-down fixed top-14 right-3 left-3 z-10 space-y-3 rounded-2xl border border-slate-300/90 bg-white p-4 text-xs shadow-2xl shadow-slate-900/20 ring-1 ring-slate-900/5 dark:border-slate-600 dark:bg-slate-800 dark:shadow-black/60 dark:ring-white/10 sm:w-96"
             >
               <div className="flex items-center justify-between border-b border-slate-200 pb-2 dark:border-slate-700">
                 <span className="text-xs font-semibold text-slate-900 dark:text-slate-100">
@@ -304,7 +342,7 @@ export function TopBar({
                 </span>
                 <button
                   type="button"
-                  onClick={() => setInfoPopoverOpen(false)}
+                  onClick={closeInfoPopover}
                   className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-700 dark:hover:text-slate-200"
                   aria-label="关闭详情"
                 >

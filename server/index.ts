@@ -16,6 +16,7 @@ import { WorkspaceService } from './workspace-service.js';
 import { parseClientWsMessage, validateWsOrigin } from './ws-guard.js';
 
 const config = loadServerConfig();
+const webuiVersion = readWebuiVersion(config.projectRoot);
 const auth = new AuthService(config.authToken, config.trustProxy, {
   globalMaxFailures: config.authGlobalMaxFailures,
   globalWindowMs: config.authGlobalWindowMs,
@@ -28,6 +29,7 @@ const acp = new AcpClient({
   processPerSession: config.processPerSession,
   cwd: config.projectRoot,
   env: config.childEnv,
+  clientVersion: webuiVersion,
 });
 const sessions = new SessionManager(acp, workspaces, {
   agySettingsPath: config.agySettingsPath,
@@ -296,7 +298,7 @@ server.listen(config.port, config.host, () => {
   const trusted = workspaces.listTrusted();
   const isLoopback = config.host === '127.0.0.1' || config.host === 'localhost' || config.host === '::1';
   console.log('\n========================================');
-  console.log(`  AGY WebUI v${readWebuiVersion(config.projectRoot)} (Official ACP Bridge)`);
+  console.log(`  AGY WebUI v${webuiVersion} (Official ACP Bridge)`);
   console.log('========================================');
   console.log('  Access URLs:');
   for (const u of urls) console.log(`    - ${u}`);

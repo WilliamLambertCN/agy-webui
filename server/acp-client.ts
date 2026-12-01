@@ -22,6 +22,7 @@ export interface AcpClientOptions {
   processPerSession?: boolean;
   cwd?: string;
   env?: NodeJS.ProcessEnv;
+  clientVersion?: string;
 }
 
 export class AcpClient extends EventEmitter {
@@ -161,7 +162,7 @@ export class AcpClient extends EventEmitter {
           },
           clientInfo: {
             name: 'agy-webui',
-            version: '0.1.0',
+            version: this.options.clientVersion || '0.1.0',
           },
         },
         30_000

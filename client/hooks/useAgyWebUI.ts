@@ -1165,6 +1165,13 @@ export function useAgyWebUI() {
         wsRef.current?.probeOrReconnect();
       })
       .catch((err) => {
+        // Graceful fallback to WS if running backend predates HTTP control routes (e.g. rebuild before server restart)
+        if (err instanceof ApiError && err.status === 404) {
+          if (wsRef.current?.send({ type: 'cancel', sessionId: sid })) {
+            wsRef.current?.probeOrReconnect();
+            return;
+          }
+        }
         wsRef.current?.probeOrReconnect();
         if (err instanceof ApiError && err.status === 401) {
           setAuthenticated(false);
@@ -1236,18 +1243,29 @@ export function useAgyWebUI() {
 
   const respondPermission = useCallback(
     (sessionId: string, requestId: string, outcome: 'selected' | 'cancelled', optionId?: string) => {
+      const clearLocalPermission = () => {
+        setGlobalPermissions((prev) => prev.filter((p) => p.requestId !== requestId));
+        setActiveSession((prev) =>
+          prev && prev.sessionId === sessionId
+            ? { ...prev, pendingPermissions: prev.pendingPermissions.filter((p) => p.requestId !== requestId) }
+            : prev
+        );
+      };
       void api
         .respondPermission(sessionId, requestId, outcome, optionId)
         .then(() => {
-          setGlobalPermissions((prev) => prev.filter((p) => p.requestId !== requestId));
-          setActiveSession((prev) =>
-            prev && prev.sessionId === sessionId
-              ? { ...prev, pendingPermissions: prev.pendingPermissions.filter((p) => p.requestId !== requestId) }
-              : prev
-          );
+          clearLocalPermission();
           wsRef.current?.probeOrReconnect();
         })
         .catch((err) => {
+          // Graceful fallback to WS if running backend predates HTTP permission routes
+          if (err instanceof ApiError && err.status === 404) {
+            if (wsRef.current?.send({ type: 'permission_response', sessionId, requestId, outcome, optionId })) {
+              clearLocalPermission();
+              wsRef.current?.probeOrReconnect();
+              return;
+            }
+          }
           wsRef.current?.probeOrReconnect();
           if (err instanceof ApiError && err.status === 401) {
             setAuthenticated(false);
@@ -1267,21 +1285,32 @@ export function useAgyWebUI() {
       action: 'accept' | 'decline' | 'cancel',
       content?: Record<string, unknown>
     ) => {
+      const clearLocalElicitation = () => {
+        setGlobalElicitations((prev) => prev.filter((e) => e.requestId !== requestId));
+        setActiveSession((prev) =>
+          prev && prev.sessionId === sessionId
+            ? {
+                ...prev,
+                pendingElicitations: (prev.pendingElicitations || []).filter((e) => e.requestId !== requestId),
+              }
+            : prev
+        );
+      };
       void api
         .respondElicitation(sessionId, requestId, action, content)
         .then(() => {
-          setGlobalElicitations((prev) => prev.filter((e) => e.requestId !== requestId));
-          setActiveSession((prev) =>
-            prev && prev.sessionId === sessionId
-              ? {
-                  ...prev,
-                  pendingElicitations: (prev.pendingElicitations || []).filter((e) => e.requestId !== requestId),
-                }
-              : prev
-          );
+          clearLocalElicitation();
           wsRef.current?.probeOrReconnect();
         })
         .catch((err) => {
+          // Graceful fallback to WS if running backend predates HTTP elicitation routes
+          if (err instanceof ApiError && err.status === 404) {
+            if (wsRef.current?.send({ type: 'elicitation_response', sessionId, requestId, action, content })) {
+              clearLocalElicitation();
+              wsRef.current?.probeOrReconnect();
+              return;
+            }
+          }
           wsRef.current?.probeOrReconnect();
           if (err instanceof ApiError && err.status === 401) {
             setAuthenticated(false);

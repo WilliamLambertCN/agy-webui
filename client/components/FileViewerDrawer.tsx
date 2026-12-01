@@ -3,6 +3,7 @@ import { Check, Code2, Copy, Eye, FileCode2, Loader2, X } from 'lucide-react';
 import type { FilePreviewRequest, FilePreviewResponse } from '@shared/protocol';
 import { api } from '../lib/api';
 import { copyText } from '../lib/clipboard';
+import { toDisplayRelativePath } from '../lib/fileLinks';
 import { MarkdownContent } from './MarkdownContent';
 
 interface FileViewerDrawerProps {
@@ -15,7 +16,7 @@ export function FileViewerDrawer({ request, onOpenFile, onClose }: FileViewerDra
   const [data, setData] = useState<FilePreviewResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [copied, setCopied] = useState(false);
+  const [copiedTarget, setCopiedTarget] = useState<'relative' | 'full' | null>(null);
   const [renderMd, setRenderMd] = useState(false);
   const [pathPopoverOpen, setPathPopoverOpen] = useState(false);
   const [entered, setEntered] = useState(false);
@@ -56,6 +57,7 @@ export function FileViewerDrawer({ request, onOpenFile, onClose }: FileViewerDra
     setLoading(true);
     setError(null);
     setData(null);
+    setCopiedTarget(null);
     setRenderMd(false);
     setPathPopoverOpen(false);
 
@@ -151,14 +153,17 @@ export function FileViewerDrawer({ request, onOpenFile, onClose }: FileViewerDra
     : '';
 
   const fullPath = data?.path || request?.path || '';
-  const copyTarget = lineLabel ? `${fullPath}:${lineLabel}` : fullPath;
+  const relativeBasePath = data?.displayPath || toDisplayRelativePath(request?.path || '', request?.cwd);
+  const fullCopyTarget = lineLabel ? `${fullPath}:${lineLabel}` : fullPath;
+  const relativeCopyTarget = lineLabel ? `${relativeBasePath}:${lineLabel}` : relativeBasePath;
 
-  const handleCopyPath = () => {
-    if (!copyTarget) return;
-    void copyText(copyTarget).then((ok) => {
+  const handleCopyPath = (mode: 'relative' | 'full') => {
+    const value = mode === 'relative' ? relativeCopyTarget : fullCopyTarget;
+    if (!value) return;
+    void copyText(value).then((ok) => {
       if (!ok) return;
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1500);
+      setCopiedTarget(mode);
+      window.setTimeout(() => setCopiedTarget((curr) => (curr === mode ? null : curr)), 1500);
     });
   };
 
@@ -195,7 +200,7 @@ export function FileViewerDrawer({ request, onOpenFile, onClose }: FileViewerDra
                 </span>
               )}
               <span className="truncate font-mono text-xs font-semibold text-slate-900 dark:text-slate-100">
-                {data?.displayPath || request?.path || ''}
+                {relativeBasePath}
               </span>
               {lineLabel && (
                 <span className="shrink-0 rounded bg-amber-500/20 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-amber-600 dark:text-amber-300">
@@ -211,15 +216,15 @@ export function FileViewerDrawer({ request, onOpenFile, onClose }: FileViewerDra
                   <span>完整路径{lineLabel ? ` (${lineLabel})` : ''}</span>
                   <button
                     type="button"
-                    onClick={handleCopyPath}
+                    onClick={() => handleCopyPath('full')}
                     className="inline-flex items-center gap-1 text-indigo-500 hover:text-indigo-400"
                   >
-                    {copied ? <Check className="h-3 w-3 text-emerald-500" /> : <Copy className="h-3 w-3" />}
-                    <span>{copied ? '已复制' : '复制'}</span>
+                    {copiedTarget === 'full' ? <Check className="h-3 w-3 text-emerald-500" /> : <Copy className="h-3 w-3" />}
+                    <span>{copiedTarget === 'full' ? '已复制' : '复制'}</span>
                   </button>
                 </div>
                 <div className="break-all rounded-lg bg-slate-100 px-2.5 py-2 font-mono text-[11px] leading-relaxed text-slate-700 dark:bg-slate-950 dark:text-slate-200">
-                  {copyTarget}
+                  {fullCopyTarget}
                 </div>
               </div>
             )}
@@ -239,12 +244,12 @@ export function FileViewerDrawer({ request, onOpenFile, onClose }: FileViewerDra
             )}
             <button
               type="button"
-              onClick={handleCopyPath}
+              onClick={() => handleCopyPath('relative')}
               className="flex items-center gap-1 rounded-lg border border-slate-200 px-2 py-1 text-[11px] font-medium text-slate-600 transition hover:bg-slate-100 active:scale-95 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
-              title="复制文件路径"
+              title="复制相对路径"
             >
-              {copied ? <Check className="h-3.5 w-3.5 text-emerald-500" /> : <Copy className="h-3.5 w-3.5" />}
-              <span className="hidden sm:inline">{copied ? '已复制' : '复制路径'}</span>
+              {copiedTarget === 'relative' ? <Check className="h-3.5 w-3.5 text-emerald-500" /> : <Copy className="h-3.5 w-3.5" />}
+              <span className="hidden sm:inline">{copiedTarget === 'relative' ? '已复制' : '复制相对路径'}</span>
             </button>
             <button
               type="button"
@@ -274,14 +279,14 @@ export function FileViewerDrawer({ request, onOpenFile, onClose }: FileViewerDra
           ) : error ? (
             <div className="m-4 space-y-3 rounded-xl border border-amber-300/80 bg-amber-50 p-4 text-xs text-amber-900 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-200">
               <div className="font-medium">{error}</div>
-              <div className="break-all font-mono text-[11px] text-slate-600 dark:text-slate-400">{copyTarget}</div>
+              <div className="break-all font-mono text-[11px] text-slate-600 dark:text-slate-400">{fullCopyTarget}</div>
               <button
                 type="button"
-                onClick={handleCopyPath}
+                onClick={() => handleCopyPath('full')}
                 className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
               >
-                {copied ? <Check className="h-3.5 w-3.5 text-emerald-500 dark:text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
-                {copied ? '已复制路径' : '复制文件路径'}
+                {copiedTarget === 'full' ? <Check className="h-3.5 w-3.5 text-emerald-500 dark:text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
+                {copiedTarget === 'full' ? '已复制路径' : '复制完整路径'}
               </button>
             </div>
           ) : data && renderMd ? (

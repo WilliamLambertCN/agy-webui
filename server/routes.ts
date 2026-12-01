@@ -315,7 +315,11 @@ export function createApiRouter(deps: RouteDeps): Router {
         res.status(400).json({ error: 'permission outcome must be selected or cancelled' });
         return;
       }
-      const optionId = typeof body.optionId === 'string' ? body.optionId : undefined;
+      const optionId = typeof body.optionId === 'string' && body.optionId.trim() ? body.optionId.trim() : undefined;
+      if (outcome === 'selected' && !optionId) {
+        res.status(400).json({ error: 'permission optionId is required when outcome is selected' });
+        return;
+      }
       const resolved = sessions.respondPermission(req.params.id, req.params.requestId, outcome, optionId);
       res.json({ ok: true, resolved });
     } catch (err) {
@@ -480,6 +484,11 @@ export function createApiRouter(deps: RouteDeps): Router {
     } catch (err) {
       handleRouteError(res, err);
     }
+  });
+
+  // Catch-all JSON 404 for unmatched /api/* endpoints (never fall through to Express HTML error pages)
+  router.use((req: Request, res: Response) => {
+    res.status(404).json({ error: `API endpoint not found: ${req.method} ${req.path}` });
   });
 
   return router;

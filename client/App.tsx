@@ -23,10 +23,15 @@ export default function App() {
   const [filePreviewReq, setFilePreviewReq] = useState<FilePreviewRequest | null>(null);
   const [fileDrawerMounted, setFileDrawerMounted] = useState(false);
   const [previewImage, setPreviewImage] = useState<ImagePreviewTarget | null>(null);
+  const activeCwdRef = useRef<string>('');
+  const currentActiveCwd = ui.activeSession?.cwd || ui.selectedWorkspace || '';
+  useEffect(() => {
+    activeCwdRef.current = currentActiveCwd;
+  }, [currentActiveCwd]);
 
   const openFilePreview = React.useCallback((req: FilePreviewRequest) => {
     setFileDrawerMounted(true);
-    setFilePreviewReq(req);
+    setFilePreviewReq(req.cwd ? req : { ...req, cwd: activeCwdRef.current || undefined });
   }, []);
   const closeImagePreview = React.useCallback(() => {
     setPreviewImage(null);
