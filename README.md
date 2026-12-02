@@ -1,115 +1,181 @@
-# AGY WebUI
+<div align="center">
+  <img src="public/icon.svg" alt="AGY WebUI" width="64" height="64" />
+  <h1>AGY WebUI</h1>
+  <p><strong>Self-hosted, responsive WebUI for Google Antigravity CLI (<code>agy</code>) via the official ACP stdio protocol.</strong></p>
+  <p>
+    <strong>English</strong> · <a href="./README.zh-CN.md">简体中文</a>
+  </p>
+  <p>
+    <img src="https://img.shields.io/badge/Node.js-%3E%3D20-339933?style=flat-square&logo=node.js&logoColor=white" alt="Node.js >= 20" />
+    <img src="https://img.shields.io/badge/Protocol-Official%20ACP-4f46e5?style=flat-square" alt="Official ACP Protocol" />
+    <img src="https://img.shields.io/badge/License-MIT-0ea5e9?style=flat-square" alt="MIT License" />
+  </p>
+</div>
 
-一个可自托管的远程 Web 控制台，基于 Google Antigravity CLI（`agy`）官方公开的 ACP 协议与命令行子命令，让你可以在手机、平板或其他电脑的浏览器中操控本机的 `agy`。
+Control your local `agy` coding agent from your phone, tablet, or desktop browser—with full session interoperability, real-time permission approvals, file/diff preview drawers, quota monitoring, and built-in release updates.
 
-> **合规边界与使用约束**：根据现行 *Google Antigravity Additional Terms of Service*（`https://antigravity.google/terms`），官方已明确允许通过官方支持接口运行未修改的 Antigravity harness（包括通过 **ACP / Agent Client Protocol** 封装第三方 UI 及以 headless 模式调用 CLI）。本项目严格遵守官方条款：仅调用原版 **`agy acp`** 标准 stdio 接口与官方 CLI 命令（只读查询 `agy --version` / `agy models` / `agy conversations list` / `agy agents` / `agy plugin list` / `agy changelog` / `agy -p "/<cmd>" --output-format json`，以及仅在用户手动点击时触发的官方 `agy update`），绝不读取、解析或转发任何 OAuth 凭证，不修改/绕过官方运行时与权限审批，也不存在自定义模型代理循环。请务必将本项目限定为**本人单人私有远程操控本机环境**，严禁多用户共享、汇集（pooling）或转售个人订阅配额，严禁公开暴露未认证端口；如需官方托管方案或企业级 API 计费条款，可同时参考官方 `agy remote-control` 或 `GEMINI_API_KEY` / Vertex AI。
+> **Compliance & Personal-Use Notice**: Under the *Google Antigravity Additional Terms of Service* (`https://antigravity.google/terms`), running an unmodified Antigravity harness through officially supported interfaces (including third-party UIs built on **ACP / Agent Client Protocol** and headless CLI commands) is permitted. AGY WebUI strictly invokes the stock **`agy acp`** stdio interface and official CLI commands (read-only queries plus user-triggered `agy update`). It **never** reads, parses, or forwards OAuth credentials, never bypasses runtime guardrails, and runs no custom model proxy loop. Restrict deployment strictly to **single-user personal remote access** to your own machine; never pool/share/resell personal quotas or expose an unauthenticated port publicly.
+
+> **UI Language Note**: Front-end UI labels and prompts are currently primarily in Simplified Chinese (contributions for English/i18n localization are welcome).
 
 ---
 
-## 核心特性
+## Screenshots
 
-- **工作空间白名单**：自动读取 `~/.gemini/antigravity-cli/settings.json` 中的 `trustedWorkspaces`，支持切换项目并强制阻止越权访问白名单以外的目录。
-- **与本机 CLI 会话完全互通**：可新建会话或续聊本机的历史会话；回到本机终端后用 `agy -c` / `agy -r <id>` / `/resume` 即可看到在 WebUI 上的完整对话与改动。
-- **实时流式与权限审批**：流式展示思考过程（可折叠）、Markdown/代码、工具调用与 Diff；触发 `ask` 规则时网页端实时弹出 **Allow / Reject** 审批卡片并支持提醒音/浏览器通知。
-- **完整指令支持**：
-  - `/` 自动补全 ACP 原生指令（`/plan`、`/compact`、`/goal`、`/boost`、`/swarm` 及 Skills 等）与 WebUI 桥接指令（`/resume`、`/usage`、`/credits`、`/config`、`/permissions`、`/skills`、`/agents`、`/plugin`、`/hooks`、`/changelog`、`/update`、`/help`）；
-  - 点击侧边栏左上角版本号（或 `/update`）即可手动检查 WebUI 远端提交与官方 Antigravity CLI GitHub Releases 新版本及更新说明；仅当检测到新版本且由你确认点击后才执行更新（CLI 更新自动暂停/恢复 `agy acp` 释放文件锁；WebUI 一键自更新默认关闭，开启 `ENABLE_SELF_UPDATE=true` 后支持构建失败自动回滚与 `bootId` 重启就绪探活）；
-  - `@` 快速检索当前工作空间文件并插入路径引用；点击会话或文档中的 `file://` 与 Markdown 相对文件链接打开侧滑预览抽屉，支持抽屉内多级返回/前进（`Alt+←`/`Alt+→`）、相对路径复制、滚动与视图模式恢复及返回闪烁定位；
-  - 支持图片与文件附件上传（图片直传视觉模型、中小文本通过 ACP `embeddedContext` 注入、PDF/大文件保存至独立临时目录零污染 Git 工作区；历史附件默认懒加载、预选与历史图片均支持点击灯箱查看原图）、运行中插话纠偏（Steering）和一键中断（Cancel）。
-- **大会话自适应分页与工具懒加载**：首屏按内容长度动态截取最近 2–10 条消息（凑满至少一屏），上滑无感锚定加载更多；折叠态工具调用详情（`rawInput`/`rawOutput`/Diff）默认剥离并在点击展开时按需拉取，大幅压缩移动端流量与首屏渲染开销；实时展示 `agy` 版本号、上下文窗口占用（tokens / 1M 进度条）、**Gemini & 3P 模型 5H / 7D 额度与刷新倒计时**（切标签/重连自动同步缓存额度）、AI Credits 余额、以及当前工作区的 Git 分支与变更 Diff 审查抽屉。
-- **移动端优化与断线恢复**：支持 PWA 添加到手机主屏幕；切后台/锁屏/断网重连后自动恢复当前会话流与待审批权限卡片。
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/desktop-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/desktop-light.png" />
+    <img src="docs/assets/desktop-light.png" alt="AGY WebUI Desktop Interface (adapts to GitHub light/dark theme)" width="100%" />
+  </picture>
+</p>
+
+<table>
+  <tr>
+    <td align="center" width="28%">
+      <img src="docs/assets/mobile-permission.png" alt="Mobile PWA & Real-Time Permission Approval" width="100%" />
+      <br />
+      <sub><strong>Mobile PWA &amp; Live Approval</strong></sub>
+    </td>
+    <td align="center" width="36%">
+      <img src="docs/assets/file-drawer.png" alt="Slide-Over File Preview Drawer with Line Highlighting" width="100%" />
+      <br />
+      <sub><strong>File Preview Drawer (<code>file://</code> &amp; Relative Links)</strong></sub>
+    </td>
+    <td align="center" width="36%">
+      <img src="docs/assets/updates-modal.png" alt="Unified Updates Center with GitHub Releases Notes" width="100%" />
+      <br />
+      <sub><strong>Updates Center &amp; GitHub Release Notes</strong></sub>
+    </td>
+  </tr>
+</table>
 
 ---
 
-## 快速开始（Windows / macOS / Linux）
+## Architecture Overview
 
-### 环境要求
+```mermaid
+flowchart LR
+  Client["Browser / Mobile PWA\n(React + Vite + Tailwind)"]
+  Server["AGY WebUI Server\n(Express + WebSocket\nAuth / Workspace Guard)"]
+  Acp["Official agy acp\n(JSON-RPC over stdio)"]
+  Cli["Official agy CLI\n(Read-only queries &\nmanual agy update)"]
+  Gh["GitHub Releases\n(Manual check only)"]
 
-1. **Node.js >= 20**；
-2. 已安装并登录 **Antigravity CLI**（终端运行 `agy --version` 正常，且已通过 `agy` 完成账号登录）；
-3. 已在 `~/.gemini/antigravity-cli/settings.json` 的 `trustedWorkspaces` 中配置至少一个工作目录（未配置时默认回退到项目根目录，也可通过 `EXTRA_WORKSPACES` 追加）。
+  Client <-->|"HTTPS / WSS\n(Cookie or Bearer)"| Server
+  Server <-->|"ACP stdio\n(shell: false)"| Acp
+  Server -->|"Allowlisted execFile"| Cli
+  Server -.->|"Optional manual check\n(HTTPS :443 allowlist)"| Gh
+```
 
-### 安装与启动
+---
+
+## Core Features
+
+- **Workspace Sandboxing**: Automatically loads `trustedWorkspaces` from `~/.gemini/antigravity-cli/settings.json` and enforces workspace boundaries across sessions, Git status/diff, and file previews.
+- **Full Local CLI Interoperability**: Create or resume native sessions seamlessly; continue the exact same conversation in your terminal anytime with `agy -c` / `agy -r <id>` / `/resume`.
+- **Real-Time Streaming & Permission Approvals**: Live collapsible thoughts, Markdown/code blocks, tool calls, and diffs; `ask` rules pop up real-time **Allow / Reject** cards with optional chime & browser notifications.
+- **Slash Commands, File Drawer & Attachments**:
+  - `/` autocomplete for native ACP commands (`/plan`, `/compact`, `/goal`, `/boost`, `/swarm`, Skills) and WebUI bridged commands (`/resume`, `/usage`, `/credits`, `/config`, `/permissions`, `/skills`, `/agents`, `/plugin`, `/hooks`, `/changelog`, `/update`, `/help`);
+  - `@` workspace file search, plus slide-over preview drawer for `file://` and relative Markdown links (multi-level back/forward history with `Alt+←`/`Alt+→`, relative path copy, scroll/view restoration, and return-link flash highlight);
+  - Image & file uploads (vision images, `embeddedContext` for text files, isolated OS temp storage for PDFs/binaries with zero Git workspace pollution, lazy history loading, and lightbox zoom), live mid-turn steering, and one-click cancellation.
+- **Updates Center**: Click the sidebar version badge (or run `/update`) to manually check WebUI Git updates and official `google-antigravity/antigravity-cli` GitHub Releases with collapsible Markdown Release Notes. Updates only run after confirmation (CLI updates automatically pause/resume `agy acp` to release Windows file locks; opt-in `ENABLE_SELF_UPDATE=true` WebUI updates include automatic `dist/` backup rollback and `bootId` restart readiness probing).
+- **Large-Session Performance & Quota Visibility**: Adaptive viewport pagination, lazy tool-detail fetching, context-window meter (`tokens / 1M`), **Gemini & 3P 5H / 7D model quotas + reset countdown**, AI Credits balance, Git Diff drawer, and resilient mobile PWA reconnect recovery.
+
+---
+
+## Quick Start (Windows / macOS / Linux)
+
+### Prerequisites
+
+1. **Node.js >= 20**
+2. Installed and authenticated **Antigravity CLI** (`agy --version` succeeds and `agy` is logged in)
+3. At least one trusted directory configured under `trustedWorkspaces` in `~/.gemini/antigravity-cli/settings.json` (falls back to the project root, or add directories via `EXTRA_WORKSPACES`)
+
+### Install & Run
 
 ```bash
-# 1. 克隆仓库
+# 1. Clone the repository
 git clone https://github.com/kjqg-cn/agy-webui.git
 cd agy-webui
 
-# 2. 安装依赖
+# 2. Install dependencies
 npm install
 
-# 3. （可选）复制环境变量模板并按需修改
+# 3. (Optional) Copy environment template and customize
 cp .env.example .env
 
-# 4. 构建前后端
+# 4. Build client & server
 npm run build
 
-# 5. 启动服务
-npm start          # 默认仅监听 127.0.0.1:3080（最安全，适合本地或隧道转发）
-# 或监听局域网 / Tailscale 网卡，供手机/平板访问：
-npm run start:lan  # 等价于 node dist/server/server/index.js --host 0.0.0.0
+# 5. Start the server
+npm start          # Binds to 127.0.0.1:3080 by default (safest for local or tunnel access)
+# Or bind to LAN / Tailscale for phone & tablet access:
+npm run start:lan  # Equivalent to: node dist/server/server/index.js --host 0.0.0.0
 ```
 
-首次启动时，若未设置 `AUTH_TOKEN`，程序会自动生成高强度随机口令并保存至项目根目录的 `.agy-webui.token`（同时打印在启动终端中），打开浏览器输入口令即可登录。
+When `AUTH_TOKEN` is unset on first start, AGY WebUI generates a high-entropy random token saved to `.agy-webui.token` (`0o600`) and prints it to the terminal.
 
 ---
 
-## 推荐远程访问方式（安全实践）
+## Recommended Remote Access
 
-**强烈不建议**将本服务通过端口映射直接暴露在公网。推荐以下任意一种私有通道：
+**Never** expose this service directly to the public Internet via raw router port forwarding. Use a private channel:
 
-1. **Tailscale / ZeroTier（最推荐）**：宿主机和手机/平板安装 Tailscale 登录同一账号，启动时指定 Tailscale IP 或 `npm run start:lan`，手机直接访问 `http://<Tailscale-IP>:3080`。
-2. **Cloudflare Tunnel**：宿主机保持默认 `127.0.0.1:3080`，通过 `cloudflared` 发布到私有域名（在 `.env` 配置 `TRUST_PROXY=cloudflare` 即可启用 `CF-Connecting-IP` 与 `CF-IPCountry` 日志，按 IPv4 / IPv6 `/64` 独立限流，推荐优先叠加 Cloudflare Access 邮箱 OTP 或免费 WAF + Rate Limiting 规则）。完整配置步骤参见 [docs/CLOUDFLARE_TUNNEL.md](docs/CLOUDFLARE_TUNNEL.md)。
-3. **局域网直连**：手机和电脑连同一 Wi-Fi，运行 `npm run start:lan`，访问启动日志打印的局域网 IP 地址。
+1. **Tailscale / ZeroTier (Recommended)**: Install Tailscale on your workstation and phone/tablet, bind to your Tailscale IP or run `npm run start:lan`, and open `http://<Tailscale-IP>:3080`.
+2. **Cloudflare Tunnel**: Keep the default `127.0.0.1:3080` binding, publish via `cloudflared`, set `TRUST_PROXY=cloudflare` in `.env` (enables `CF-Connecting-IP` / `CF-IPCountry` audit logs and IPv4 + IPv6 `/64` rate limiting), and layer Cloudflare Access Email OTP or WAF rules. See [docs/CLOUDFLARE_TUNNEL.md](docs/CLOUDFLARE_TUNNEL.md) *(Chinese)*.
+3. **Trusted Home LAN**: Connect both devices to the same Wi-Fi, run `npm run start:lan`, and visit the LAN IP printed on startup.
 
-**手机端 PWA 安装**：
-- iOS Safari：分享按钮 →「添加到主屏幕」
-- Android Chrome：菜单 →「添加到主屏幕 / 安装应用」
+**Install as Mobile PWA**:
+- **iOS Safari**: Share → **Add to Home Screen**
+- **Android Chrome**: Menu → **Add to Home Screen / Install App**
 
 ---
 
-## 配置项（`.env`）
+## Configuration (`.env`)
 
-复制 `.env.example` 为 `.env` 按需修改：
+Copy [`.env.example`](.env.example) to `.env` and adjust as needed:
 
-| 变量名 | 默认值 | 说明 |
+| Variable | Default | Description |
 | --- | --- | --- |
-| `HOST` | `127.0.0.1` | 监听地址；远程访问设为 `0.0.0.0` 或你的 Tailscale IP |
-| `PORT` | `3080` | 监听端口 |
-| `AUTH_TOKEN` | 自动生成 | 登录口令；留空自动生成高熵口令并保存到 `.agy-webui.token`（弱口令会打印安全警告） |
-| `ALLOWED_ORIGINS` | 空 | 反向代理场景下额外允许的 WebSocket `Origin` 白名单（逗号分隔）；同 Host 默认放行 |
-| `TRUST_PROXY` | `loopback` | 反代请求头信任模式（`off` / `loopback` / `cloudflare`）；`loopback` 仅认本机回环代理追加的最右端 `X-Forwarded-For`，Cloudflare Tunnel 请显式设为 `cloudflare` 以信任 `CF-Connecting-IP` / `CF-IPCountry` |
-| `AUTH_GLOBAL_MAX_FAILURES` | `60` | 全站认证失败全局限流阈值（最小 `15`，防止多 IP 分布式爆破，不影响已登录 Cookie 会话） |
-| `AUTH_GLOBAL_WINDOW_SEC` | `60` | 全站认证失败限流时间窗口（秒，最小 `10`） |
-| `SESSION_SIZE_WAIT_MS` | `500` | `GET /api/sessions` 冷启动时等待会话磁盘体积查询的最大预算（毫秒，`0`–`8000`；`0` 表示纯非阻塞后台刷新） |
-| `SESSION_SIZE_REFRESH_WAIT_MS` | `2000` | 手动刷新历史会话（`refresh=1`）时等待体积查询的最大预算（毫秒，`0`–`8000`） |
-| `AGY_BIN` | `agy.exe` / `agy` | 若 `agy` 不在 `PATH` 中，可填绝对路径 |
-| `AGY_SETTINGS_PATH` | `~/.gemini/antigravity-cli/settings.json` | Antigravity CLI 配置文件路径 |
-| `APPLY_CLI_PERMISSIONS` | `true` | 是否按 `settings.json` 的 `permissions`（`deny > ask > allow`，异常默认回退人工弹窗）评估 ACP 权限请求；设为 `false` 则全部人工弹窗 |
-| `EXTRA_WORKSPACES` | 空 | 额外允许的工作目录（逗号分隔），追加到 `trustedWorkspaces` |
-| `EXTRA_LOG_DIRS` | 空 | 额外允许只读预览的日志目录（逗号分隔，仅放行 `.log`/`.txt`，不会作为工作空间加载） |
-| `AGY_ACP_PROCESS_PER_SESSION` | `false` | 设为 `true` 时传 `--process-per-session` 给 `agy acp` |
-| `QUOTA_CACHE_TTL_SEC` | `300` | 5H/7D 额度缓存 TTL（秒，默认 300s / 最小 60s；支持手动刷新及对话回合结束缓存过期后按需刷新，无后台定时轮询） |
-| `AGY_PROXY` | 自动检测 | 为 `agy` 子进程指定代理（如 `http://127.0.0.1:7890`）；Windows 未设置 `HTTP_PROXY`/`HTTPS_PROXY` 时会自动读取系统代理，设为 `direct` 可强制直连 |
-| `ENABLE_SELF_UPDATE` | `false` | 是否启用网页端一键自更新 WebUI（`POST /api/updates/webui`）；要求项目 Git 已追踪工作区干净、可 `--ff-only` 快进且当前无运行中会话 |
-| `SELF_UPDATE_RESTART_MODE` | `exit` | WebUI 自更新完成后的重启策略（`exit` / `spawn`）；`exit` 以退出码 `0` 退出，要求外部守护进程使用**无条件重启**策略（如循环守护脚本 / `pm2` / `systemd` `Restart=always` / Docker `--restart=always`，切勿用 `on-failure`）；`spawn` 由分离辅助进程等待旧进程退出后自动拉起 |
+| `HOST` | `127.0.0.1` | Bind address (`0.0.0.0` or Tailscale IP for remote access) |
+| `PORT` | `3080` | HTTP/WebSocket listen port |
+| `AUTH_TOKEN` | Auto-generated | Login token; auto-generates to `.agy-webui.token` when empty (warns on weak tokens) |
+| `ALLOWED_ORIGINS` | Empty | Comma-separated extra WebSocket `Origin` allowlist behind a reverse proxy (same-host always allowed) |
+| `TRUST_PROXY` | `loopback` | Proxy header policy (`off` / `loopback` / `cloudflare`); `loopback` trusts only rightmost `X-Forwarded-For` from loopback; set `cloudflare` for Cloudflare Tunnel |
+| `AUTH_GLOBAL_MAX_FAILURES` | `60` | Global auth failure cap across all IPs (min `15`, protects against distributed brute-force without affecting logged-in cookies) |
+| `AUTH_GLOBAL_WINDOW_SEC` | `60` | Global auth rate-limit window in seconds (min `10`) |
+| `SESSION_SIZE_WAIT_MS` | `500` | Max wait budget (ms, `0`–`8000`) for conversation disk-size enrichment on `GET /api/sessions` (`0` = non-blocking background refresh) |
+| `SESSION_SIZE_REFRESH_WAIT_MS` | `2000` | Max wait budget (ms, `0`–`8000`) when manually refreshing sessions (`refresh=1`) |
+| `AGY_BIN` | `agy.exe` / `agy` | Explicit path to `agy` binary if not on `PATH` |
+| `AGY_SETTINGS_PATH` | `~/.gemini/antigravity-cli/settings.json` | Path to Antigravity CLI `settings.json` |
+| `APPLY_CLI_PERMISSIONS` | `true` | Evaluates `settings.json` `permissions` (`deny > ask > allow`, fail-closed to manual popup); set `false` to prompt on every tool |
+| `EXTRA_WORKSPACES` | Empty | Comma-separated extra workspace directories appended to `trustedWorkspaces` |
+| `EXTRA_LOG_DIRS` | Empty | Comma-separated read-only log directories allowed for `.log`/`.txt` preview only (never exposed as workspaces) |
+| `AGY_ACP_PROCESS_PER_SESSION` | `false` | Passes `--process-per-session` to `agy acp` when `true` |
+| `QUOTA_CACHE_TTL_SEC` | `300` | 5H/7D quota cache TTL in seconds (min `60`; manual or stale turn-end refresh only, zero background polling) |
+| `AGY_PROXY` | Auto-detect | Proxy URL for `agy` subprocesses & GitHub release checks (e.g. `http://127.0.0.1:7890`); auto-detects Windows WinINET system proxy when unset; set `direct` to bypass |
+| `ENABLE_SELF_UPDATE` | `false` | Enables one-click WebUI self-update (`POST /api/updates/webui`); requires clean tracked Git tree, fast-forwardable upstream, and no active sessions |
+| `SELF_UPDATE_RESTART_MODE` | `exit` | Post-update restart strategy (`exit` / `spawn`); `exit` exits with code `0` for **unconditional** supervisors (`pm2`, `systemd` `Restart=always`, Docker `--restart=always`, or daemon loop scripts—never `on-failure`); `spawn` launches a detached helper |
 
 ---
 
-## 开发与验证命令
+## Development & Verification
 
 ```bash
-npm run dev         # 启动后端热重载（:3080）
-npm run dev:client  # 另开终端启动前端 Vite 开发服（:5173，自动代理 /api 和 /ws）
-npm run lint        # ESLint 静态检查
-npm run typecheck   # 全栈 TypeScript 类型检查（含测试）
-npm test            # 运行单元测试
-npm run build       # 构建生产包（dist/client + dist/server）
+npm run dev         # Backend dev server with hot reload (:3080)
+npm run dev:client  # Frontend Vite dev server (:5173, proxies /api and /ws)
+npm run lint        # ESLint across client, server, shared, and tests
+npm run typecheck   # Full-stack TypeScript checks (client + server + tests)
+npm test            # Run unit & HTTP/WS integration tests (node --test)
+npm run build       # Build production bundles (dist/client + dist/server)
 ```
 
 ---
 
-## 架构与开发文档
+## Documentation & Security
 
-关于系统拓扑、实测验证的 `agy acp` 线协议规范、模块职责边界与扩展指南（适合开发者与 AI Coding Agent 快速上手），请参阅：[docs/ARCHITECTURE_FOR_AI.md](docs/ARCHITECTURE_FOR_AI.md)。
+- **Architecture & ACP Wire Reference**: [docs/ARCHITECTURE_FOR_AI.md](docs/ARCHITECTURE_FOR_AI.md)
+- **Cloudflare Tunnel Setup *(Chinese)***: [docs/CLOUDFLARE_TUNNEL.md](docs/CLOUDFLARE_TUNNEL.md)
+- **Security Policy**: [SECURITY.md](SECURITY.md)
+- **License**: [MIT](LICENSE)
