@@ -378,13 +378,20 @@ export interface WebuiUpdateCheckInfo {
   restartMode: SelfUpdateRestartMode;
   commits: UpdateCommitItem[];
   releaseUrl: string;
+  releaseVersion?: string | null;
+  publishedAt?: string | null;
+  releaseNotes?: string | null;
   error?: string;
 }
 
 export interface CliUpdateCheckInfo {
   currentVersion: string;
-  supportsCheckOnly: false;
-  note: string;
+  latestVersion: string | null;
+  hasUpdate: boolean;
+  publishedAt?: string | null;
+  releaseNotes?: string | null;
+  releaseUrl: string;
+  error?: string;
 }
 
 export interface UpdateCheckResponse {

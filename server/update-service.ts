@@ -1,10 +1,15 @@
 import { execFile, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
+import https from 'node:https';
+import type net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import tls from 'node:tls';
 import { promisify } from 'node:util';
 import type {
+  CliUpdateCheckInfo,
   SelfUpdateRestartMode,
   UpdateCheckResponse,
   UpdateCommitItem,
@@ -18,7 +23,15 @@ import type { SessionManager } from './session-manager.js';
 
 const execFileAsync = promisify(execFile);
 
-const GITHUB_RELEASES_URL = 'https://github.com/kjqg-cn/agy-webui/releases';
+const WEBUI_GITHUB_OWNER = 'kjqg-cn';
+const WEBUI_GITHUB_REPO = 'agy-webui';
+const WEBUI_GITHUB_RELEASES_URL = `https://github.com/${WEBUI_GITHUB_OWNER}/${WEBUI_GITHUB_REPO}/releases`;
+const CLI_GITHUB_OWNER = 'google-antigravity';
+const CLI_GITHUB_REPO = 'antigravity-cli';
+const CLI_GITHUB_RELEASES_URL = `https://github.com/${CLI_GITHUB_OWNER}/${CLI_GITHUB_REPO}/releases`;
+const ALLOWED_GITHUB_HOSTS = new Set(['api.github.com', 'github.com']);
+const MAX_REMOTE_JSON_BYTES = 256 * 1024;
+const MAX_RELEASE_NOTES_CHARS = 2_500;
 const UPDATE_CHECK_CACHE_TTL_MS = 5 * 60 * 1000;
 const UPDATE_CHECK_ERROR_CACHE_TTL_MS = 15 * 1000;
 const MAX_OUTPUT_CHARS = 12_000;
@@ -46,8 +59,20 @@ export type CommandRunner = (
   options: { cwd?: string; env?: NodeJS.ProcessEnv; timeoutMs: number; maxBuffer?: number }
 ) => Promise<CommandRunResult>;
 
+export interface RemoteHttpResponse {
+  status: number;
+  body: string;
+}
+
+export type RemoteHttpFetcher = (
+  url: string,
+  headers: Record<string, string>,
+  timeoutMs: number
+) => Promise<RemoteHttpResponse>;
+
 export interface UpdateServiceOptions {
   runCommand?: CommandRunner;
+  fetchRemote?: RemoteHttpFetcher;
   onRestart?: (mode: SelfUpdateRestartMode) => void;
   restartDelayMs?: number;
   cacheTtlMs?: number;
@@ -203,6 +228,314 @@ export function clampLogOutput(raw: string): string {
   return `...[truncated]...\n${cleaned.slice(-MAX_OUTPUT_CHARS)}`;
 }
 
+function clampReleaseNotes(raw: string): string {
+  const cleaned = redactSensitiveUrls(stripAnsi(raw)).replace(/\r\n/g, '\n').trim();
+  if (cleaned.length <= MAX_RELEASE_NOTES_CHARS) return cleaned;
+  return `${cleaned.slice(0, MAX_RELEASE_NOTES_CHARS).trimEnd()}\n...`;
+}
+
+/**
+ * Normalizes a release tag or version string (e.g. `v1.5.22`, `1.5.22-rc.1`) into clean semver.
+ * Returns null if the string is not a valid semver version.
+ */
+export function normalizeSemverTag(raw: string | undefined | null): string | null {
+  if (!raw || typeof raw !== 'string') return null;
+  const cleaned = raw.trim().replace(/^v/i, '');
+  const match = cleaned.match(/^(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)(?:\+[0-9A-Za-z.-]+)?$/);
+  return match ? match[1] : null;
+}
+
+function splitSemverCoreAndPre(version: string): [string, string] {
+  const idx = version.indexOf('-');
+  return idx >= 0 ? [version.slice(0, idx), version.slice(idx + 1)] : [version, ''];
+}
+
+/**
+ * Compares two semver strings (`a` vs `b`): returns `1` if `a > b`, `-1` if `a < b`, `0` if equal.
+ */
+export function compareSemver(aRaw: string, bRaw: string): number {
+  const a = normalizeSemverTag(aRaw);
+  const b = normalizeSemverTag(bRaw);
+  if (!a || !b) return 0;
+
+  const [aCore, aPre] = splitSemverCoreAndPre(a);
+  const [bCore, bPre] = splitSemverCoreAndPre(b);
+  const aNums = aCore.split('.').map(Number);
+  const bNums = bCore.split('.').map(Number);
+  for (let i = 0; i < 3; i++) {
+    if (aNums[i] !== bNums[i]) return aNums[i] > bNums[i] ? 1 : -1;
+  }
+
+  if (!aPre && !bPre) return 0;
+  if (!aPre) return 1;
+  if (!bPre) return -1;
+
+  const aParts = aPre.split('.');
+  const bParts = bPre.split('.');
+  const len = Math.max(aParts.length, bParts.length);
+  for (let i = 0; i < len; i++) {
+    const ap = aParts[i];
+    const bp = bParts[i];
+    if (ap === undefined) return -1;
+    if (bp === undefined) return 1;
+    if (ap === bp) continue;
+    const aIsNum = /^\d+$/.test(ap);
+    const bIsNum = /^\d+$/.test(bp);
+    if (aIsNum && bIsNum) return Number(ap) > Number(bp) ? 1 : -1;
+    if (aIsNum) return -1;
+    if (bIsNum) return 1;
+    return ap > bp ? 1 : -1;
+  }
+  return 0;
+}
+
+function shouldBypassProxy(hostname: string, env: NodeJS.ProcessEnv): boolean {
+  const raw = env.NO_PROXY || env.no_proxy || '';
+  if (!raw.trim()) return false;
+  const hostLower = hostname.toLowerCase();
+  for (const item of raw.split(',')) {
+    const rule = item.trim().toLowerCase();
+    if (!rule) continue;
+    if (rule === '*') return true;
+    const cleanRule = rule.startsWith('.') ? rule.slice(1) : rule;
+    if (hostLower === cleanRule || hostLower.endsWith(`.${cleanRule}`)) return true;
+  }
+  return false;
+}
+
+function getHttpProxyUrl(hostname: string, env: NodeJS.ProcessEnv): URL | null {
+  if (shouldBypassProxy(hostname, env)) return null;
+  const raw = (env.HTTPS_PROXY || env.https_proxy || env.HTTP_PROXY || env.http_proxy || '').trim();
+  if (!raw) return null;
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return parsed;
+    }
+  } catch {
+    // Ignore malformed proxy value and fall back to direct HTTPS
+  }
+  return null;
+}
+
+/**
+ * Zero-dependency HTTPS GET helper restricted strictly to allowlisted GitHub hosts (port 443),
+ * with bounded response size (256 KB), HTTPS-only redirects, hard wall-clock deadline across
+ * proxy CONNECT + TLS handshake + HTTP body + redirects, and HTTP(S) CONNECT proxy support
+ * from `config.childEnv` (including Windows WinINET auto-detected system proxies).
+ */
+export async function fetchGitHubHttpsText(
+  rawUrl: string,
+  headers: Record<string, string>,
+  env: NodeJS.ProcessEnv,
+  timeoutMs: number,
+  redirectsLeft = 3,
+  deadlineMs = Date.now() + timeoutMs
+): Promise<RemoteHttpResponse> {
+  const target = new URL(rawUrl);
+  if (
+    target.protocol !== 'https:' ||
+    !ALLOWED_GITHUB_HOSTS.has(target.hostname.toLowerCase()) ||
+    (target.port !== '' && target.port !== '443')
+  ) {
+    throw new Error(`Blocked disallowed remote update URL: ${redactSensitiveUrls(rawUrl)}`);
+  }
+
+  if (deadlineMs - Date.now() <= 0) {
+    throw new Error(`Remote update request timeout (${timeoutMs}ms)`);
+  }
+
+  const proxyUrl = getHttpProxyUrl(target.hostname, env);
+  const targetPort = 443;
+
+  const openTunnelSocket = async (): Promise<tls.TLSSocket | null> => {
+    if (!proxyUrl) return null;
+    const connectBudgetMs = deadlineMs - Date.now();
+    if (connectBudgetMs <= 0) {
+      throw new Error(`Proxy CONNECT/TLS timeout (${timeoutMs}ms)`);
+    }
+    return new Promise<tls.TLSSocket>((resolve, reject) => {
+      const proxyPort = proxyUrl.port ? Number(proxyUrl.port) : proxyUrl.protocol === 'https:' ? 443 : 80;
+      const proxyHeaders: Record<string, string> = {
+        Host: `${target.hostname}:${targetPort}`,
+      };
+      if (proxyUrl.username || proxyUrl.password) {
+        const creds = `${decodeURIComponent(proxyUrl.username)}:${decodeURIComponent(proxyUrl.password)}`;
+        proxyHeaders['Proxy-Authorization'] = `Basic ${Buffer.from(creds).toString('base64')}`;
+      }
+      const mod = proxyUrl.protocol === 'https:' ? https : http;
+      const connectReq = mod.request({
+        host: proxyUrl.hostname,
+        port: proxyPort,
+        method: 'CONNECT',
+        path: `${target.hostname}:${targetPort}`,
+        headers: proxyHeaders,
+        timeout: connectBudgetMs,
+        agent: false,
+      });
+
+      let settled = false;
+      let rawSocket: net.Socket | undefined;
+      let tlsSocket: tls.TLSSocket | undefined;
+
+      const finishErr = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        connectReq.destroy();
+        tlsSocket?.destroy();
+        rawSocket?.destroy();
+        reject(err);
+      };
+
+      const finishOk = (sock: tls.TLSSocket) => {
+        if (settled) {
+          sock.destroy();
+          return;
+        }
+        settled = true;
+        clearTimeout(timer);
+        resolve(sock);
+      };
+
+      const timer = setTimeout(() => {
+        finishErr(new Error(`Proxy CONNECT/TLS timeout (${timeoutMs}ms)`));
+      }, connectBudgetMs);
+
+      connectReq.once('connect', (res, socket, head) => {
+        if (settled) {
+          socket.destroy();
+          return;
+        }
+        rawSocket = socket;
+        socket.once('error', (err) => finishErr(err));
+        if (res.statusCode !== 200) {
+          finishErr(new Error(`Proxy CONNECT failed (HTTP ${res.statusCode ?? 0})`));
+          return;
+        }
+        if (deadlineMs - Date.now() <= 0) {
+          finishErr(new Error(`Proxy CONNECT/TLS timeout (${timeoutMs}ms)`));
+          return;
+        }
+        if (head.length > 0) {
+          socket.unshift(head);
+        }
+        tlsSocket = tls.connect({ socket, servername: target.hostname });
+        tlsSocket.once('error', (err) => finishErr(err));
+        tlsSocket.once('close', () => {
+          finishErr(new Error('Proxy TLS socket closed before handshake completed'));
+        });
+        tlsSocket.once('secureConnect', () => {
+          if (tlsSocket) finishOk(tlsSocket);
+        });
+      });
+      connectReq.once('timeout', () => {
+        finishErr(new Error(`Proxy CONNECT timeout (${timeoutMs}ms)`));
+      });
+      connectReq.once('error', (err) => finishErr(err));
+      connectReq.once('close', () => {
+        if (!rawSocket) {
+          finishErr(new Error('Proxy connection closed before CONNECT completed'));
+        }
+      });
+      connectReq.end();
+    });
+  };
+
+  const tunnelSocket = await openTunnelSocket();
+  const reqBudgetMs = deadlineMs - Date.now();
+  if (reqBudgetMs <= 0) {
+    tunnelSocket?.destroy();
+    throw new Error(`Remote update request timeout (${timeoutMs}ms)`);
+  }
+  if (tunnelSocket && tunnelSocket.destroyed) {
+    throw new Error('Proxy TLS socket closed before HTTP request');
+  }
+
+  const response = await new Promise<{ status: number; location?: string; body: string }>((resolve, reject) => {
+    let settled = false;
+
+    const finishErr = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(reqTimer);
+      req.destroy();
+      tunnelSocket?.destroy();
+      reject(err);
+    };
+
+    const finishOk = (value: { status: number; location?: string; body: string }) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(reqTimer);
+      tunnelSocket?.destroy();
+      resolve(value);
+    };
+
+    const req = https.request(
+      {
+        protocol: 'https:',
+        hostname: target.hostname,
+        port: targetPort,
+        path: `${target.pathname}${target.search}`,
+        method: 'GET',
+        headers: {
+          'User-Agent': 'agy-webui',
+          ...headers,
+        },
+        agent: false,
+        ...(tunnelSocket ? { createConnection: () => tunnelSocket } : {}),
+        timeout: reqBudgetMs,
+      },
+      (res) => {
+        const status = res.statusCode ?? 0;
+        const location = typeof res.headers.location === 'string' ? res.headers.location : undefined;
+        const chunks: Buffer[] = [];
+        let totalBytes = 0;
+
+        res.on('data', (chunk: Buffer) => {
+          if (settled) return;
+          totalBytes += chunk.length;
+          if (totalBytes > MAX_REMOTE_JSON_BYTES) {
+            finishErr(new Error('Remote update response exceeded size limit'));
+            return;
+          }
+          chunks.push(chunk);
+        });
+        res.on('end', () => {
+          finishOk({ status, location, body: Buffer.concat(chunks).toString('utf8') });
+        });
+        res.on('aborted', () => {
+          finishErr(new Error('Remote update response aborted'));
+        });
+        res.on('close', () => {
+          if (!settled && !res.complete) {
+            finishErr(new Error('Remote update response closed prematurely'));
+          }
+        });
+        res.on('error', (err) => finishErr(err));
+      }
+    );
+
+    const reqTimer = setTimeout(() => {
+      finishErr(new Error(`Remote update request timeout (${timeoutMs}ms)`));
+    }, reqBudgetMs);
+
+    req.once('timeout', () => {
+      finishErr(new Error(`Remote update request timeout (${timeoutMs}ms)`));
+    });
+    req.once('error', (err) => finishErr(err));
+    req.end();
+  });
+
+  if (response.status >= 300 && response.status < 400 && response.location && redirectsLeft > 0) {
+    const nextUrl = new URL(response.location, target).toString();
+    return fetchGitHubHttpsText(nextUrl, headers, env, timeoutMs, redirectsLeft - 1, deadlineMs);
+  }
+
+  return { status: response.status, body: response.body };
+}
+
 function extractCommandErrorLogs(err: unknown): string {
   if (!err || typeof err !== 'object') return clampLogOutput(String(err));
   const e = err as { stdout?: unknown; stderr?: unknown; message?: unknown };
@@ -307,6 +640,7 @@ export class UpdateService {
   private readonly cli: CliBridge;
   private readonly sessions: SessionManager;
   private readonly runCommand: CommandRunner;
+  private readonly fetchRemote: RemoteHttpFetcher;
   private readonly onRestart?: (mode: SelfUpdateRestartMode) => void;
   private readonly restartDelayMs: number;
   private readonly cacheTtlMs: number;
@@ -332,6 +666,9 @@ export class UpdateService {
     this.cli = cli;
     this.sessions = sessions;
     this.runCommand = options.runCommand ?? defaultCommandRunner;
+    this.fetchRemote =
+      options.fetchRemote ??
+      ((url, headers, timeoutMs) => fetchGitHubHttpsText(url, headers, this.config.childEnv, timeoutMs));
     this.onRestart = options.onRestart;
     this.restartDelayMs = options.restartDelayMs ?? 1500;
     this.cacheTtlMs = options.cacheTtlMs ?? UPDATE_CHECK_CACHE_TTL_MS;
@@ -382,7 +719,10 @@ export class UpdateService {
     return this.acp.getStatus().version || 'unknown';
   }
 
-  private async inspectWebuiGitState(fetchRemote: boolean): Promise<WebuiUpdateCheckInfo> {
+  private async inspectWebuiGitState(
+    fetchRemote: boolean,
+    includeReleaseNotes = false
+  ): Promise<WebuiUpdateCheckInfo> {
     const projectRoot = this.config.projectRoot;
     const currentVersion = this.runningWebuiVersion || readPackageVersionFromDisk(projectRoot);
     const selfUpdateEnabled = Boolean(this.config.enableSelfUpdate);
@@ -406,7 +746,10 @@ export class UpdateService {
       selfUpdateEnabled,
       restartMode,
       commits: [],
-      releaseUrl: GITHUB_RELEASES_URL,
+      releaseUrl: WEBUI_GITHUB_RELEASES_URL,
+      releaseVersion: null,
+      publishedAt: null,
+      releaseNotes: null,
     };
 
     const gitEnv = this.getGitEnv();
@@ -564,7 +907,136 @@ export class UpdateService {
       }
     }
 
+    if (includeReleaseNotes) {
+      // Best-effort fetch of latest GitHub Release notes for AGY WebUI (silent when no releases exist yet)
+      try {
+        const release = await this.fetchLatestGitHubRelease(
+          WEBUI_GITHUB_OWNER,
+          WEBUI_GITHUB_REPO,
+          WEBUI_GITHUB_RELEASES_URL
+        );
+        baseInfo.releaseVersion = release.version;
+        baseInfo.publishedAt = release.publishedAt;
+        baseInfo.releaseNotes = release.releaseNotes;
+        baseInfo.releaseUrl = release.releaseUrl;
+      } catch {
+        // Optional metadata (e.g. 404 before first release or offline); Git status remains authoritative
+      }
+    }
+
     return baseInfo;
+  }
+
+  private async fetchLatestGitHubRelease(
+    owner: string,
+    repo: string,
+    fallbackReleasesUrl: string
+  ): Promise<{
+    version: string;
+    releaseUrl: string;
+    publishedAt: string | null;
+    releaseNotes: string | null;
+  }> {
+    const apiUrl = `https://api.github.com/repos/${owner}/${repo}/releases/latest`;
+    const apiRes = await this.fetchRemote(
+      apiUrl,
+      {
+        Accept: 'application/vnd.github+json',
+        'X-GitHub-Api-Version': '2022-11-28',
+      },
+      12_000
+    );
+
+    if (apiRes.status === 200) {
+      const parsed = JSON.parse(apiRes.body) as {
+        tag_name?: unknown;
+        html_url?: unknown;
+        published_at?: unknown;
+        body?: unknown;
+      };
+      const version = normalizeSemverTag(typeof parsed.tag_name === 'string' ? parsed.tag_name : null);
+      if (!version) {
+        throw new Error('无法解析远端 Release 版本号');
+      }
+      const htmlUrl =
+        typeof parsed.html_url === 'string' && /^https:\/\/github\.com\//i.test(parsed.html_url)
+          ? parsed.html_url
+          : fallbackReleasesUrl;
+      const publishedAt =
+        typeof parsed.published_at === 'string' && parsed.published_at.trim() ? parsed.published_at.trim() : null;
+      const releaseNotes =
+        typeof parsed.body === 'string' && parsed.body.trim() ? clampReleaseNotes(parsed.body) : null;
+      return { version, releaseUrl: htmlUrl, publishedAt, releaseNotes };
+    }
+
+    // Fallback to GitHub web latest JSON endpoint when REST API hits per-IP rate limit (403/429)
+    if (apiRes.status === 403 || apiRes.status === 429) {
+      const webUrl = `https://github.com/${owner}/${repo}/releases/latest`;
+      const webRes = await this.fetchRemote(webUrl, { Accept: 'application/json' }, 12_000);
+      if (webRes.status === 200) {
+        const parsed = JSON.parse(webRes.body) as { tag_name?: unknown };
+        const rawTag = typeof parsed.tag_name === 'string' ? parsed.tag_name.trim() : '';
+        const version = normalizeSemverTag(rawTag);
+        if (!version) {
+          throw new Error('无法解析远端 Release 版本号');
+        }
+        return {
+          version,
+          releaseUrl: `https://github.com/${owner}/${repo}/releases/tag/${encodeURIComponent(rawTag)}`,
+          publishedAt: null,
+          releaseNotes: null,
+        };
+      }
+      throw new Error(`GitHub Releases 响应异常 (HTTP ${webRes.status})`);
+    }
+
+    throw new Error(`GitHub Releases API 响应异常 (HTTP ${apiRes.status})`);
+  }
+
+  private async inspectCliReleaseState(): Promise<CliUpdateCheckInfo> {
+    const currentVersion = this.cliMaintenanceActive
+      ? this.acp.getStatus().version || 'unknown'
+      : await this.getCurrentCliVersion(false);
+
+    try {
+      const release = await this.fetchLatestGitHubRelease(
+        CLI_GITHUB_OWNER,
+        CLI_GITHUB_REPO,
+        CLI_GITHUB_RELEASES_URL
+      );
+      const normalizedCurrent = normalizeSemverTag(currentVersion);
+      if (!normalizedCurrent) {
+        return {
+          currentVersion,
+          latestVersion: release.version,
+          hasUpdate: false,
+          publishedAt: release.publishedAt,
+          releaseNotes: release.releaseNotes,
+          releaseUrl: release.releaseUrl,
+          error: '未能识别本机 Antigravity CLI 版本号，无法自动比对远端更新（请检查 agy --version）',
+        };
+      }
+      const hasUpdate = compareSemver(release.version, normalizedCurrent) > 0;
+      return {
+        currentVersion,
+        latestVersion: release.version,
+        hasUpdate,
+        publishedAt: release.publishedAt,
+        releaseNotes: release.releaseNotes,
+        releaseUrl: release.releaseUrl,
+      };
+    } catch (err) {
+      const reason = clampLogOutput(err instanceof Error ? err.message : String(err));
+      return {
+        currentVersion,
+        latestVersion: null,
+        hasUpdate: false,
+        publishedAt: null,
+        releaseNotes: null,
+        releaseUrl: CLI_GITHUB_RELEASES_URL,
+        error: `检查 CLI 远端最新版本失败，请检查网络或代理：${reason}`,
+      };
+    }
   }
 
   async checkUpdates(forceRefresh = false): Promise<UpdateCheckResponse> {
@@ -582,24 +1054,19 @@ export class UpdateService {
     }
 
     const task = (async (): Promise<UpdateCheckResponse> => {
-      const [webui, cliVersion] = await Promise.all([
-        this.inspectWebuiGitState(true),
-        this.cliMaintenanceActive
-          ? Promise.resolve(this.acp.getStatus().version || 'unknown')
-          : this.getCurrentCliVersion(false),
+      const [webui, cli] = await Promise.all([
+        this.inspectWebuiGitState(true, true),
+        this.inspectCliReleaseState(),
       ]);
       const result: UpdateCheckResponse = {
         checkedAt: new Date().toISOString(),
         busy: this.sessions.hasAnyActiveWork(),
         updateInFlight: this.updateInFlight,
         webui,
-        cli: {
-          currentVersion: cliVersion,
-          supportsCheckOnly: false,
-          note: '官方 agy update 无只读检查参数，点击下方按钮即可直接检查并更新 CLI（更新期间会短暂重启 agy acp 释放文件锁）。',
-        },
+        cli,
       };
-      const ttl = webui.error ? Math.min(this.cacheTtlMs, this.errorCacheTtlMs) : this.cacheTtlMs;
+      const hasError = Boolean(webui.error || cli.error);
+      const ttl = hasError ? Math.min(this.cacheTtlMs, this.errorCacheTtlMs) : this.cacheTtlMs;
       this.cachedCheck = { value: result, expiresAt: Date.now() + ttl };
       return result;
     })().finally(() => {
@@ -613,10 +1080,11 @@ export class UpdateService {
   }
 
   /**
-   * Synchronously validates preconditions and launches an asynchronous CLI update job so
-   * HTTP callers receive `202 Accepted` immediately (preventing Cloudflare 100s 524 timeouts).
+   * Validates remote CLI release availability & preconditions before launching an asynchronous
+   * `agy update` job (`202 Accepted`). When CLI is already up-to-date, returns immediately (`200`)
+   * without disrupting `agy acp` or blindly invoking `agy update`.
    */
-  startCliUpdate(): UpdateJobStatus {
+  async startCliUpdate(): Promise<UpdateJobStatus> {
     if (this.updateInFlight) {
       throw new UpdateError('已有更新任务正在执行，请稍候完成后再试', 409);
     }
@@ -625,24 +1093,55 @@ export class UpdateService {
     }
 
     this.updateInFlight = true;
-    this.cliMaintenanceActive = true;
-    const jobId = crypto.randomBytes(6).toString('hex');
-    const acpVer = this.acp.getStatus().version;
-    const initialFromVersion = acpVer && acpVer !== 'unknown' ? acpVer : undefined;
+    let cliState: CliUpdateCheckInfo;
+    try {
+      cliState = await this.inspectCliReleaseState();
+      if (cliState.error) {
+        throw new UpdateError(cliState.error, 502);
+      }
+      if (this.sessions.hasAnyActiveWork()) {
+        throw new UpdateError('当前有正在运行的会话或待处理审批，请等待完成或中断后再更新 CLI', 409);
+      }
+    } catch (err) {
+      this.updateInFlight = false;
+      throw err;
+    }
 
+    const jobId = crypto.randomBytes(6).toString('hex');
+    const startedAt = new Date().toISOString();
+
+    if (!cliState.hasUpdate) {
+      this.currentJob = {
+        jobId,
+        kind: 'cli',
+        state: 'succeeded',
+        phase: '已是最新版本',
+        startedAt,
+        finishedAt: startedAt,
+        bootId: this.bootId,
+        fromVersion: cliState.currentVersion,
+        toVersion: cliState.currentVersion,
+        updated: false,
+        output: `当前 Antigravity CLI（v${cliState.currentVersion}）已是最新版本，无需更新。`,
+      };
+      this.updateInFlight = false;
+      return this.getUpdateStatus();
+    }
+
+    this.cliMaintenanceActive = true;
     this.currentJob = {
       jobId,
       kind: 'cli',
       state: 'running',
-      phase: '正在准备更新 Antigravity CLI...',
-      startedAt: new Date().toISOString(),
+      phase: `发现新版本 v${cliState.latestVersion}，正在准备更新 Antigravity CLI...`,
+      startedAt,
       finishedAt: null,
       bootId: this.bootId,
-      fromVersion: initialFromVersion,
+      fromVersion: cliState.currentVersion,
       output: '',
     };
 
-    void this.runCliUpdateJob(jobId, initialFromVersion);
+    void this.runCliUpdateJob(jobId, cliState.currentVersion);
     return this.getUpdateStatus();
   }
 
@@ -747,7 +1246,7 @@ export class UpdateService {
     let state: WebuiUpdateCheckInfo;
 
     try {
-      state = await this.inspectWebuiGitState(true);
+      state = await this.inspectWebuiGitState(true, false);
       if (!state.isGitRepo || state.error) {
         throw new UpdateError(state.error || '当前目录不是有效的 Git 仓库，无法自动更新', 400);
       }

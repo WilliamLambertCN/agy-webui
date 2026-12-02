@@ -548,14 +548,14 @@ export function createApiRouter(deps: RouteDeps): Router {
     }
   });
 
-  router.post('/updates/cli', (_req: Request, res: Response) => {
+  router.post('/updates/cli', async (_req: Request, res: Response) => {
     try {
       if (!updates) {
         res.status(503).json({ error: 'Update service is not enabled' });
         return;
       }
-      const job = updates.startCliUpdate();
-      res.status(202).json({ ok: true, job });
+      const job = await updates.startCliUpdate();
+      res.status(job.state === 'running' ? 202 : 200).json({ ok: true, job });
     } catch (err) {
       handleRouteError(res, err);
     }

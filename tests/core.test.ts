@@ -54,12 +54,16 @@ import {
 import {
   buildNpmEnv,
   clampLogOutput,
+  compareSemver,
+  fetchGitHubHttpsText,
+  normalizeSemverTag,
   parseGitStatusDirtyFiles,
   parseGitStatusDirtySummary,
   redactSensitiveUrls,
   stripAnsi,
   UpdateService,
   type CommandRunner,
+  type RemoteHttpFetcher,
 } from '../server/update-service.js';
 import {
   isSensitiveFileName,
@@ -3972,6 +3976,58 @@ test('UpdateService: async 202 update jobs, bootId/frozen version, maintenance 5
     } as unknown as ServerConfig;
 
     const testBootId = 'boot-test-001';
+    let remoteCliTag = '1.5.22';
+    let rateLimitGithubApi = false;
+    let cliWebFallbackCalls = 0;
+    let webuiReleaseApiCalls = 0;
+
+    // Pure semver helpers (including R13-04 hyphenated prerelease labels)
+    assert.equal(normalizeSemverTag('v1.5.22'), '1.5.22');
+    assert.equal(normalizeSemverTag('1.5.22-rc.1+build4'), '1.5.22-rc.1');
+    assert.equal(normalizeSemverTag('not-a-ver'), null);
+    assert.equal(compareSemver('1.5.22', '1.5.21'), 1);
+    assert.equal(compareSemver('1.5.22', '1.5.22'), 0);
+    assert.equal(compareSemver('1.5.22-rc.1', '1.5.22'), -1);
+    assert.equal(compareSemver('1.10.0', '1.5.99'), 1);
+    assert.equal(compareSemver('1.5.22-rc-2', '1.5.22-rc-1'), 1);
+    assert.equal(compareSemver('1.5.22-rc-1', '1.5.22-rc-2'), -1);
+    assert.equal(compareSemver('1.5.22-rc-1', '1.5.22-rc-1'), 0);
+    assert.equal(compareSemver('1.5.22-rc-1.10', '1.5.22-rc-1.2'), 1);
+
+    const fakeFetchRemote: RemoteHttpFetcher = async (url) => {
+      if (url.includes('api.github.com/repos/google-antigravity/antigravity-cli/releases/latest')) {
+        if (rateLimitGithubApi) {
+          return { status: 403, body: '{"message":"API rate limit exceeded"}' };
+        }
+        return {
+          status: 200,
+          body: JSON.stringify({
+            tag_name: remoteCliTag,
+            html_url: `https://github.com/google-antigravity/antigravity-cli/releases/tag/${remoteCliTag}`,
+            published_at: '2026-12-02T07:05:10Z',
+            body: `- Release ${remoteCliTag}\n- Added agy usage`,
+          }),
+        };
+      }
+      if (url.includes('github.com/google-antigravity/antigravity-cli/releases/latest')) {
+        cliWebFallbackCalls += 1;
+        return { status: 200, body: JSON.stringify({ tag_name: remoteCliTag }) };
+      }
+      if (url.includes('api.github.com/repos/kjqg-cn/agy-webui/releases/latest')) {
+        webuiReleaseApiCalls += 1;
+        return {
+          status: 200,
+          body: JSON.stringify({
+            tag_name: 'v0.2.0',
+            html_url: 'https://github.com/kjqg-cn/agy-webui/releases/tag/v0.2.0',
+            published_at: '2026-12-02T08:00:00Z',
+            body: '- Added updates center and file history navigation',
+          }),
+        };
+      }
+      return { status: 404, body: '{}' };
+    };
+
     const updates = new UpdateService(
       config,
       fakeAcp as unknown as AcpClient,
@@ -3979,6 +4035,7 @@ test('UpdateService: async 202 update jobs, bootId/frozen version, maintenance 5
       fakeSessions as unknown as SessionManager,
       {
         runCommand: fakeRunner,
+        fetchRemote: fakeFetchRemote,
         onRestart: (mode) => restartModes.push(mode),
         restartDelayMs: 25,
         cacheTtlMs: 60_000,
@@ -4050,8 +4107,17 @@ test('UpdateService: async 202 update jobs, bootId/frozen version, maintenance 5
       assert.equal(checkRes.status, 200);
       assert.equal(gitFetchCalls, 2);
       const checkData = (await checkRes.json()) as {
-        webui: { currentVersion: string; latestVersion: string; behindCount: number; hasUpdate: boolean; canFastForward: boolean; commits: Array<{ hash: string }> };
-        cli: { currentVersion: string };
+        webui: {
+          currentVersion: string;
+          latestVersion: string;
+          behindCount: number;
+          hasUpdate: boolean;
+          canFastForward: boolean;
+          commits: Array<{ hash: string }>;
+          releaseVersion?: string | null;
+          releaseNotes?: string | null;
+        };
+        cli: { currentVersion: string; latestVersion: string | null; hasUpdate: boolean; releaseNotes?: string | null; releaseUrl: string };
       };
       assert.equal(checkData.webui.currentVersion, '0.1.0');
       assert.equal(checkData.webui.latestVersion, '0.2.0');
@@ -4059,13 +4125,60 @@ test('UpdateService: async 202 update jobs, bootId/frozen version, maintenance 5
       assert.equal(checkData.webui.hasUpdate, true);
       assert.equal(checkData.webui.canFastForward, true);
       assert.equal(checkData.webui.commits.length, 2);
+      assert.equal(checkData.webui.releaseVersion, '0.2.0');
+      assert.ok(checkData.webui.releaseNotes?.includes('file history navigation'));
       assert.equal(checkData.cli.currentVersion, '1.5.21');
+      assert.equal(checkData.cli.latestVersion, '1.5.22');
+      assert.equal(checkData.cli.hasUpdate, true);
+      assert.ok(checkData.cli.releaseNotes?.includes('Added agy usage'));
+      assert.ok(checkData.cli.releaseUrl.includes('google-antigravity/antigravity-cli/releases/tag/1.5.22'));
 
-      // 2. R10-02: CLI update rejects 409 while busy; returns 202 when idle and enforces 503 maintenance locks while running
+      // GitHub REST API 403 rate-limit falls back cleanly to github.com/releases/latest JSON
+      rateLimitGithubApi = true;
+      const beforeFbCalls = cliWebFallbackCalls;
+      const fbRes = await fetch(`${base}/api/updates/check?refresh=1`, { headers });
+      assert.equal(fbRes.status, 200);
+      const fbData = (await fbRes.json()) as { cli: { latestVersion: string | null; hasUpdate: boolean } };
+      assert.equal(fbData.cli.latestVersion, '1.5.22');
+      assert.equal(fbData.cli.hasUpdate, true);
+      assert.equal(cliWebFallbackCalls - beforeFbCalls, 1);
+      rateLimitGithubApi = false;
+
+      // R13-03: Unknown or non-SemVer local CLI version surfaces explicit error (never false "up-to-date" / 200)
+      acpVersion = 'unknown';
+      cliVersion = 'unknown';
+      const unkCheckRes = await fetch(`${base}/api/updates/check?refresh=1`, { headers });
+      assert.equal(unkCheckRes.status, 200);
+      const unkCheckData = (await unkCheckRes.json()) as {
+        cli: { hasUpdate: boolean; latestVersion: string | null; releaseNotes?: string | null; error?: string };
+      };
+      assert.equal(unkCheckData.cli.hasUpdate, false);
+      assert.equal(unkCheckData.cli.latestVersion, '1.5.22');
+      assert.ok(unkCheckData.cli.releaseNotes?.includes('Added agy usage'));
+      assert.ok(unkCheckData.cli.error?.includes('未能识别本机 Antigravity CLI 版本号'));
+      const unkCliUpdateRes = await fetch(`${base}/api/updates/cli`, { method: 'POST', headers });
+      assert.equal(unkCliUpdateRes.status, 502);
+      assert.equal(updates.isUpdating(), false);
+      acpVersion = '1.5.21';
+      cliVersion = '1.5.21';
+
+      // 2. R10-02: CLI update rejects 409 while busy; skips blindly running `agy update` when up-to-date;
+      //    returns 202 when newer release exists and enforces 503 maintenance locks while running
       busy = true;
       const busyCliRes = await fetch(`${base}/api/updates/cli`, { method: 'POST', headers });
       assert.equal(busyCliRes.status, 409);
       busy = false;
+
+      // Already up-to-date -> returns 200 immediately WITHOUT pausing ACP or executing agy update!
+      remoteCliTag = '1.5.21';
+      const upToDateCliRes = await fetch(`${base}/api/updates/cli`, { method: 'POST', headers });
+      assert.equal(upToDateCliRes.status, 200);
+      const upToDateCli = (await upToDateCliRes.json()) as { ok: boolean; job: { state: string; updated?: boolean } };
+      assert.equal(upToDateCli.ok, true);
+      assert.equal(upToDateCli.job.state, 'succeeded');
+      assert.equal(upToDateCli.job.updated, false);
+      assert.equal(stopCount, 0);
+      remoteCliTag = '1.5.22';
 
       // Failure still resumes ACP cleanly & redacts proxy URL creds
       failCliUpdate = true;
@@ -4138,7 +4251,9 @@ test('UpdateService: async 202 update jobs, bootId/frozen version, maintenance 5
       assert.equal(aheadRes.status, 409);
       gitAhead = 0;
 
-      // 4. R10-02: Build failure after git pull triggers automatic git reset --hard rollback + dist/ restoration!
+      // 4. R10-02 + R13-02: Build failure after git pull triggers automatic git reset --hard rollback + dist/ restoration,
+      //    and startWebuiUpdate() MUST NOT call GitHub Releases API while holding updateInFlight!
+      const webuiReleaseCallsBeforeUpdate = webuiReleaseApiCalls;
       failWebuiBuild = true;
       const rbStartRes = await fetch(`${base}/api/updates/webui`, { method: 'POST', headers });
       assert.equal(rbStartRes.status, 202);
@@ -4149,6 +4264,7 @@ test('UpdateService: async 202 update jobs, bootId/frozen version, maintenance 5
       assert.equal(await fs.readFile(path.join(distClientDir, 'index.html'), 'utf8'), '<html>old-bundle</html>');
       assert.equal(readPackageVersionFromDisk(tmpDir), '0.1.0');
       assert.equal(restartModes.length, 0);
+      assert.equal(webuiReleaseApiCalls, webuiReleaseCallsBeforeUpdate);
       failWebuiBuild = false;
 
       // 5. R10-01 + R10-02: Clean retry succeeds -> state='restarting' with bootId, running /api/status stays frozen at 0.1.0!
@@ -4157,6 +4273,7 @@ test('UpdateService: async 202 update jobs, bootId/frozen version, maintenance 5
       const okStartRes = await fetch(`${base}/api/updates/webui`, { method: 'POST', headers });
       assert.equal(okStartRes.status, 202);
       const okJob = await waitForJobDone();
+      assert.equal(webuiReleaseApiCalls, webuiReleaseCallsBeforeUpdate);
       assert.equal(okJob.state, 'restarting');
       assert.equal(okJob.bootId, testBootId);
       assert.equal(okJob.updated, true);
@@ -4183,5 +4300,147 @@ test('UpdateService: async 202 update jobs, bootId/frozen version, maintenance 5
     }
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('R13-01: fetchGitHubHttpsText enforces host/port allowlist and hard timeout on hanging proxy TLS handshake without wedging UpdateService', async () => {
+  // 1. Strict HTTPS + GitHub host + port 443 allowlist
+  await assert.rejects(
+    () => fetchGitHubHttpsText('http://api.github.com/repos/a/b', {}, {}, 500),
+    /Blocked disallowed remote update URL/
+  );
+  await assert.rejects(
+    () => fetchGitHubHttpsText('https://example.com/repos/a/b', {}, {}, 500),
+    /Blocked disallowed remote update URL/
+  );
+  await assert.rejects(
+    () => fetchGitHubHttpsText('https://api.github.com:8443/repos/a/b', {}, {}, 500),
+    /Blocked disallowed remote update URL/
+  );
+  await assert.rejects(
+    () => fetchGitHubHttpsText('https://github.com:80/a/b', {}, {}, 500),
+    /Blocked disallowed remote update URL/
+  );
+
+  // 2. Real local loopback HTTP CONNECT proxy simulating stalled TLS handshake & premature TLS socket close
+  let closeAfterConnect = false;
+  let connectCount = 0;
+  const openSockets = new Set<import('node:stream').Duplex>();
+  const proxyServer = http.createServer((_req, res) => {
+    res.writeHead(405);
+    res.end();
+  });
+  proxyServer.on('connect', (_req, socket) => {
+    connectCount += 1;
+    openSockets.add(socket);
+    socket.on('close', () => openSockets.delete(socket));
+    socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+    if (closeAfterConnect) {
+      socket.end();
+    }
+    // Otherwise keep socket open silently to simulate an upstream TLS handshake stall
+  });
+
+  await new Promise<void>((resolve) => proxyServer.listen(0, '127.0.0.1', () => resolve()));
+  const { port: proxyPort } = proxyServer.address() as { port: number };
+  const proxyEnv = { HTTPS_PROXY: `http://127.0.0.1:${proxyPort}` };
+
+  try {
+    // 2a. Stalled TLS handshake after `200 Connection Established` must reject within timeoutMs
+    const stallStart = Date.now();
+    await assert.rejects(
+      () =>
+        fetchGitHubHttpsText(
+          'https://api.github.com/repos/google-antigravity/antigravity-cli/releases/latest',
+          {},
+          proxyEnv,
+          200
+        ),
+      /timeout/i
+    );
+    const stallElapsed = Date.now() - stallStart;
+    assert.ok(stallElapsed < 1500, `Expected proxy TLS timeout < 1500ms, got ${stallElapsed}ms`);
+
+    // 2b. Proxy closing TCP socket immediately after 200 CONNECT fails fast (without hanging)
+    closeAfterConnect = true;
+    const closeStart = Date.now();
+    await assert.rejects(
+      () =>
+        fetchGitHubHttpsText(
+          'https://api.github.com/repos/google-antigravity/antigravity-cli/releases/latest',
+          {},
+          proxyEnv,
+          3000
+        ),
+      /closed|disconnected|ECONNRESET|socket|TLS/i
+    );
+    const closeElapsed = Date.now() - closeStart;
+    assert.ok(closeElapsed < 1500, `Expected immediate close rejection < 1500ms, got ${closeElapsed}ms`);
+    closeAfterConnect = false;
+
+    // 2c. End-to-end UpdateService: hanging proxy must NOT wedge updateInFlight or inFlightCheck
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-webui-r1301-'));
+    try {
+      await fs.writeFile(path.join(tmpDir, 'package.json'), JSON.stringify({ name: 'agy-webui', version: '0.1.0' }), 'utf8');
+      const hangingConfig = {
+        host: '127.0.0.1',
+        port: 3080,
+        agyBin: 'agy',
+        agySettingsPath: '/nonexistent',
+        projectRoot: tmpDir,
+        childEnv: proxyEnv,
+        enableSelfUpdate: false,
+        selfUpdateRestartMode: 'exit' as const,
+        processPerSession: false,
+      } as unknown as ServerConfig;
+      const fakeAcp = {
+        getStatus: () => ({ connected: true, serverName: 'Antigravity ACP', version: '1.5.21', stderrTail: [] }),
+      };
+      const fakeCli = {
+        async getVersion() {
+          return '1.5.21';
+        },
+      };
+      const fakeSessions = {
+        hasAnyActiveWork: () => false,
+      };
+      const fakeGitRunner: CommandRunner = async () => ({ stdout: 'false\n', stderr: '' });
+
+      const hangingUpdates = new UpdateService(
+        hangingConfig,
+        fakeAcp as unknown as AcpClient,
+        fakeCli as unknown as CliBridge,
+        fakeSessions as unknown as SessionManager,
+        {
+          runCommand: fakeGitRunner,
+          fetchRemote: (url, headers, timeoutMs) =>
+            fetchGitHubHttpsText(url, headers, proxyEnv, Math.min(timeoutMs, 200)),
+          errorCacheTtlMs: 1,
+        }
+      );
+
+      // startCliUpdate fails cleanly and MUST release updateInFlight lock
+      await assert.rejects(() => hangingUpdates.startCliUpdate(), /检查 CLI 远端最新版本失败/);
+      assert.equal(hangingUpdates.isUpdating(), false);
+
+      // checkUpdates fails cleanly and MUST release inFlightCheck so subsequent refresh attempts run fresh
+      const connectsBeforeCheck = connectCount;
+      const check1 = await hangingUpdates.checkUpdates(true);
+      assert.ok(check1.cli.error?.includes('timeout'));
+      assert.equal(hangingUpdates.isUpdating(), false);
+      assert.ok(connectCount > connectsBeforeCheck);
+
+      const connectsBeforeRetry = connectCount;
+      const check2 = await hangingUpdates.checkUpdates(true);
+      assert.ok(check2.cli.error?.includes('timeout'));
+      assert.ok(connectCount > connectsBeforeRetry, 'inFlightCheck should have cleared so retry hits proxy again');
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  } finally {
+    for (const sock of openSockets) {
+      sock.destroy();
+    }
+    await new Promise<void>((resolve) => proxyServer.close(() => resolve()));
   }
 });

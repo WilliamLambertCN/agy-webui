@@ -4,9 +4,13 @@ import {
   ArrowUpCircle,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Copy,
   ExternalLink,
+  FileText,
   GitBranch,
+  Globe,
   Loader2,
   RefreshCw,
   Terminal,
@@ -23,8 +27,43 @@ import { ApiError, api } from '../lib/api';
 import { copyText } from '../lib/clipboard';
 import { formatResetCountdown, quotaBarClass, quotaColorClass } from '../lib/format';
 import type { InfoModalTab } from '../hooks/useAgyWebUI';
+import { MarkdownContent } from './MarkdownContent';
 
 const MANUAL_WEBUI_UPDATE_CMD = 'git pull --ff-only && npm run build';
+const MANUAL_CLI_UPDATE_CMD = 'agy update';
+const DISMISSED_JOB_STORAGE_KEY = 'agy_webui_dismissed_update_job_id';
+const STALE_FINISHED_JOB_MS = 2 * 60 * 1000;
+
+function readDismissedJobId(): string | null {
+  try {
+    return window.sessionStorage.getItem(DISMISSED_JOB_STORAGE_KEY);
+  } catch {
+    return null;
+  }
+}
+
+function saveDismissedJobId(jobId: string | null | undefined): void {
+  if (!jobId) return;
+  try {
+    window.sessionStorage.setItem(DISMISSED_JOB_STORAGE_KEY, jobId);
+  } catch {
+    // Ignore private-browsing storage failures
+  }
+}
+
+function formatShortTime(iso: string | null | undefined): string {
+  if (!iso) return '';
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return '';
+  return new Date(ts).toLocaleTimeString();
+}
+
+function formatShortDate(iso: string | null | undefined): string {
+  if (!iso) return '';
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return '';
+  return new Date(ts).toLocaleDateString();
+}
 
 interface InfoModalProps {
   tab: InfoModalTab;
@@ -54,6 +93,50 @@ function isSafeHttpUrl(url: string | undefined | null): url is string {
   return typeof url === 'string' && /^https?:\/\//i.test(url.trim());
 }
 
+function ReleaseNotesPanel({
+  title,
+  publishedAt,
+  notes,
+  defaultOpen,
+}: {
+  title: string;
+  publishedAt?: string | null;
+  notes: string;
+  defaultOpen: boolean;
+}) {
+  const [expanded, setExpanded] = useState(defaultOpen);
+  const dateLabel = formatShortDate(publishedAt);
+
+  return (
+    <div className="overflow-hidden rounded-lg border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
+      <button
+        type="button"
+        onClick={() => setExpanded((v) => !v)}
+        className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-xs font-medium text-slate-600 transition hover:bg-slate-50 dark:text-slate-300 dark:hover:bg-slate-800/60"
+      >
+        <span className="inline-flex min-w-0 items-center gap-1.5">
+          <FileText className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+          <span className="truncate">{title}</span>
+          {dateLabel && (
+            <span className="shrink-0 text-[11px] font-normal text-slate-400 dark:text-slate-500">
+              ({dateLabel})
+            </span>
+          )}
+        </span>
+        <span className="inline-flex shrink-0 items-center gap-0.5 text-[11px] text-slate-400">
+          <span>{expanded ? '收起' : '查看'}</span>
+          {expanded ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
+        </span>
+      </button>
+      {expanded && (
+        <div className="agy-md agy-code-scroll max-h-56 overflow-y-auto border-t border-slate-200 px-3 py-2.5 text-xs text-slate-700 dark:border-slate-800 dark:text-slate-300">
+          <MarkdownContent text={notes} />
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function InfoModal({
   tab,
   bootId,
@@ -76,7 +159,7 @@ export function InfoModal({
   const [webuiStartError, setWebuiStartError] = useState<{ message: string; logs?: string } | null>(null);
   const [restartState, setRestartState] = useState<'idle' | 'waiting' | 'ready' | 'reauth' | 'timeout'>('idle');
   const [restartedVersion, setRestartedVersion] = useState<string | null>(null);
-  const [copiedManualCmd, setCopiedManualCmd] = useState(false);
+  const [copiedManualCmd, setCopiedManualCmd] = useState<'webui' | 'cli' | null>(null);
 
   const mountedRef = useRef(true);
   const activeTabRef = useRef<InfoModalTab>(tab);
@@ -422,12 +505,32 @@ export function InfoModal({
     }
   }, [anyUpdating, loadTabData, startJobPoll, startWaitingForRestart]);
 
-  const handleCopyManualCmd = () => {
-    void copyText(MANUAL_WEBUI_UPDATE_CMD).then((ok) => {
+  const handleCopyManualCmd = (target: 'webui' | 'cli') => {
+    const cmd = target === 'webui' ? MANUAL_WEBUI_UPDATE_CMD : MANUAL_CLI_UPDATE_CMD;
+    void copyText(cmd).then((ok) => {
       if (!ok) return;
-      setCopiedManualCmd(true);
-      window.setTimeout(() => setCopiedManualCmd(false), 1500);
+      setCopiedManualCmd(target);
+      window.setTimeout(() => setCopiedManualCmd((curr) => (curr === target ? null : curr)), 1500);
     });
+  };
+
+  const dismissFinishedJob = () => {
+    if (activeJob?.jobId) saveDismissedJobId(activeJob.jobId);
+    setActiveJob(null);
+    setCliStartError(null);
+    setWebuiStartError(null);
+  };
+
+  const handleRecheckUpdates = () => {
+    if (!anyUpdating && restartState !== 'waiting') {
+      if (activeJob?.jobId && (activeJob.state === 'succeeded' || activeJob.state === 'failed')) {
+        saveDismissedJobId(activeJob.jobId);
+        setActiveJob(null);
+      }
+      setCliStartError(null);
+      setWebuiStartError(null);
+    }
+    loadTabData('updates', true);
   };
 
   useEffect(() => {
@@ -454,11 +557,22 @@ export function InfoModal({
       .then((job) => {
         if (cancelled || !mountedRef.current) return;
         if (!job.kind || job.state === 'idle') return;
-        setActiveJob(job);
         if (job.state === 'running') {
+          setActiveJob(job);
           startJobPoll(job.kind, job.bootId || bootIdRef.current);
-        } else if (job.state === 'restarting') {
+          return;
+        }
+        if (job.state === 'restarting') {
+          setActiveJob(job);
           startWaitingForRestart(job.bootId || bootIdRef.current, 1200);
+          return;
+        }
+        // Only auto-show recently finished (<2 min) jobs that the user hasn't dismissed
+        const dismissedId = readDismissedJobId();
+        const finishedTs = job.finishedAt ? Date.parse(job.finishedAt) : Number.NaN;
+        const isRecent = Number.isFinite(finishedTs) && Date.now() - finishedTs < STALE_FINISHED_JOB_MS;
+        if (isRecent && (!job.jobId || job.jobId !== dismissedId)) {
+          setActiveJob(job);
         }
       })
       .catch(() => {
@@ -483,6 +597,7 @@ export function InfoModal({
   const webuiJob = activeJob?.kind === 'webui' ? activeJob : null;
   const cliJob = activeJob?.kind === 'cli' ? activeJob : null;
   const safeReleaseUrl = isSafeHttpUrl(updateInfo?.webui.releaseUrl) ? updateInfo.webui.releaseUrl : null;
+  const safeCliReleaseUrl = isSafeHttpUrl(updateInfo?.cli.releaseUrl) ? updateInfo.cli.releaseUrl : null;
   const isDiverged =
     Boolean(updateInfo) &&
     !updateInfo!.webui.error &&
@@ -631,7 +746,7 @@ export function InfoModal({
                 <button
                   type="button"
                   disabled={loading || anyUpdating}
-                  onClick={() => loadTabData('updates', true)}
+                  onClick={handleRecheckUpdates}
                   className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
                 >
                   <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
@@ -664,6 +779,7 @@ export function InfoModal({
                     <div className="flex flex-wrap items-start justify-between gap-2">
                       <div>
                         <div className="flex flex-wrap items-center gap-2">
+                          <Globe className="h-4 w-4 text-indigo-500" />
                           <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">
                             AGY WebUI
                           </span>
@@ -744,6 +860,16 @@ export function InfoModal({
                       </div>
                     )}
 
+                    {updateInfo.webui.releaseNotes && (
+                      <ReleaseNotesPanel
+                        key={`webui-${updateInfo.webui.releaseVersion || updateInfo.webui.currentVersion}-${String(updateInfo.webui.hasUpdate)}`}
+                        title={`v${updateInfo.webui.releaseVersion || updateInfo.webui.latestVersion || updateInfo.webui.currentVersion} 更新日志（Release Note）`}
+                        publishedAt={updateInfo.webui.publishedAt}
+                        notes={updateInfo.webui.releaseNotes}
+                        defaultOpen={updateInfo.webui.hasUpdate}
+                      />
+                    )}
+
                     <div className="flex flex-wrap items-center gap-2 pt-1">
                       <button
                         type="button"
@@ -778,16 +904,16 @@ export function InfoModal({
 
                       <button
                         type="button"
-                        onClick={handleCopyManualCmd}
+                        onClick={() => handleCopyManualCmd('webui')}
                         className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
                         title={MANUAL_WEBUI_UPDATE_CMD}
                       >
-                        {copiedManualCmd ? (
+                        {copiedManualCmd === 'webui' ? (
                           <Check className="h-3.5 w-3.5 text-emerald-500" />
                         ) : (
                           <Copy className="h-3.5 w-3.5" />
                         )}
-                        <span>{copiedManualCmd ? '已复制命令' : '复制手动更新命令'}</span>
+                        <span>{copiedManualCmd === 'webui' ? '已复制命令' : '复制手动更新命令'}</span>
                       </button>
 
                       <span className="text-[11px] text-slate-400 dark:text-slate-500">
@@ -861,19 +987,41 @@ export function InfoModal({
                     )}
 
                     {webuiJob?.state === 'failed' && webuiJob.error && (
-                      <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 p-2.5 text-xs font-medium break-words text-rose-600 dark:text-rose-300">
-                        {webuiJob.error}
+                      <div className="flex items-start justify-between gap-2 rounded-lg border border-rose-500/30 bg-rose-500/10 p-2.5 text-xs font-medium break-words text-rose-600 dark:text-rose-300">
+                        <span className="min-w-0">
+                          {webuiJob.error}
+                          {webuiJob.finishedAt ? `（${formatShortTime(webuiJob.finishedAt)}）` : ''}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={dismissFinishedJob}
+                          className="shrink-0 rounded p-0.5 text-rose-500/80 hover:bg-rose-500/15"
+                          aria-label="关闭结果提示"
+                        >
+                          <X className="h-3.5 w-3.5" />
+                        </button>
                       </div>
                     )}
 
                     {webuiJob?.state === 'succeeded' && !webuiJob.restarting && restartState === 'idle' && (
-                      <div className="flex items-center gap-1.5 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs font-medium text-emerald-700 dark:text-emerald-300">
-                        <CheckCircle2 className="h-4 w-4 shrink-0" />
-                        <span>
-                          {webuiJob.updated
-                            ? `WebUI 已更新至 v${webuiJob.toVersion || updateInfo.webui.currentVersion}`
-                            : '当前 WebUI 已是最新版本'}
+                      <div className="flex items-center justify-between gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs font-medium text-emerald-700 dark:text-emerald-300">
+                        <span className="inline-flex items-center gap-1.5">
+                          <CheckCircle2 className="h-4 w-4 shrink-0" />
+                          <span>
+                            {webuiJob.updated
+                              ? `WebUI 已更新至 v${webuiJob.toVersion || updateInfo.webui.currentVersion}`
+                              : '当前 WebUI 已是最新版本'}
+                            {webuiJob.finishedAt ? ` · ${formatShortTime(webuiJob.finishedAt)}` : ''}
+                          </span>
                         </span>
+                        <button
+                          type="button"
+                          onClick={dismissFinishedJob}
+                          className="shrink-0 rounded p-0.5 text-emerald-600/80 hover:bg-emerald-500/15 dark:text-emerald-300/80"
+                          aria-label="关闭结果提示"
+                        >
+                          <X className="h-3.5 w-3.5" />
+                        </button>
                       </div>
                     )}
 
@@ -888,7 +1036,7 @@ export function InfoModal({
                   <div className="space-y-3 rounded-xl border border-slate-200 bg-slate-50 p-4 dark:border-slate-800 dark:bg-slate-950/60">
                     <div className="flex flex-wrap items-start justify-between gap-2">
                       <div>
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
                           <Terminal className="h-4 w-4 text-sky-500" />
                           <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">
                             Antigravity CLI (agy)
@@ -897,23 +1045,89 @@ export function InfoModal({
                             v{updateInfo.cli.currentVersion}
                           </span>
                         </div>
-                        <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                          {updateInfo.cli.note}
-                        </p>
+                        <div className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                          {updateInfo.cli.error ? (
+                            <span className="text-amber-600 dark:text-amber-300">{updateInfo.cli.error}</span>
+                          ) : updateInfo.cli.hasUpdate ? (
+                            <span className="font-medium text-sky-600 dark:text-sky-300">
+                              发现远端更新：v{updateInfo.cli.latestVersion}
+                              {updateInfo.cli.publishedAt ? `（发布于 ${formatShortDate(updateInfo.cli.publishedAt)}）` : ''}
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400">
+                              <CheckCircle2 className="h-3.5 w-3.5" />
+                              已是最新版本
+                            </span>
+                          )}
+                        </div>
                       </div>
+                      {safeCliReleaseUrl && (
+                        <a
+                          href={safeCliReleaseUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-600 hover:border-sky-400/60 hover:text-sky-600 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:text-sky-300"
+                        >
+                          <span>GitHub Releases</span>
+                          <ExternalLink className="h-3 w-3" />
+                        </a>
+                      )}
+                    </div>
+
+                    {updateInfo.cli.releaseNotes && (
+                      <ReleaseNotesPanel
+                        key={`cli-${updateInfo.cli.latestVersion || updateInfo.cli.currentVersion}-${String(updateInfo.cli.hasUpdate)}`}
+                        title={`v${updateInfo.cli.latestVersion || updateInfo.cli.currentVersion} 更新日志（Release Note）`}
+                        publishedAt={updateInfo.cli.publishedAt}
+                        notes={updateInfo.cli.releaseNotes}
+                        defaultOpen={updateInfo.cli.hasUpdate}
+                      />
+                    )}
+
+                    <div className="flex flex-wrap items-center gap-2 pt-1">
                       <button
                         type="button"
-                        disabled={anyUpdating || restartState === 'waiting' || updateInfo.busy}
+                        disabled={
+                          anyUpdating ||
+                          restartState === 'waiting' ||
+                          updateInfo.busy ||
+                          !updateInfo.cli.hasUpdate
+                        }
                         onClick={() => void handleUpdateCli()}
                         className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-sky-600 px-3 py-1.5 text-xs font-medium text-white shadow-xs transition hover:bg-sky-500 disabled:cursor-not-allowed disabled:opacity-45"
+                        title={
+                          updateInfo.cli.error
+                            ? '远端版本检查失败，请先重新检查或手动更新'
+                            : !updateInfo.cli.hasUpdate
+                              ? '当前已是最新版本'
+                              : '执行官方 agy update（更新期间会短暂重启 agy acp 释放文件锁）'
+                        }
                       >
                         {cliUpdating ? (
                           <Loader2 className="h-3.5 w-3.5 animate-spin" />
                         ) : (
                           <ArrowUpCircle className="h-3.5 w-3.5" />
                         )}
-                        <span>{cliUpdating ? '正在执行 agy update...' : '检查并更新 CLI'}</span>
+                        <span>{cliUpdating ? '正在执行 agy update...' : '一键更新 CLI'}</span>
                       </button>
+
+                      <button
+                        type="button"
+                        onClick={() => handleCopyManualCmd('cli')}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                        title={MANUAL_CLI_UPDATE_CMD}
+                      >
+                        {copiedManualCmd === 'cli' ? (
+                          <Check className="h-3.5 w-3.5 text-emerald-500" />
+                        ) : (
+                          <Copy className="h-3.5 w-3.5" />
+                        )}
+                        <span>{copiedManualCmd === 'cli' ? '已复制命令' : '复制手动更新命令'}</span>
+                      </button>
+
+                      <span className="text-[11px] text-slate-400 dark:text-slate-500">
+                        检测到官方新版本后才允许触发 agy update（更新期间会短暂重启 agy acp）
+                      </span>
                     </div>
 
                     {cliJob?.state === 'running' && (
@@ -935,30 +1149,61 @@ export function InfoModal({
                     )}
 
                     {cliJob?.state === 'failed' && cliJob.error && (
-                      <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 p-2.5 text-xs font-medium break-words text-rose-600 dark:text-rose-300">
-                        {cliJob.error}
+                      <div className="flex items-start justify-between gap-2 rounded-lg border border-rose-500/30 bg-rose-500/10 p-2.5 text-xs font-medium break-words text-rose-600 dark:text-rose-300">
+                        <span className="min-w-0">
+                          {cliJob.error}
+                          {cliJob.finishedAt ? `（${formatShortTime(cliJob.finishedAt)}）` : ''}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={dismissFinishedJob}
+                          className="shrink-0 rounded p-0.5 text-rose-500/80 hover:bg-rose-500/15"
+                          aria-label="关闭结果提示"
+                        >
+                          <X className="h-3.5 w-3.5" />
+                        </button>
                       </div>
                     )}
 
                     {cliJob?.warning && (
-                      <div className="flex items-start gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 p-2.5 text-xs text-amber-700 dark:text-amber-300">
-                        <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
-                        <span className="break-words">{cliJob.warning}</span>
+                      <div className="flex items-start justify-between gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 p-2.5 text-xs text-amber-700 dark:text-amber-300">
+                        <span className="flex min-w-0 items-start gap-2">
+                          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                          <span className="break-words">
+                            {cliJob.warning}
+                            {cliJob.finishedAt ? `（${formatShortTime(cliJob.finishedAt)}）` : ''}
+                          </span>
+                        </span>
+                        <button
+                          type="button"
+                          onClick={dismissFinishedJob}
+                          className="shrink-0 rounded p-0.5 text-amber-600/80 hover:bg-amber-500/15 dark:text-amber-300/80"
+                          aria-label="关闭结果提示"
+                        >
+                          <X className="h-3.5 w-3.5" />
+                        </button>
                       </div>
                     )}
 
-                    {cliJob?.state === 'succeeded' && (
-                      <div className="space-y-2">
-                        {!cliJob.warning && (
-                          <div className="flex items-center gap-1.5 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs font-medium text-emerald-700 dark:text-emerald-300">
-                            <CheckCircle2 className="h-4 w-4 shrink-0" />
-                            <span>
-                              {cliJob.updated
-                                ? `CLI 已从 v${cliJob.fromVersion || 'unknown'} 更新至 v${cliJob.toVersion || 'unknown'}`
-                                : `CLI 当前已是最新版本（v${cliJob.toVersion || updateInfo.cli.currentVersion}）`}
-                            </span>
-                          </div>
-                        )}
+                    {cliJob?.state === 'succeeded' && !cliJob.warning && (
+                      <div className="flex items-center justify-between gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs font-medium text-emerald-700 dark:text-emerald-300">
+                        <span className="inline-flex items-center gap-1.5">
+                          <CheckCircle2 className="h-4 w-4 shrink-0" />
+                          <span>
+                            {cliJob.updated
+                              ? `CLI 已从 v${cliJob.fromVersion || 'unknown'} 更新并生效至 v${cliJob.toVersion || 'unknown'}`
+                              : `CLI 当前已是最新版本（v${cliJob.toVersion || updateInfo.cli.currentVersion}）`}
+                            {cliJob.finishedAt ? ` · ${formatShortTime(cliJob.finishedAt)}` : ''}
+                          </span>
+                        </span>
+                        <button
+                          type="button"
+                          onClick={dismissFinishedJob}
+                          className="shrink-0 rounded p-0.5 text-emerald-600/80 hover:bg-emerald-500/15 dark:text-emerald-300/80"
+                          aria-label="关闭结果提示"
+                        >
+                          <X className="h-3.5 w-3.5" />
+                        </button>
                       </div>
                     )}
 
