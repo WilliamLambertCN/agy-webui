@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import dotenv from 'dotenv';
-import type { WorkspaceInfo } from '../shared/protocol.js';
+import type { SelfUpdateRestartMode, WorkspaceInfo } from '../shared/protocol.js';
 import { parseTrustProxyMode, type TrustProxyMode } from './auth.js';
 
 export interface ServerConfig {
@@ -27,6 +27,8 @@ export interface ServerConfig {
   extraLogDirs?: string[];
   processPerSession: boolean;
   quotaCacheTtlMs: number;
+  enableSelfUpdate?: boolean;
+  selfUpdateRestartMode?: SelfUpdateRestartMode;
   projectRoot: string;
   childEnv: NodeJS.ProcessEnv;
   proxySummary: string;
@@ -136,22 +138,38 @@ export function resolveProjectRoot(startDir: string = import.meta.dirname): stri
 
 const cachedWebuiVersions = new Map<string, string>();
 
-export function readWebuiVersion(projectRoot?: string): string {
+/**
+ * Reads `package.json` version directly from disk without mutating the running process's
+ * frozen version cache (safe to call after `git pull` during self-update).
+ */
+export function readPackageVersionFromDisk(projectRoot?: string): string {
   const root = projectRoot || resolveProjectRoot();
-  const cached = cachedWebuiVersions.get(root);
-  if (cached) return cached;
   try {
     const pkgPath = path.join(root, 'package.json');
     const parsed = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as { version?: unknown };
     if (typeof parsed.version === 'string' && parsed.version.trim()) {
-      const version = parsed.version.trim();
-      cachedWebuiVersions.set(root, version);
-      return version;
+      return parsed.version.trim();
     }
   } catch {
     // Fallback below
   }
   return '0.1.0';
+}
+
+/**
+ * Returns the WebUI version frozen for this running process (cached once per `projectRoot`).
+ * When `forceRefresh` is true, reads directly from disk without overwriting the process cache.
+ */
+export function readWebuiVersion(projectRoot?: string, forceRefresh = false): string {
+  const root = projectRoot || resolveProjectRoot();
+  if (forceRefresh) {
+    return readPackageVersionFromDisk(root);
+  }
+  const cached = cachedWebuiVersions.get(root);
+  if (cached) return cached;
+  const version = readPackageVersionFromDisk(root);
+  cachedWebuiVersions.set(root, version);
+  return version;
 }
 
 function resolveOrCreateAuthToken(projectRoot: string): { token: string; generated: boolean; tokenFile: string } {
@@ -229,6 +247,17 @@ export function loadServerConfig(argv: string[] = process.argv.slice(2)): Server
   const processPerSession = process.env.AGY_ACP_PROCESS_PER_SESSION?.trim().toLowerCase() === 'true';
   const ttlSec = Number(process.env.QUOTA_CACHE_TTL_SEC);
   const quotaCacheTtlMs = (Number.isFinite(ttlSec) && ttlSec >= 60 ? ttlSec : 300) * 1000;
+  const rawEnableSelfUpdate = (process.env.ENABLE_SELF_UPDATE ?? 'false').trim().toLowerCase();
+  const enableSelfUpdate = rawEnableSelfUpdate === 'true' || rawEnableSelfUpdate === '1';
+  const rawRestartMode = (process.env.SELF_UPDATE_RESTART_MODE ?? 'exit').trim().toLowerCase();
+  let selfUpdateRestartMode: SelfUpdateRestartMode = 'exit';
+  if (rawRestartMode === 'exit' || rawRestartMode === 'spawn') {
+    selfUpdateRestartMode = rawRestartMode;
+  } else if (rawRestartMode) {
+    console.warn(
+      `[config] Unrecognized SELF_UPDATE_RESTART_MODE="${rawRestartMode}"; falling back to "exit" (valid: exit, spawn)`
+    );
+  }
   const { childEnv, proxySummary } = resolveChildProxyEnv(process.env);
 
   return {
@@ -251,6 +280,8 @@ export function loadServerConfig(argv: string[] = process.argv.slice(2)): Server
     extraLogDirs,
     processPerSession,
     quotaCacheTtlMs,
+    enableSelfUpdate,
+    selfUpdateRestartMode,
     projectRoot,
     childEnv,
     proxySummary,

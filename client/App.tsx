@@ -31,7 +31,13 @@ export default function App() {
 
   const openFilePreview = React.useCallback((req: FilePreviewRequest) => {
     setFileDrawerMounted(true);
-    setFilePreviewReq(req.cwd ? req : { ...req, cwd: activeCwdRef.current || undefined });
+    setFilePreviewReq({ ...req, cwd: req.cwd || activeCwdRef.current || undefined });
+  }, []);
+  const closeGitDrawer = React.useCallback(() => {
+    setGitDrawerOpen(false);
+  }, []);
+  const closeFilePreview = React.useCallback(() => {
+    setFilePreviewReq(null);
   }, []);
   const closeImagePreview = React.useCallback(() => {
     setPreviewImage(null);
@@ -215,26 +221,27 @@ export default function App() {
           onRefreshStatus={() => {
             if (activeCwd) void ui.refreshGitStatus(activeCwd);
           }}
-          onClose={() => setGitDrawerOpen(false)}
+          onClose={closeGitDrawer}
         />
       )}
 
       {fileDrawerMounted && (
         <FileViewerDrawer
           request={filePreviewReq}
-          onOpenFile={openFilePreview}
-          onClose={() => setFilePreviewReq(null)}
+          onClose={closeFilePreview}
         />
       )}
 
       {ui.infoModalTab && (
         <InfoModal
           tab={ui.infoModalTab}
+          bootId={ui.status?.bootId}
           usage={ui.usage}
           usageLoading={ui.usageLoading}
           onSelectTab={ui.setInfoModalTab}
           onEnsureUsage={() => void ui.refreshUsage(false)}
           onRefreshUsage={() => void ui.refreshUsage(true)}
+          onRefreshStatus={ui.refreshStatus}
         />
       )}
       <ImageLightbox image={previewImage} onClose={closeImagePreview} />

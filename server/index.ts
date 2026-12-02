@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
@@ -12,10 +13,12 @@ import { createJsonGzipMiddleware } from './compression.js';
 import { getAccessibleUrls, loadServerConfig, readWebuiVersion } from './config.js';
 import { createApiRouter } from './routes.js';
 import { SessionManager } from './session-manager.js';
+import { spawnDetachedSelfRestart, UpdateService } from './update-service.js';
 import { WorkspaceService } from './workspace-service.js';
 import { parseClientWsMessage, validateWsOrigin } from './ws-guard.js';
 
 const config = loadServerConfig();
+const bootId = crypto.randomBytes(6).toString('hex');
 const webuiVersion = readWebuiVersion(config.projectRoot);
 const auth = new AuthService(config.authToken, config.trustProxy, {
   globalMaxFailures: config.authGlobalMaxFailures,
@@ -36,6 +39,7 @@ const sessions = new SessionManager(acp, workspaces, {
   applyCliPermissions: config.applyCliPermissions,
   attachments,
   onTurnFinished: () => {
+    if (updates.isCliMaintenanceActive()) return;
     void cli
       .refreshUsageIfStale()
       .then((usage) => {
@@ -44,6 +48,27 @@ const sessions = new SessionManager(acp, workspaces, {
         }
       })
       .catch(() => {});
+  },
+});
+
+const updates = new UpdateService(config, acp, cli, sessions, {
+  bootId,
+  runningWebuiVersion: webuiVersion,
+  onRestart: (mode) => {
+    console.log(`[update] Self-update complete; restarting server (mode=${mode})...`);
+    if (mode === 'spawn') {
+      const entryScript = path.join(config.projectRoot, 'dist', 'server', 'server', 'index.js');
+      spawnDetachedSelfRestart({
+        oldPid: process.pid,
+        port: config.port,
+        host: config.host,
+        entryScript: fs.existsSync(entryScript) ? entryScript : process.argv[1],
+        argv: process.argv.slice(2),
+        cwd: config.projectRoot,
+        env: process.env,
+      });
+    }
+    shutdown('SELF_UPDATE');
   },
 });
 
@@ -88,7 +113,19 @@ function disconnectAllSockets(): void {
 app.use(
   '/api',
   createJsonGzipMiddleware(),
-  createApiRouter({ config, auth, acp, cli, workspaces, sessions, attachments, disconnectAllSockets })
+  createApiRouter({
+    config,
+    auth,
+    acp,
+    cli,
+    workspaces,
+    sessions,
+    attachments,
+    updates,
+    bootId,
+    webuiVersion,
+    disconnectAllSockets,
+  })
 );
 
 // Serve built client assets in production
@@ -245,6 +282,9 @@ wss.on('connection', (ws: WebSocket, req: http.IncomingMessage) => {
           sessions.unsubscribe(ws, msg.sessionId);
           break;
         case 'prompt':
+          if (updates.isUpdating()) {
+            throw new Error('正在执行系统更新，请稍候完成后再发送消息');
+          }
           // Fire-and-forget async turn so WS remains responsive for cancel/steering/permission responses
           void sessions.sendPrompt(msg.sessionId, msg.text, msg.images || [], msg.attachmentIds || []).catch((err) => {
             sendWs(ws, {
@@ -258,9 +298,15 @@ wss.on('connection', (ws: WebSocket, req: http.IncomingMessage) => {
           await sessions.cancelTurn(msg.sessionId);
           break;
         case 'set_config':
+          if (updates.isUpdating()) {
+            throw new Error('正在执行系统更新，请稍候完成后再修改配置');
+          }
           await sessions.setConfigOption(msg.sessionId, msg.configId, msg.value);
           break;
         case 'set_mode':
+          if (updates.isUpdating()) {
+            throw new Error('正在执行系统更新，请稍候完成后再切换模式');
+          }
           await sessions.setMode(msg.sessionId, msg.modeId);
           break;
         case 'permission_response':
@@ -306,6 +352,9 @@ server.listen(config.port, config.host, () => {
   console.log(`  CLI permission rules: ${config.applyCliPermissions ? 'enabled (deny > ask > allow)' : 'disabled (manual review)'}`);
   console.log(`  Trust proxy: ${config.trustProxy || 'loopback'}`);
   console.log(`  Proxy (for agy): ${config.proxySummary}`);
+  console.log(
+    `  WebUI self-update: ${config.enableSelfUpdate ? `enabled (restart=${config.selfUpdateRestartMode || 'exit'})` : 'disabled'}`
+  );
   if (config.authTokenGenerated) {
     console.log(`  Generated Auth Token (saved to ${config.authTokenFile}):`);
     console.log(`    ${config.authToken}`);
@@ -331,13 +380,31 @@ server.listen(config.port, config.host, () => {
   void cli.getConversationSizes().catch(() => {});
 });
 
+let shuttingDown = false;
+
 function shutdown(signal: string): void {
+  if (shuttingDown) return;
+  shuttingDown = true;
   console.log(`\n[server] Received ${signal}, shutting down...`);
   acp.dispose();
   attachments.dispose();
+  // Close active WS clients with standard 1001 Going Away (never 4001, so browser reconnects cleanly)
+  const closeReason = signal === 'SELF_UPDATE' ? 'Server restarting' : 'Server shutting down';
+  for (const client of wss.clients) {
+    try {
+      client.close(1001, closeReason);
+    } catch {
+      // ignore close errors
+    }
+  }
   wss.close();
   server.close(() => process.exit(0));
-  setTimeout(() => process.exit(0), 2000).unref();
+  // Immediately close idle Keep-Alive HTTP sockets so the old process exits quickly instead of holding the port
+  server.closeIdleConnections?.();
+  setTimeout(() => {
+    server.closeAllConnections?.();
+    process.exit(0);
+  }, 1500).unref();
 }
 
 process.on('SIGINT', () => shutdown('SIGINT'));

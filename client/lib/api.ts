@@ -11,14 +11,19 @@ import type {
   SessionSummary,
   SystemStatus,
   ToolCallItem,
+  UpdateCheckResponse,
+  UpdateJobStatus,
+  UpdateStartResponse,
   UsageSummary,
 } from '@shared/protocol';
 
 export class ApiError extends Error {
   readonly status: number;
-  constructor(message: string, status: number) {
+  readonly logs?: string;
+  constructor(message: string, status: number, logs?: string) {
     super(message);
     this.status = status;
+    this.logs = logs;
   }
 }
 
@@ -54,20 +59,26 @@ async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
       data && typeof data === 'object' && 'error' in data
         ? String((data as { error: unknown }).error)
         : `HTTP ${res.status}`;
-    throw new ApiError(msg, res.status);
+    const logs =
+      data && typeof data === 'object' && 'logs' in data && typeof (data as { logs: unknown }).logs === 'string'
+        ? (data as { logs: string }).logs
+        : undefined;
+    throw new ApiError(msg, res.status, logs);
   }
   return data as T;
 }
 
 export const api = {
-  checkAuth: () => fetchJson<{ authenticated: boolean }>('/api/auth/me'),
+  checkAuth: (signal?: AbortSignal) =>
+    fetchJson<{ authenticated: boolean }>('/api/auth/me', signal ? { signal } : undefined),
   login: (token: string) =>
     fetchJson<{ ok: boolean }>('/api/auth/login', {
       method: 'POST',
       body: JSON.stringify({ token }),
     }),
   logout: () => fetchJson<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
-  getStatus: () => fetchJson<SystemStatus>('/api/status'),
+  getStatus: (signal?: AbortSignal) =>
+    fetchJson<SystemStatus>('/api/status', signal ? { signal } : undefined),
   getUsage: (refresh = false) =>
     fetchJson<UsageSummary>(`/api/usage${refresh ? '?refresh=1' : ''}`),
   getConfig: () =>
@@ -261,8 +272,11 @@ export const api = {
       window.clearTimeout(timer);
     }
   },
-  getAttachmentPreview: (attachmentId: string) =>
-    fetchJson<FilePreviewResponse>(`/api/attachments/${encodeURIComponent(attachmentId)}?preview=1`),
+  getAttachmentPreview: (attachmentId: string, signal?: AbortSignal) =>
+    fetchJson<FilePreviewResponse>(
+      `/api/attachments/${encodeURIComponent(attachmentId)}?preview=1`,
+      signal ? { signal } : undefined
+    ),
   getAttachmentUrl: (attachmentId: string, download = false) =>
     `/api/attachments/${encodeURIComponent(attachmentId)}${download ? '?download=1' : ''}`,
   getGitStatus: (cwd: string) =>
@@ -276,10 +290,66 @@ export const api = {
     const params = new URLSearchParams({ cwd, q });
     return fetchJson<{ files: string[] }>(`/api/workspaces/files?${params.toString()}`);
   },
-  getFilePreview: (filePath: string, cwd?: string) => {
+  getFilePreview: (filePath: string, cwd?: string, signal?: AbortSignal) => {
     const params = new URLSearchParams({ path: filePath });
     if (cwd) params.set('cwd', cwd);
-    return fetchJson<FilePreviewResponse>(`/api/workspaces/file?${params.toString()}`);
+    return fetchJson<FilePreviewResponse>(
+      `/api/workspaces/file?${params.toString()}`,
+      signal ? { signal } : undefined
+    );
+  },
+  checkUpdates: async (refresh = false, timeoutMs = 35_000): Promise<UpdateCheckResponse> => {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      return await fetchJson<UpdateCheckResponse>(
+        `/api/updates/check${refresh ? '?refresh=1' : ''}`,
+        { signal: controller.signal }
+      );
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        throw new Error('检查更新超时，请检查网络或代理后重试', { cause: err });
+      }
+      throw err;
+    } finally {
+      window.clearTimeout(timer);
+    }
+  },
+  getUpdateStatus: (signal?: AbortSignal) =>
+    fetchJson<UpdateJobStatus>('/api/updates/status', signal ? { signal } : undefined),
+  updateCli: async (timeoutMs = 30_000): Promise<UpdateStartResponse> => {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      return await fetchJson<UpdateStartResponse>('/api/updates/cli', {
+        method: 'POST',
+        signal: controller.signal,
+      });
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        throw new Error('提交 CLI 更新请求超时，请检查网络后重试', { cause: err });
+      }
+      throw err;
+    } finally {
+      window.clearTimeout(timer);
+    }
+  },
+  updateWebui: async (timeoutMs = 35_000): Promise<UpdateStartResponse> => {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      return await fetchJson<UpdateStartResponse>('/api/updates/webui', {
+        method: 'POST',
+        signal: controller.signal,
+      });
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        throw new Error('提交 WebUI 更新请求超时，请检查网络或代理后重试', { cause: err });
+      }
+      throw err;
+    } finally {
+      window.clearTimeout(timer);
+    }
   },
 };
 

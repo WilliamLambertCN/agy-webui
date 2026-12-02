@@ -1,4 +1,4 @@
-import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { execFile, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import readline from 'node:readline';
 
@@ -32,6 +32,7 @@ export class AcpClient extends EventEmitter {
   private nextId = 1;
   private readonly pending = new Map<number, PendingRpc>();
   private disposed = false;
+  private maintenancePaused = false;
   private connected = false;
   private serverName = 'Antigravity ACP Server';
   private serverVersion = 'unknown';
@@ -55,6 +56,9 @@ export class AcpClient extends EventEmitter {
   }
 
   async ensureStarted(): Promise<void> {
+    if (this.maintenancePaused) {
+      throw new Error('ACP client is paused during CLI update');
+    }
     if (this.connected && this.proc && !this.proc.killed) return;
     if (this.startPromise) return this.startPromise;
     const current = this.spawnAndInitialize().finally(() => {
@@ -67,12 +71,91 @@ export class AcpClient extends EventEmitter {
   }
 
   /**
+   * Temporarily stops the `agy acp` subprocess without disposing the client so `agy update`
+   * can safely replace `agy.exe` on Windows without hitting a running-binary file lock.
+   */
+  async stopForMaintenance(): Promise<void> {
+    this.maintenancePaused = true;
+    if (this.restartTimer) {
+      clearTimeout(this.restartTimer);
+      this.restartTimer = null;
+    }
+    this.connected = false;
+    this.rejectAllPending(new Error('ACP client paused for CLI update'));
+    const child = this.proc;
+    this.proc = null;
+    if (this.rl) {
+      this.rl.removeAllListeners();
+      this.rl.close();
+      this.rl = null;
+    }
+    let exitWait: Promise<void> = Promise.resolve();
+    if (child) {
+      this.detachProcessStreams(child);
+      if (child.exitCode === null && child.signalCode === null) {
+        let exited = false;
+        child.once('exit', () => {
+          exited = true;
+        });
+        const waitForExit = (ms: number) =>
+          new Promise<boolean>((resolve) => {
+            if (exited || child.exitCode !== null || child.signalCode !== null) {
+              resolve(true);
+              return;
+            }
+            const onExit = () => {
+              clearTimeout(timer);
+              resolve(true);
+            };
+            const timer = setTimeout(() => {
+              child.off('exit', onExit);
+              resolve(exited || child.exitCode !== null || child.signalCode !== null);
+            }, ms);
+            child.once('exit', onExit);
+          });
+        try {
+          child.kill();
+        } catch {
+          // ignore
+        }
+        exitWait = (async () => {
+          const stopped = await waitForExit(1500);
+          if (!stopped && child.exitCode === null && child.signalCode === null) {
+            if (process.platform === 'win32' && child.pid) {
+              execFile('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true }, () => {});
+            }
+            try {
+              child.kill(process.platform === 'win32' ? undefined : 'SIGKILL');
+            } catch {
+              // ignore
+            }
+            await waitForExit(500);
+          }
+        })();
+      }
+    }
+    // Emit status without error string so frontend shows neutral maintenance state instead of a red error banner
+    this.emitStatus();
+    await exitWait;
+  }
+
+  /**
+   * Resumes `agy acp` after maintenance (e.g. CLI update) and refreshes detected CLI version.
+   */
+  async resumeAfterMaintenance(): Promise<void> {
+    this.maintenancePaused = false;
+    if (this.disposed) return;
+    await this.ensureStarted();
+  }
+
+  /**
    * Cleanly restarts the underlying `agy acp` process without emitting disconnect errors.
    * Used only when all sessions are idle and the user explicitly requests a fresh sync from disk
    * (e.g. after external turns written by a separate local `agy` CLI terminal).
    */
   async recycle(): Promise<void> {
     if (this.disposed) throw new Error('ACP client disposed');
+    if (this.maintenancePaused) throw new Error('ACP client is paused during CLI update');
     if (this.restartTimer) {
       clearTimeout(this.restartTimer);
       this.restartTimer = null;
@@ -91,6 +174,7 @@ export class AcpClient extends EventEmitter {
 
   private async spawnAndInitialize(): Promise<void> {
     if (this.disposed) throw new Error('ACP client disposed');
+    if (this.maintenancePaused) throw new Error('ACP client is paused during CLI update');
     this.cleanupProcess();
 
     const args = ['acp'];
@@ -199,12 +283,12 @@ export class AcpClient extends EventEmitter {
   }
 
   private scheduleRestart(): void {
-    if (this.disposed || this.restartTimer) return;
+    if (this.disposed || this.maintenancePaused || this.restartTimer) return;
     const delayMs = Math.min(1000 * 2 ** this.restartAttempt, 10_000);
     this.restartAttempt += 1;
     this.restartTimer = setTimeout(() => {
       this.restartTimer = null;
-      if (this.disposed) return;
+      if (this.disposed || this.maintenancePaused) return;
       this.ensureStarted().catch(() => {
         // Error already surfaced via status event
       });
@@ -338,6 +422,15 @@ export class AcpClient extends EventEmitter {
     }
   }
 
+  private detachProcessStreams(child: ChildProcessWithoutNullStreams): void {
+    child.removeAllListeners();
+    child.stdin.removeAllListeners();
+    child.stderr.removeAllListeners();
+    // Re-attach no-op error listeners so teardown EPIPE/ESRCH events can never crash the host process
+    child.on('error', () => {});
+    child.stdin.on('error', () => {});
+  }
+
   private cleanupProcess(): void {
     if (this.rl) {
       this.rl.removeAllListeners();
@@ -345,9 +438,7 @@ export class AcpClient extends EventEmitter {
       this.rl = null;
     }
     if (this.proc) {
-      this.proc.removeAllListeners();
-      this.proc.stdin.removeAllListeners();
-      this.proc.stderr.removeAllListeners();
+      this.detachProcessStreams(this.proc);
       try {
         this.proc.kill();
       } catch {

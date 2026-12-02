@@ -56,8 +56,12 @@ export class CliBridge {
     this.config = config;
   }
 
-  async getVersion(): Promise<string> {
-    if (this.cachedVersion) return this.cachedVersion;
+  clearVersionCache(): void {
+    this.cachedVersion = null;
+  }
+
+  async getVersion(forceRefresh = false): Promise<string> {
+    if (!forceRefresh && this.cachedVersion) return this.cachedVersion;
     try {
       const { stdout } = await execFileAsync(this.config.agyBin, ['--version'], {
         timeout: 10_000,

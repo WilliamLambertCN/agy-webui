@@ -840,7 +840,7 @@ export class SessionManager {
     return this.buildSnapshot(state);
   }
 
-  private hasAnyActiveWork(excludeSessionId?: string): boolean {
+  hasAnyActiveWork(excludeSessionId?: string): boolean {
     if (this.rehydratePromises.size > 0) return true;
     for (const id of this.loadingPromises.keys()) {
       if (id !== excludeSessionId) return true;

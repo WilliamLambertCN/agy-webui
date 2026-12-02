@@ -9,9 +9,11 @@ import { parseFileLinkHref } from '../lib/fileLinks';
 export const MarkdownContent = React.memo(function MarkdownContent({
   text,
   onOpenFile,
+  baseFilePath,
 }: {
   text: string;
-  onOpenFile?: (req: FilePreviewRequest) => void;
+  onOpenFile?: (req: FilePreviewRequest, sourceEl?: HTMLElement) => void;
+  baseFilePath?: string;
 }) {
   return (
     <ReactMarkdown
@@ -19,7 +21,7 @@ export const MarkdownContent = React.memo(function MarkdownContent({
       urlTransform={(url) => (/^file:\/\//i.test(url) ? url : defaultUrlTransform(url))}
       components={{
         a({ href, children }) {
-          const fileReq = parseFileLinkHref(href);
+          const fileReq = parseFileLinkHref(href, baseFilePath);
           if (fileReq && onOpenFile) {
             const lineBadge = fileReq.startLine
               ? fileReq.endLine && fileReq.endLine !== fileReq.startLine
@@ -29,7 +31,8 @@ export const MarkdownContent = React.memo(function MarkdownContent({
             return (
               <button
                 type="button"
-                onClick={() => onOpenFile(fileReq)}
+                data-agy-file-link="1"
+                onClick={(e) => onOpenFile(fileReq, e.currentTarget)}
                 title={fileReq.path}
                 className="mx-0.5 inline-flex items-center gap-1 rounded-md border border-indigo-500/30 bg-indigo-500/10 px-1.5 py-0.5 align-baseline font-mono text-[0.82em] font-medium text-indigo-600 no-underline transition hover:bg-indigo-500/20 dark:text-sky-300"
               >

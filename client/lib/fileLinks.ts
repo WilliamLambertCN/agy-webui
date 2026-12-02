@@ -1,51 +1,122 @@
 import type { FilePreviewRequest } from '@shared/protocol';
 
-/**
- * Parses `file://` markdown links such as:
- * - file:///D:/Projects/demo/app.ts#L10-L25
- * - file:///D:/Projects/demo/app.ts#L10
- * - file:///Users/alice/repo/main.py
- * Returns null if the href is not a file:// URI.
- */
-export function parseFileLinkHref(href: string | undefined): FilePreviewRequest | null {
-  if (!href || !/^file:\/\//i.test(href.trim())) return null;
-
-  const trimmed = href.trim();
-  const hashIdx = trimmed.indexOf('#');
-  const rawUri = hashIdx >= 0 ? trimmed.slice(0, hashIdx) : trimmed;
-  const fragment = hashIdx >= 0 ? trimmed.slice(hashIdx + 1) : '';
-
-  let rawPath = rawUri.replace(/^file:\/\//i, '');
-  // Handle file://localhost/D:/...
-  if (rawPath.toLowerCase().startsWith('localhost/')) {
-    rawPath = rawPath.slice('localhost'.length);
-  }
-  try {
-    rawPath = decodeURIComponent(rawPath);
-  } catch {
-    // Keep undecoded path if percent sequence is invalid
-  }
-
-  // Convert Windows URI path `/D:/...` -> `D:/...`
-  if (/^\/[A-Za-z]:[\\/]/.test(rawPath)) {
-    rawPath = rawPath.slice(1);
-  }
-
-  if (!rawPath) return null;
-
-  let startLine: number | undefined;
-  let endLine: number | undefined;
+function parseLineFragment(fragment: string): { startLine?: number; endLine?: number } {
   const lineMatch = fragment.match(/^L?(\d+)(?:-L?(\d+))?$/i);
-  if (lineMatch) {
-    startLine = Number(lineMatch[1]);
-    endLine = lineMatch[2] ? Number(lineMatch[2]) : startLine;
-    if (!Number.isInteger(startLine) || startLine < 1) startLine = undefined;
-    if (!Number.isInteger(endLine) || (endLine !== undefined && endLine < (startLine ?? 1))) {
-      endLine = startLine;
-    }
+  if (!lineMatch) return {};
+  let startLine: number | undefined = Number(lineMatch[1]);
+  let endLine: number | undefined = lineMatch[2] ? Number(lineMatch[2]) : startLine;
+  if (!Number.isInteger(startLine) || startLine < 1) startLine = undefined;
+  if (!Number.isInteger(endLine) || (endLine !== undefined && endLine < (startLine ?? 1))) {
+    endLine = startLine;
+  }
+  return { startLine, endLine };
+}
+
+function resolveRelativePathAgainstFile(baseFilePath: string, relativePath: string): string | null {
+  const normBase = normalizePathForCompare(baseFilePath);
+  const winRootMatch = normBase.match(/^([A-Za-z]:\/)/);
+  let rootPrefix: string;
+  let baseRest: string;
+  if (winRootMatch) {
+    rootPrefix = winRootMatch[1];
+    baseRest = normBase.slice(rootPrefix.length);
+  } else if (normBase.startsWith('/')) {
+    rootPrefix = '/';
+    baseRest = normBase.slice(1);
+  } else {
+    // Base file path is not an absolute filesystem path (e.g. unsaved attachment)
+    return null;
   }
 
-  return { path: rawPath, startLine, endLine };
+  const baseSegments = baseRest.split('/').filter(Boolean);
+  if (baseSegments.length === 0) return null;
+  // Drop filename to get parent directory segments
+  const dirSegments = baseSegments.slice(0, -1);
+
+  for (const seg of relativePath.replace(/\\/g, '/').split('/')) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') {
+      if (dirSegments.length > 0) dirSegments.pop();
+      continue;
+    }
+    dirSegments.push(seg);
+  }
+  if (dirSegments.length === 0) return null;
+  return `${rootPrefix}${dirSegments.join('/')}`;
+}
+
+/**
+ * Parses `file://` markdown links (and, when `baseFilePath` is provided inside a file preview,
+ * relative file links such as `../.env.example` or `./routes.ts#L10-L25`) into a `FilePreviewRequest`.
+ * External URLs, pure `#anchor` links, directories (`./dir/`), and unsafe schemes return `null`.
+ */
+export function parseFileLinkHref(
+  href: string | undefined,
+  baseFilePath?: string
+): FilePreviewRequest | null {
+  if (!href) return null;
+  const trimmed = href.trim();
+  if (!trimmed) return null;
+
+  if (/^file:\/\//i.test(trimmed)) {
+    const hashIdx = trimmed.indexOf('#');
+    const rawUri = hashIdx >= 0 ? trimmed.slice(0, hashIdx) : trimmed;
+    const fragment = hashIdx >= 0 ? trimmed.slice(hashIdx + 1) : '';
+
+    let rawPath = rawUri.replace(/^file:\/\//i, '');
+    // Handle file://localhost/D:/...
+    if (rawPath.toLowerCase().startsWith('localhost/')) {
+      rawPath = rawPath.slice('localhost'.length);
+    }
+    try {
+      rawPath = decodeURIComponent(rawPath);
+    } catch {
+      // Keep undecoded path if percent sequence is invalid
+    }
+
+    // Convert Windows URI path `/D:/...` -> `D:/...`
+    if (/^\/[A-Za-z]:[\\/]/.test(rawPath)) {
+      rawPath = rawPath.slice(1);
+    }
+
+    if (!rawPath) return null;
+    const { startLine, endLine } = parseLineFragment(fragment);
+    return { path: rawPath, startLine, endLine };
+  }
+
+  if (!baseFilePath) return null;
+  // Reject anchors, query-only links, absolute/protocol-relative paths, and any URI scheme
+  if (
+    trimmed.startsWith('#') ||
+    trimmed.startsWith('?') ||
+    trimmed.startsWith('/') ||
+    trimmed.startsWith('\\') ||
+    /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)
+  ) {
+    return null;
+  }
+
+  const hashIdx = trimmed.indexOf('#');
+  const beforeHash = hashIdx >= 0 ? trimmed.slice(0, hashIdx) : trimmed;
+  const fragment = hashIdx >= 0 ? trimmed.slice(hashIdx + 1) : '';
+  const queryIdx = beforeHash.indexOf('?');
+  let rawRel = queryIdx >= 0 ? beforeHash.slice(0, queryIdx) : beforeHash;
+
+  try {
+    rawRel = decodeURIComponent(rawRel);
+  } catch {
+    // Keep raw relative segment if invalid percent encoding
+  }
+  rawRel = rawRel.trim();
+  if (!rawRel || rawRel.endsWith('/') || rawRel.endsWith('\\') || /(?:^|[\\/])\.\.?$/.test(rawRel)) {
+    return null;
+  }
+
+  const resolvedPath = resolveRelativePathAgainstFile(baseFilePath, rawRel);
+  if (!resolvedPath) return null;
+
+  const { startLine, endLine } = parseLineFragment(fragment);
+  return { path: resolvedPath, startLine, endLine };
 }
 
 const FILE_TOOL_NAME_RE =

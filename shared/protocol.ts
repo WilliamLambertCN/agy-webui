@@ -81,6 +81,7 @@ export interface UsageSummary {
 }
 
 export interface SystemStatus {
+  bootId?: string;
   webuiVersion?: string;
   agyVersion: string;
   acpServerName: string;
@@ -351,6 +352,78 @@ export interface CliCommandResult {
   error?: string;
 }
 
+export type SelfUpdateRestartMode = 'exit' | 'spawn';
+
+export interface UpdateCommitItem {
+  hash: string;
+  subject: string;
+}
+
+export interface WebuiUpdateCheckInfo {
+  currentVersion: string;
+  latestVersion: string | null;
+  currentCommit: string | null;
+  latestCommit: string | null;
+  branch: string | null;
+  upstream: string | null;
+  isGitRepo: boolean;
+  behindCount: number;
+  aheadCount: number;
+  hasUpdate: boolean;
+  workingTreeClean: boolean;
+  dirtyFiles: string[];
+  dirtyTruncatedCount?: number;
+  canFastForward: boolean;
+  selfUpdateEnabled: boolean;
+  restartMode: SelfUpdateRestartMode;
+  commits: UpdateCommitItem[];
+  releaseUrl: string;
+  error?: string;
+}
+
+export interface CliUpdateCheckInfo {
+  currentVersion: string;
+  supportsCheckOnly: false;
+  note: string;
+}
+
+export interface UpdateCheckResponse {
+  checkedAt: string;
+  busy: boolean;
+  updateInFlight: boolean;
+  webui: WebuiUpdateCheckInfo;
+  cli: CliUpdateCheckInfo;
+}
+
+export type UpdateJobKind = 'cli' | 'webui';
+export type UpdateJobState = 'idle' | 'running' | 'restarting' | 'succeeded' | 'failed';
+
+export interface UpdateJobStatus {
+  jobId: string | null;
+  kind: UpdateJobKind | null;
+  state: UpdateJobState;
+  phase: string | null;
+  startedAt: string | null;
+  finishedAt: string | null;
+  bootId?: string;
+  fromVersion?: string;
+  toVersion?: string;
+  fromCommit?: string | null;
+  toCommit?: string | null;
+  updated?: boolean;
+  restarting?: boolean;
+  restartMode?: SelfUpdateRestartMode;
+  output?: string;
+  error?: string;
+  warning?: string;
+  rolledBack?: boolean;
+}
+
+export interface UpdateStartResponse {
+  ok: true;
+  job: UpdateJobStatus;
+}
+
 export const WEBUI_BRIDGED_COMMANDS: AcpSlashCommand[] = [
   { name: 'resume', description: '切换或恢复历史会话', source: 'webui' },
   { name: 'usage', description: '查看 5H / 7D 模型额度与 Credits', source: 'webui', aliases: ['quota'] },
@@ -362,5 +435,6 @@ export const WEBUI_BRIDGED_COMMANDS: AcpSlashCommand[] = [
   { name: 'plugin', description: '查看已安装插件', source: 'webui' },
   { name: 'hooks', description: '查看已配置 Hooks', source: 'webui' },
   { name: 'changelog', description: '查看 CLI 更新日志', source: 'webui' },
+  { name: 'update', description: '检查并更新 AGY WebUI 与 AGY CLI', source: 'webui', aliases: ['updates'] },
   { name: 'help', description: '查看 CLI 命令帮助', source: 'webui' },
 ];

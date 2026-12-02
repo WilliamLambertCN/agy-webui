@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import os from 'node:os';
 import express, { Router, type Request, type Response } from 'express';
 import type { SystemStatus } from '../shared/protocol.js';
@@ -12,6 +13,7 @@ import type { AuthService } from './auth.js';
 import type { CliBridge } from './cli-bridge.js';
 import { readAgySettingsFile, readWebuiVersion, type ServerConfig } from './config.js';
 import { DEFAULT_SESSION_PAGE_LIMIT, type SessionManager, type SessionMessageLimit } from './session-manager.js';
+import { UpdateError, type UpdateService } from './update-service.js';
 import { WorkspaceError, type WorkspaceService } from './workspace-service.js';
 import { parseAttachmentIds, parseImages, parsePreferredConfig } from './ws-guard.js';
 
@@ -23,12 +25,33 @@ export interface RouteDeps {
   workspaces: WorkspaceService;
   sessions: SessionManager;
   attachments?: AttachmentStore;
+  updates?: UpdateService;
+  bootId?: string;
+  webuiVersion?: string;
   disconnectAllSockets?: () => void;
 }
 
 export function createApiRouter(deps: RouteDeps): Router {
   const router = Router();
-  const { config, auth, acp, cli, workspaces, sessions, attachments, disconnectAllSockets } = deps;
+  const { config, auth, acp, cli, workspaces, sessions, attachments, updates, disconnectAllSockets } = deps;
+  const bootId = deps.bootId || crypto.randomBytes(6).toString('hex');
+  const runningWebuiVersion = deps.webuiVersion || readWebuiVersion(config.projectRoot || undefined);
+
+  const rejectIfUpdating = (res: Response): boolean => {
+    if (updates?.isUpdating()) {
+      res.status(503).json({ error: '正在执行系统更新，请稍候完成后再操作' });
+      return true;
+    }
+    return false;
+  };
+
+  const rejectIfCliMaintenance = (res: Response): boolean => {
+    if (updates?.isCliMaintenanceActive()) {
+      res.status(503).json({ error: '正在更新 Antigravity CLI，请稍候完成后再试' });
+      return true;
+    }
+    return false;
+  };
 
   // Public auth endpoints
   router.get('/auth/me', (req: Request, res: Response) => {
@@ -98,11 +121,17 @@ export function createApiRouter(deps: RouteDeps): Router {
   router.get('/status', async (_req: Request, res: Response) => {
     try {
       const acpStatus = acp.getStatus();
-      const agyVersion = acpStatus.version !== 'unknown' ? acpStatus.version : await cli.getVersion();
+      const agyVersion =
+        acpStatus.version !== 'unknown'
+          ? acpStatus.version
+          : updates?.isCliMaintenanceActive()
+            ? 'unknown'
+            : await cli.getVersion();
       const learned = sessions.getLearnedDefaults();
       const fallback = cli.getDefaultSessionOptions();
       const payload: SystemStatus = {
-        webuiVersion: readWebuiVersion(config.projectRoot || undefined),
+        bootId,
+        webuiVersion: runningWebuiVersion,
         agyVersion,
         acpServerName: acpStatus.serverName,
         acpConnected: acpStatus.connected,
@@ -122,6 +151,7 @@ export function createApiRouter(deps: RouteDeps): Router {
 
   router.get('/usage', async (req: Request, res: Response) => {
     try {
+      if (rejectIfCliMaintenance(res)) return;
       const force = req.query.refresh === '1' || req.query.refresh === 'true';
       const usage = await cli.getUsage(force);
       res.json(usage);
@@ -140,6 +170,7 @@ export function createApiRouter(deps: RouteDeps): Router {
 
   router.get('/cli/:command', async (req: Request, res: Response) => {
     try {
+      if (rejectIfCliMaintenance(res)) return;
       const force = req.query.refresh === '1' || req.query.refresh === 'true';
       const result = await cli.runInfoCommand(req.params.command, force);
       res.json(result);
@@ -150,6 +181,7 @@ export function createApiRouter(deps: RouteDeps): Router {
 
   router.get('/sessions', async (req: Request, res: Response) => {
     try {
+      if (rejectIfCliMaintenance(res)) return;
       const workspace = typeof req.query.workspace === 'string' ? req.query.workspace : undefined;
       const force = req.query.refresh === '1' || req.query.refresh === 'true';
       if (workspace) {
@@ -160,9 +192,10 @@ export function createApiRouter(deps: RouteDeps): Router {
       const sizeWaitBudgetMs = force
         ? (config.sessionSizeRefreshWaitMs ?? 2000)
         : (config.sessionSizeWaitMs ?? 500);
+      const cliPaused = Boolean(updates?.isCliMaintenanceActive());
       const [list, sizeMap] = await Promise.all([
         sessions.listSessions(workspace, false),
-        typeof cli.getConversationSizes === 'function'
+        !cliPaused && typeof cli.getConversationSizes === 'function'
           ? cli.getConversationSizes(force, sizeWaitBudgetMs).catch(() => new Map<string, string>())
           : Promise.resolve(new Map<string, string>()),
       ]);
@@ -181,6 +214,7 @@ export function createApiRouter(deps: RouteDeps): Router {
 
   router.post('/sessions', async (req: Request, res: Response) => {
     try {
+      if (rejectIfUpdating(res)) return;
       const cwd = typeof req.body?.cwd === 'string' ? req.body.cwd : '';
       const initialPrefs = {
         model: typeof req.body?.model === 'string' ? req.body.model : undefined,
@@ -198,6 +232,7 @@ export function createApiRouter(deps: RouteDeps): Router {
     try {
       const cwd = typeof req.query.cwd === 'string' ? req.query.cwd : undefined;
       const reload = req.query.reload === '1' || req.query.reload === 'true';
+      if (reload && rejectIfCliMaintenance(res)) return;
       const rawLimit = typeof req.query.limit === 'string' ? req.query.limit.trim().toLowerCase() : '';
       let messageLimit: SessionMessageLimit = 'auto';
       if (rawLimit === 'auto-desktop') {
@@ -261,6 +296,7 @@ export function createApiRouter(deps: RouteDeps): Router {
 
   router.post('/sessions/:id/prompt', async (req: Request, res: Response) => {
     try {
+      if (rejectIfUpdating(res)) return;
       const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
       if (body.text !== undefined && typeof body.text !== 'string') {
         res.status(400).json({ error: 'prompt text must be a string' });
@@ -486,6 +522,58 @@ export function createApiRouter(deps: RouteDeps): Router {
     }
   });
 
+  router.get('/updates/check', async (req: Request, res: Response) => {
+    try {
+      if (!updates) {
+        res.status(503).json({ error: 'Update service is not enabled' });
+        return;
+      }
+      const force = req.query.refresh === '1' || req.query.refresh === 'true';
+      const result = await updates.checkUpdates(force);
+      res.json(result);
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  router.get('/updates/status', (_req: Request, res: Response) => {
+    try {
+      if (!updates) {
+        res.status(503).json({ error: 'Update service is not enabled' });
+        return;
+      }
+      res.json(updates.getUpdateStatus());
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  router.post('/updates/cli', (_req: Request, res: Response) => {
+    try {
+      if (!updates) {
+        res.status(503).json({ error: 'Update service is not enabled' });
+        return;
+      }
+      const job = updates.startCliUpdate();
+      res.status(202).json({ ok: true, job });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  router.post('/updates/webui', async (_req: Request, res: Response) => {
+    try {
+      if (!updates) {
+        res.status(503).json({ error: 'Update service is not enabled' });
+        return;
+      }
+      const job = await updates.startWebuiUpdate();
+      res.status(job.state === 'running' ? 202 : 200).json({ ok: true, job });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
   // Catch-all JSON 404 for unmatched /api/* endpoints (never fall through to Express HTML error pages)
   router.use((req: Request, res: Response) => {
     res.status(404).json({ error: `API endpoint not found: ${req.method} ${req.path}` });
@@ -533,11 +621,19 @@ function decodeHeaderFileName(raw: string): string {
 }
 
 function handleRouteError(res: Response, err: unknown): void {
+  if (err instanceof UpdateError) {
+    res.status(err.statusCode).json({ error: err.message, ...(err.logs ? { logs: err.logs } : {}) });
+    return;
+  }
   if (err instanceof WorkspaceError || err instanceof AttachmentError) {
     res.status(err.statusCode).json({ error: err.message });
     return;
   }
   const msg = err instanceof Error ? err.message : String(err);
+  if (/ACP client (?:is )?paused (?:for|during) CLI update/i.test(msg)) {
+    res.status(503).json({ error: '正在更新 Antigravity CLI，请稍候完成后再试' });
+    return;
+  }
   const statusCode = /^Session not found:/i.test(msg)
     ? 404
     : /unsupported|^Prompt cannot be empty$|附件已失效/i.test(msg)

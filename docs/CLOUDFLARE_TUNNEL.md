@@ -100,6 +100,12 @@ QUOTA_CACHE_TTL_SEC=300
 
 # 留空时在 Windows 下会自动检测系统代理；如需显式指定可填 http://127.0.0.1:7890，直连填 direct
 AGY_PROXY=
+
+# 可选：启用网页端 WebUI 一键自更新（默认 false 仅提供检查更新与手动命令复制）
+# 注意：SELF_UPDATE_RESTART_MODE=exit 会以退出码 0 优雅退出，要求守护进程使用「无条件重启」策略
+# （如死循环守护脚本 / pm2 / Docker --restart=always / systemd Restart=always，切勿用 Restart=on-failure）
+ENABLE_SELF_UPDATE=false
+SELF_UPDATE_RESTART_MODE=exit
 ```
 
 > 完整配置说明参见 [.env.example](../.env.example)。修改 `.env` 后需重启 `agy-webui` 生效。
@@ -188,7 +194,7 @@ sudo systemctl enable --now cloudflared
 sudo systemctl status cloudflared
 ```
 
-`agy-webui` 本身可使用 `launchd`（macOS 用户级 LaunchAgent）或 `systemd --user`（Linux 用户级服务）随当前用户会话后台常驻，确保继承当前用户的 `$HOME` 与 `agy` 凭据。
+`agy-webui` 本身可使用 `launchd`（macOS 用户级 LaunchAgent，若启用 `SELF_UPDATE_RESTART_MODE=exit` 请配置 `<key>KeepAlive</key><true/>`）或 `systemd --user`（Linux 用户级服务，若启用 `SELF_UPDATE_RESTART_MODE=exit` 请务必配置 `Restart=always` 而非 `Restart=on-failure`，避免 `exit(0)` 后服务不再拉起）随当前用户会话后台常驻，确保继承当前用户的 `$HOME` 与 `agy` 凭据。
 
 ---
 

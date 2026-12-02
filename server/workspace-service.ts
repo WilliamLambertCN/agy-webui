@@ -310,7 +310,7 @@ export class WorkspaceService {
       content,
       totalLines,
       truncated: stat.size > maxBytes,
-      isMarkdown: ext === '.md' || ext === '.markdown',
+      isMarkdown: ext === '.md' || ext === '.markdown' || ext === '.mdx',
     };
   }
 

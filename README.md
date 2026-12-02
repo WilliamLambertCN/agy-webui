@@ -2,7 +2,7 @@
 
 一个可自托管的远程 Web 控制台，基于 Google Antigravity CLI（`agy`）官方公开的 ACP 协议与命令行子命令，让你可以在手机、平板或其他电脑的浏览器中操控本机的 `agy`。
 
-> **合规边界与使用约束**：根据现行 *Google Antigravity Additional Terms of Service*（`https://antigravity.google/terms/`），官方已明确允许通过官方支持接口运行未修改的 Antigravity harness（包括通过 **ACP / Agent Client Protocol** 封装第三方 UI 及以 headless 模式调用 CLI）。本项目严格遵守官方条款：仅调用原版 **`agy acp`** 标准 stdio 接口与官方 CLI 只读查询命令（`agy --version` / `agy models` / `agy conversations list` / `agy agents` / `agy plugin list` / `agy changelog` / `agy -p "/<cmd>" --output-format json`），绝不读取、解析或转发任何 OAuth 凭证，不修改/绕过官方运行时与权限审批，也不存在自定义模型代理循环。请务必将本项目限定为**本人单人私有远程操控本机环境**，严禁多用户共享、汇集（pooling）或转售个人订阅配额，严禁公开暴露未认证端口；如需官方托管方案或企业级 API 计费条款，可同时参考官方 `agy remote-control` 或 `GEMINI_API_KEY` / Vertex AI。
+> **合规边界与使用约束**：根据现行 *Google Antigravity Additional Terms of Service*（`https://antigravity.google/terms/`），官方已明确允许通过官方支持接口运行未修改的 Antigravity harness（包括通过 **ACP / Agent Client Protocol** 封装第三方 UI 及以 headless 模式调用 CLI）。本项目严格遵守官方条款：仅调用原版 **`agy acp`** 标准 stdio 接口与官方 CLI 命令（只读查询 `agy --version` / `agy models` / `agy conversations list` / `agy agents` / `agy plugin list` / `agy changelog` / `agy -p "/<cmd>" --output-format json`，以及仅在用户手动点击时触发的官方 `agy update`），绝不读取、解析或转发任何 OAuth 凭证，不修改/绕过官方运行时与权限审批，也不存在自定义模型代理循环。请务必将本项目限定为**本人单人私有远程操控本机环境**，严禁多用户共享、汇集（pooling）或转售个人订阅配额，严禁公开暴露未认证端口；如需官方托管方案或企业级 API 计费条款，可同时参考官方 `agy remote-control` 或 `GEMINI_API_KEY` / Vertex AI。
 
 ---
 
@@ -12,8 +12,9 @@
 - **与本机 CLI 会话完全互通**：可新建会话或续聊本机的历史会话；回到本机终端后用 `agy -c` / `agy -r <id>` / `/resume` 即可看到在 WebUI 上的完整对话与改动。
 - **实时流式与权限审批**：流式展示思考过程（可折叠）、Markdown/代码、工具调用与 Diff；触发 `ask` 规则时网页端实时弹出 **Allow / Reject** 审批卡片并支持提醒音/浏览器通知。
 - **完整指令支持**：
-  - `/` 自动补全 ACP 原生指令（`/plan`、`/compact`、`/goal`、`/boost`、`/swarm` 及 Skills 等）与 WebUI 桥接指令（`/resume`、`/usage`、`/credits`、`/config`、`/permissions`、`/skills`、`/agents`、`/plugin`、`/hooks`、`/changelog`、`/help`）；
-  - `@` 快速检索当前工作空间文件并插入路径引用；
+  - `/` 自动补全 ACP 原生指令（`/plan`、`/compact`、`/goal`、`/boost`、`/swarm` 及 Skills 等）与 WebUI 桥接指令（`/resume`、`/usage`、`/credits`、`/config`、`/permissions`、`/skills`、`/agents`、`/plugin`、`/hooks`、`/changelog`、`/update`、`/help`）；
+  - 点击侧边栏左上角版本号（或 `/update`）即可手动检查 WebUI 远端更新与 CLI 版本，支持一键安全更新 CLI（异步任务状态轮询、自动暂停/恢复 `agy acp` 释放文件锁）以及受 `ENABLE_SELF_UPDATE=true` 保护的 WebUI 一键自更新（构建失败自动回滚、重启后按 `bootId` 精准检测就绪）；
+  - `@` 快速检索当前工作空间文件并插入路径引用；点击会话或文档中的 `file://` 与 Markdown 相对文件链接打开侧滑预览抽屉，支持抽屉内多级返回/前进（`Alt+←`/`Alt+→`）、相对路径复制、滚动与视图模式恢复及返回闪烁定位；
   - 支持图片与文件附件上传（图片直传视觉模型、中小文本通过 ACP `embeddedContext` 注入、PDF/大文件保存至独立临时目录零污染 Git 工作区；历史附件默认懒加载、预选与历史图片均支持点击灯箱查看原图）、运行中插话纠偏（Steering）和一键中断（Cancel）。
 - **大会话自适应分页与工具懒加载**：首屏按内容长度动态截取最近 2–10 条消息（凑满至少一屏），上滑无感锚定加载更多；折叠态工具调用详情（`rawInput`/`rawOutput`/Diff）默认剥离并在点击展开时按需拉取，大幅压缩移动端流量与首屏渲染开销；实时展示 `agy` 版本号、上下文窗口占用（tokens / 1M 进度条）、**Gemini & 3P 模型 5H / 7D 额度与刷新倒计时**（切标签/重连自动同步缓存额度）、AI Credits 余额、以及当前工作区的 Git 分支与变更 Diff 审查抽屉。
 - **移动端优化与断线恢复**：支持 PWA 添加到手机主屏幕；切后台/锁屏/断网重连后自动恢复当前会话流与待审批权限卡片。
@@ -91,6 +92,8 @@ npm run start:lan  # 等价于 node dist/server/server/index.js --host 0.0.0.0
 | `AGY_ACP_PROCESS_PER_SESSION` | `false` | 设为 `true` 时传 `--process-per-session` 给 `agy acp` |
 | `QUOTA_CACHE_TTL_SEC` | `300` | 5H/7D 额度缓存 TTL（秒，默认 300s / 最小 60s；支持手动刷新及对话回合结束缓存过期后按需刷新，无后台定时轮询） |
 | `AGY_PROXY` | 自动检测 | 为 `agy` 子进程指定代理（如 `http://127.0.0.1:7890`）；Windows 未设置 `HTTP_PROXY`/`HTTPS_PROXY` 时会自动读取系统代理，设为 `direct` 可强制直连 |
+| `ENABLE_SELF_UPDATE` | `false` | 是否启用网页端一键自更新 WebUI（`POST /api/updates/webui`）；要求项目 Git 已追踪工作区干净、可 `--ff-only` 快进且当前无运行中会话 |
+| `SELF_UPDATE_RESTART_MODE` | `exit` | WebUI 自更新完成后的重启策略（`exit` / `spawn`）；`exit` 以退出码 `0` 退出，要求外部守护进程使用**无条件重启**策略（如循环守护脚本 / `pm2` / `systemd` `Restart=always` / Docker `--restart=always`，切勿用 `on-failure`）；`spawn` 由分离辅助进程等待旧进程退出后自动拉起 |
 
 ---
 

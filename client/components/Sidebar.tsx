@@ -153,7 +153,16 @@ export function Sidebar({
       {/* Header + Workspace Selector */}
       <div className="space-y-3 border-b border-slate-200 p-3 dark:border-slate-800">
         <div className="flex items-center justify-between gap-2">
-          <div className="flex min-w-0 items-center gap-2">
+          <button
+            type="button"
+            onClick={() => {
+              onOpenInfoModal('updates');
+              onClose();
+            }}
+            className="group flex min-w-0 items-center gap-2 rounded-lg px-1 py-0.5 text-left transition hover:bg-slate-200/70 active:scale-[0.99] dark:hover:bg-slate-800/80"
+            title="点击检查 WebUI 与 CLI 更新"
+            aria-label="检查 AGY WebUI 与 CLI 更新"
+          >
             <img src="/icon.svg" alt="AGY" className="h-7 w-7 shrink-0 rounded-lg" />
             <div className="min-w-0">
               <div className="flex items-baseline gap-1.5">
@@ -161,24 +170,18 @@ export function Sidebar({
                   AGY WebUI
                 </span>
                 {webuiVersion && (
-                  <span
-                    className="shrink-0 font-mono text-[10px] font-normal text-slate-400 dark:text-slate-500"
-                    title={`AGY WebUI v${webuiVersion}`}
-                  >
+                  <span className="shrink-0 font-mono text-[10px] font-normal text-slate-400 group-hover:text-indigo-500 dark:text-slate-500 dark:group-hover:text-indigo-400">
                     v{webuiVersion}
                   </span>
                 )}
               </div>
               {agyVersion && (
-                <div
-                  className="mt-0.5 truncate font-mono text-[10px] leading-none text-slate-400 dark:text-slate-500"
-                  title={`Antigravity CLI v${agyVersion}`}
-                >
+                <div className="mt-0.5 truncate font-mono text-[10px] leading-none text-slate-400 group-hover:text-slate-600 dark:text-slate-500 dark:group-hover:text-slate-300">
                   CLI v{agyVersion}
                 </div>
               )}
             </div>
-          </div>
+          </button>
           <div className="flex shrink-0 items-center gap-0.5">
             <a
               href={GITHUB_REPO_URL}

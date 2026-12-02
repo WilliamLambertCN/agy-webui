@@ -32,6 +32,8 @@ import {
   isWeakAuthToken,
   normalizeWorkspacePath,
   parseWindowsProxyServer,
+  readPackageVersionFromDisk,
+  readWebuiVersion,
   resolveProjectRoot,
   type ServerConfig,
 } from '../server/config.js';
@@ -49,6 +51,16 @@ import {
   SessionManager,
   type ManagedSessionState,
 } from '../server/session-manager.js';
+import {
+  buildNpmEnv,
+  clampLogOutput,
+  parseGitStatusDirtyFiles,
+  parseGitStatusDirtySummary,
+  redactSensitiveUrls,
+  stripAnsi,
+  UpdateService,
+  type CommandRunner,
+} from '../server/update-service.js';
 import {
   isSensitiveFileName,
   isSensitiveFilePath,
@@ -587,6 +599,55 @@ test('parseFileLinkHref parses Windows/POSIX file:// links with line ranges and 
   );
   assert.equal(parseFileLinkHref('https://antigravity.google/terms'), null);
   assert.equal(parseFileLinkHref(''), null);
+
+  // Relative markdown links: ignored without baseFilePath, resolved cleanly when previewing a file on disk
+  assert.equal(parseFileLinkHref('../.env.example'), null);
+  assert.deepEqual(
+    parseFileLinkHref('../.env.example', 'D:\\Workspaces\\Demo\\agy-webui\\docs\\CLOUDFLARE_TUNNEL.md'),
+    {
+      path: 'D:/Workspaces/Demo/agy-webui/.env.example',
+      startLine: undefined,
+      endLine: undefined,
+    }
+  );
+  assert.deepEqual(
+    parseFileLinkHref('./RESOLUTION_20261202_03.md#L15-L30', 'D:/Workspaces/Demo/agy-webui/review/REVIEW_20261202_04.md'),
+    {
+      path: 'D:/Workspaces/Demo/agy-webui/review/RESOLUTION_20261202_03.md',
+      startLine: 15,
+      endLine: 30,
+    }
+  );
+  assert.deepEqual(
+    parseFileLinkHref('../server/routes.ts#L42', '/Users/alice/repo/docs/guide.md'),
+    {
+      path: '/Users/alice/repo/server/routes.ts',
+      startLine: 42,
+      endLine: 42,
+    }
+  );
+  assert.deepEqual(
+    parseFileLinkHref('./guide.md#section-2', '/Users/alice/repo/docs/index.md'),
+    {
+      path: '/Users/alice/repo/docs/guide.md',
+      startLine: undefined,
+      endLine: undefined,
+    }
+  );
+  // Anchors, directories (including trailing `.`/`..`), non-file schemes, absolute root, and non-absolute attachment base paths are rejected
+  assert.equal(parseFileLinkHref('#section-1', '/Users/alice/repo/docs/guide.md'), null);
+  assert.equal(parseFileLinkHref('./subdir/', '/Users/alice/repo/docs/guide.md'), null);
+  assert.equal(parseFileLinkHref('.', '/Users/alice/repo/docs/guide.md'), null);
+  assert.equal(parseFileLinkHref('..', '/Users/alice/repo/docs/guide.md'), null);
+  assert.equal(parseFileLinkHref('../..', '/Users/alice/repo/docs/guide.md'), null);
+  assert.equal(parseFileLinkHref('./sub/..', '/Users/alice/repo/docs/guide.md'), null);
+  assert.equal(parseFileLinkHref('sub\\.', 'D:\\Workspaces\\Demo\\agy-webui\\docs\\guide.md'), null);
+  assert.equal(parseFileLinkHref('sub\\..', 'D:\\Workspaces\\Demo\\agy-webui\\docs\\guide.md'), null);
+  assert.equal(parseFileLinkHref('mailto:test@example.com', '/Users/alice/repo/docs/guide.md'), null);
+  assert.equal(parseFileLinkHref('javascript:alert(1)', '/Users/alice/repo/docs/guide.md'), null);
+  assert.equal(parseFileLinkHref('//cdn.example.com/a.md', '/Users/alice/repo/docs/guide.md'), null);
+  assert.equal(parseFileLinkHref('/etc/passwd', '/Users/alice/repo/docs/guide.md'), null);
+  assert.equal(parseFileLinkHref('./sibling.md', 'notes.md'), null);
 });
 
 test('SessionManager handles ACP elicitation/create requests and returns accept content', async () => {
@@ -3718,4 +3779,409 @@ test('toDisplayRelativePath and formatToolCardTitle shorten workspace file paths
     formatToolCardTitle('D:\\Projects\\VibeCodingProjects\\Demo\\agy-webui', winCwd, 'list_dir', 'read'),
     '.'
   );
+});
+
+test('UpdateService: async 202 update jobs, bootId/frozen version, maintenance 503 locks, build rollback, ACP pause, & log redaction (R10-01..R10-06)', async () => {
+  const { EventEmitter } = await import('node:events');
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-webui-update-'));
+  try {
+    await fs.writeFile(path.join(tmpDir, 'package.json'), JSON.stringify({ name: 'agy-webui', version: '0.1.0' }), 'utf8');
+    await fs.writeFile(path.join(tmpDir, 'package-lock.json'), '{"lockfileVersion":3,"rev":1}', 'utf8');
+    const distClientDir = path.join(tmpDir, 'dist', 'client');
+    await fs.mkdir(distClientDir, { recursive: true });
+    await fs.writeFile(path.join(distClientDir, 'index.html'), '<html>old-bundle</html>', 'utf8');
+
+    // Pure helpers (R10-05 & R10-06)
+    assert.deepEqual(
+      parseGitStatusDirtyFiles(' M server/routes.ts\nR  old.ts -> new.ts\n M "quoted name.ts"\n'),
+      ['server/routes.ts', 'new.ts', 'quoted name.ts']
+    );
+    const manyDirtyLines = Array.from({ length: 23 }, (_, i) => ` M file-${i}.ts`).join('\n');
+    const dirtySummary = parseGitStatusDirtySummary(manyDirtyLines);
+    assert.equal(dirtySummary.files.length, 20);
+    assert.equal(dirtySummary.truncatedCount, 3);
+
+    assert.equal(stripAnsi('\u001b[32mUpdated\u001b[0m to v1.5.22'), 'Updated to v1.5.22');
+    assert.equal(
+      redactSensitiveUrls('fatal: unable to access https://ghp_secretToken123@github.com/org/repo.git/ via http://alice:pw123@127.0.0.1:7890'),
+      'fatal: unable to access https://***@github.com/org/repo.git/ via http://***@127.0.0.1:7890'
+    );
+    assert.equal(
+      clampLogOutput('\u001b[31merror https://user:secret@proxy.local:8080/x\u001b[0m'),
+      'error https://***@proxy.local:8080/x'
+    );
+
+    const winEnv = buildNpmEnv({ Path: 'C:\\Windows\\System32' }, 'D:\\Develop\\nvm\\nodejs\\node.exe', 'win32');
+    assert.equal(winEnv.Path, 'D:\\Develop\\nvm\\nodejs;C:\\Windows\\System32');
+    const posixEnv = buildNpmEnv({ PATH: '/usr/bin:/bin' }, '/opt/node/bin/node', 'linux');
+    assert.equal(posixEnv.PATH, '/opt/node/bin:/usr/bin:/bin');
+
+    // R10-03: Real AcpClient.stopForMaintenance emits neutral status (error=undefined) and blocks recycle()
+    const realAcp = new AcpClient({ agyBin: 'agy' });
+    const acpStatusEvents: Array<{ connected: boolean; error?: string }> = [];
+    realAcp.on('status', (st: { connected: boolean; error?: string }) => acpStatusEvents.push(st));
+    await realAcp.stopForMaintenance();
+    assert.equal(acpStatusEvents.length, 1);
+    assert.equal(acpStatusEvents[0].connected, false);
+    assert.equal(acpStatusEvents[0].error, undefined);
+    await assert.rejects(() => realAcp.recycle(), /paused during CLI update/);
+    realAcp.dispose();
+
+    // Freeze running process version BEFORE any disk mutation (R10-01)
+    assert.equal(readWebuiVersion(tmpDir), '0.1.0');
+
+    let busy = false;
+    let acpVersion = '1.5.21';
+    let cliVersion = '1.5.21';
+    let stopCount = 0;
+    let resumeCount = 0;
+    let failResume = false;
+    let clearCacheCount = 0;
+    let cliUpdateDelayMs = 0;
+    let gitDirtyOutput = '';
+    let gitAhead = 0;
+    let gitBehind = 2;
+    let failGitFetch = false;
+    let gitFetchCalls = 0;
+    let mutateLockfileOnPull = false;
+    let failCliUpdate = false;
+    let failWebuiBuild = false;
+    let cliSizeCalls = 0;
+    const executedCmds: string[] = [];
+    const restartModes: string[] = [];
+
+    const fakeAcp = Object.assign(new EventEmitter(), {
+      getStatus: () => ({ connected: true, serverName: 'Antigravity ACP', version: acpVersion, stderrTail: [] }),
+      async stopForMaintenance() {
+        stopCount += 1;
+      },
+      async resumeAfterMaintenance() {
+        resumeCount += 1;
+        if (failResume) throw new Error('spawn ENOENT');
+      },
+    });
+    const fakeCli = {
+      clearVersionCache() {
+        clearCacheCount += 1;
+      },
+      async getVersion() {
+        return cliVersion;
+      },
+      getDefaultSessionOptions: () => ({
+        configOptions: [],
+        modes: { currentModeId: 'default', availableModes: [] },
+      }),
+      getCachedUsage: () => null,
+      async getUsage() {
+        return { fetchedAt: new Date().toISOString(), groups: [] };
+      },
+      async runInfoCommand(cmd: string) {
+        return { command: cmd, status: 'SUCCESS', response: 'ok' };
+      },
+      async getConversationSizes() {
+        cliSizeCalls += 1;
+        return new Map<string, string>();
+      },
+    };
+    const fakeSessions = {
+      hasAnyActiveWork: () => busy,
+      getLearnedDefaults: () => ({}),
+      listSessions: async () => [],
+      loadOrGetSession: async () => {
+        throw new Error('ACP client is paused during CLI update');
+      },
+    };
+
+    const fakeRunner: CommandRunner = async (command, args) => {
+      executedCmds.push(`${path.basename(command)} ${args.join(' ')}`);
+      if (command === 'git') {
+        const sub = args[0];
+        if (sub === 'rev-parse' && args[1] === '--is-inside-work-tree') return { stdout: 'true\n', stderr: '' };
+        if (sub === 'rev-parse' && args[1] === '--abbrev-ref' && args[2] === 'HEAD') return { stdout: 'main\n', stderr: '' };
+        if (sub === 'rev-parse' && args[1] === 'HEAD') return { stdout: 'aaa1111222233334444555566667777888899990\n', stderr: '' };
+        if (sub === 'rev-parse' && args[1] === '--short' && args[2] === 'HEAD') return { stdout: 'aaa1111\n', stderr: '' };
+        if (sub === 'rev-parse' && args[1] === '--short' && args[2] === 'origin/main') return { stdout: 'bbb2222\n', stderr: '' };
+        if (sub === 'rev-parse' && args.includes('@{u}')) return { stdout: 'origin/main\n', stderr: '' };
+        if (sub === 'status') return { stdout: gitDirtyOutput, stderr: '' };
+        if (sub === 'fetch') {
+          gitFetchCalls += 1;
+          assert.deepEqual(args, ['fetch', '--quiet', '--', 'origin']);
+          if (failGitFetch) {
+            throw Object.assign(new Error('fetch failed'), {
+              stderr: 'fatal: unable to access https://ghp_leak@github.com/kjqg-cn/agy-webui.git/',
+            });
+          }
+          return { stdout: '', stderr: '' };
+        }
+        if (sub === 'rev-list') return { stdout: `${gitAhead}\t${gitBehind}\n`, stderr: '' };
+        if (sub === 'show' && args[1] === 'origin/main:package.json') {
+          return { stdout: JSON.stringify({ name: 'agy-webui', version: '0.2.0' }), stderr: '' };
+        }
+        if (sub === 'log') return { stdout: 'bbb2222\tfeat: release 0.2.0\nccc3333\tfix: minor bug\n', stderr: '' };
+        if (sub === 'pull') {
+          await fs.writeFile(path.join(tmpDir, 'package.json'), JSON.stringify({ name: 'agy-webui', version: '0.2.0' }), 'utf8');
+          if (mutateLockfileOnPull) {
+            await fs.writeFile(path.join(tmpDir, 'package-lock.json'), '{"lockfileVersion":3,"rev":2}', 'utf8');
+          }
+          gitBehind = 0;
+          return { stdout: 'Updating aaa1111..bbb2222\nFast-forward\n', stderr: '' };
+        }
+        if (sub === 'reset' && args[1] === '--hard') {
+          await fs.writeFile(path.join(tmpDir, 'package.json'), JSON.stringify({ name: 'agy-webui', version: '0.1.0' }), 'utf8');
+          gitBehind = 2;
+          return { stdout: `HEAD is now at ${args[2]}\n`, stderr: '' };
+        }
+      }
+      if (command === 'agy.exe' && args[0] === 'update') {
+        if (cliUpdateDelayMs > 0) {
+          await new Promise((r) => setTimeout(r, cliUpdateDelayMs));
+        }
+        if (failCliUpdate) {
+          throw Object.assign(new Error('network error'), { stderr: 'connect timeout http://u:p@127.0.0.1:7890' });
+        }
+        acpVersion = '1.5.22';
+        cliVersion = '1.5.22';
+        return { stdout: '\u001b[32mUpdated agy from 1.5.21 to 1.5.22\u001b[0m\n', stderr: '' };
+      }
+      if (args.includes('ci')) {
+        return { stdout: 'ci ok\n', stderr: '' };
+      }
+      if (args.includes('build')) {
+        // Simulate vite emptyOutDir wiping dist/client before failing!
+        await fs.rm(distClientDir, { recursive: true, force: true });
+        if (failWebuiBuild) {
+          throw Object.assign(new Error('tsc failed'), { stderr: 'TS2322 build error' });
+        }
+        await fs.mkdir(distClientDir, { recursive: true });
+        await fs.writeFile(path.join(distClientDir, 'index.html'), '<html>new-bundle</html>', 'utf8');
+        return { stdout: 'build ok\n', stderr: '' };
+      }
+      return { stdout: '', stderr: '' };
+    };
+
+    const config = {
+      host: '127.0.0.1',
+      port: 3080,
+      agyBin: 'agy.exe',
+      agySettingsPath: '/nonexistent',
+      projectRoot: tmpDir,
+      childEnv: process.env,
+      enableSelfUpdate: false,
+      selfUpdateRestartMode: 'exit' as const,
+      processPerSession: false,
+    } as unknown as ServerConfig;
+
+    const testBootId = 'boot-test-001';
+    const updates = new UpdateService(
+      config,
+      fakeAcp as unknown as AcpClient,
+      fakeCli as unknown as CliBridge,
+      fakeSessions as unknown as SessionManager,
+      {
+        runCommand: fakeRunner,
+        onRestart: (mode) => restartModes.push(mode),
+        restartDelayMs: 25,
+        cacheTtlMs: 60_000,
+        errorCacheTtlMs: 20,
+        bootId: testBootId,
+        runningWebuiVersion: '0.1.0',
+      }
+    );
+
+    const auth = new AuthService('update-service-test-token-1234');
+    const app = express();
+    app.use(express.json());
+    app.use(
+      '/api',
+      createApiRouter({
+        config,
+        auth,
+        acp: fakeAcp as unknown as AcpClient,
+        cli: fakeCli as unknown as CliBridge,
+        workspaces: { listTrusted: () => [] } as unknown as WorkspaceService,
+        sessions: fakeSessions as unknown as SessionManager,
+        updates,
+        bootId: testBootId,
+        webuiVersion: '0.1.0',
+      })
+    );
+    const server = http.createServer(app);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    const { port } = server.address() as { port: number };
+    const base = `http://127.0.0.1:${port}`;
+    const headers = { Authorization: 'Bearer update-service-test-token-1234' };
+
+    const waitForJobDone = async () => {
+      for (let i = 0; i < 60; i++) {
+        const res = await fetch(`${base}/api/updates/status`, { headers });
+        assert.equal(res.status, 200);
+        const job = (await res.json()) as {
+          state: string;
+          kind: string | null;
+          bootId?: string;
+          fromVersion?: string;
+          toVersion?: string;
+          updated?: boolean;
+          restarting?: boolean;
+          output?: string;
+          error?: string;
+          warning?: string;
+          rolledBack?: boolean;
+        };
+        if (job.state !== 'running') return job;
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      throw new Error('Timed out waiting for async update job');
+    };
+
+    try {
+      // 1. R10-04 + R10-05: Transient git fetch error redacts credentials and expires after short errorCacheTtlMs (20ms)
+      failGitFetch = true;
+      const errCheck = await fetch(`${base}/api/updates/check`, { headers });
+      assert.equal(errCheck.status, 200);
+      const errCheckData = (await errCheck.json()) as { webui: { error?: string } };
+      assert.ok(errCheckData.webui.error?.includes('https://***@github.com/'));
+      assert.ok(!errCheckData.webui.error?.includes('ghp_leak'));
+      assert.equal(gitFetchCalls, 1);
+
+      failGitFetch = false;
+      await new Promise((r) => setTimeout(r, 35));
+      const checkRes = await fetch(`${base}/api/updates/check`, { headers });
+      assert.equal(checkRes.status, 200);
+      assert.equal(gitFetchCalls, 2);
+      const checkData = (await checkRes.json()) as {
+        webui: { currentVersion: string; latestVersion: string; behindCount: number; hasUpdate: boolean; canFastForward: boolean; commits: Array<{ hash: string }> };
+        cli: { currentVersion: string };
+      };
+      assert.equal(checkData.webui.currentVersion, '0.1.0');
+      assert.equal(checkData.webui.latestVersion, '0.2.0');
+      assert.equal(checkData.webui.behindCount, 2);
+      assert.equal(checkData.webui.hasUpdate, true);
+      assert.equal(checkData.webui.canFastForward, true);
+      assert.equal(checkData.webui.commits.length, 2);
+      assert.equal(checkData.cli.currentVersion, '1.5.21');
+
+      // 2. R10-02: CLI update rejects 409 while busy; returns 202 when idle and enforces 503 maintenance locks while running
+      busy = true;
+      const busyCliRes = await fetch(`${base}/api/updates/cli`, { method: 'POST', headers });
+      assert.equal(busyCliRes.status, 409);
+      busy = false;
+
+      // Failure still resumes ACP cleanly & redacts proxy URL creds
+      failCliUpdate = true;
+      cliUpdateDelayMs = 60;
+      const failStartRes = await fetch(`${base}/api/updates/cli`, { method: 'POST', headers });
+      assert.equal(failStartRes.status, 202);
+
+      // While CLI update is in flight: new session, prompt, /usage, /cli/*, /sessions, & uncached /sessions/:id all return 503!
+      const [blockedSess, blockedPrompt, blockedUsage, blockedCliInfo, listWhileCli, loadWhileCli] = await Promise.all([
+        fetch(`${base}/api/sessions`, {
+          method: 'POST',
+          headers: { ...headers, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ cwd: tmpDir }),
+        }),
+        fetch(`${base}/api/sessions/sess-1/prompt`, {
+          method: 'POST',
+          headers: { ...headers, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ text: 'hello' }),
+        }),
+        fetch(`${base}/api/usage`, { headers }),
+        fetch(`${base}/api/cli/help`, { headers }),
+        fetch(`${base}/api/sessions`, { headers }),
+        fetch(`${base}/api/sessions/uncached-1`, { headers }),
+      ]);
+      assert.equal(blockedSess.status, 503);
+      assert.equal(blockedPrompt.status, 503);
+      assert.equal(blockedUsage.status, 503);
+      assert.equal(blockedCliInfo.status, 503);
+      assert.equal(listWhileCli.status, 503);
+      assert.equal(loadWhileCli.status, 503);
+      assert.equal(cliSizeCalls, 0);
+
+      const failCliJob = await waitForJobDone();
+      assert.equal(failCliJob.state, 'failed');
+      assert.ok(failCliJob.output?.includes('http://***@127.0.0.1:7890'));
+      assert.ok(!failCliJob.output?.includes('u:p'));
+      assert.equal(stopCount, 1);
+      assert.equal(resumeCount, 1);
+      failCliUpdate = false;
+      cliUpdateDelayMs = 0;
+
+      // R10-06: CLI update succeeds but resumeAfterMaintenance fails -> surfaces warning field!
+      failResume = true;
+      const warnStartRes = await fetch(`${base}/api/updates/cli`, { method: 'POST', headers });
+      assert.equal(warnStartRes.status, 202);
+      const warnJob = await waitForJobDone();
+      assert.equal(warnJob.state, 'succeeded');
+      assert.equal(warnJob.fromVersion, '1.5.21');
+      assert.equal(warnJob.toVersion, '1.5.22');
+      assert.equal(warnJob.updated, true);
+      assert.equal(warnJob.output, 'Updated agy from 1.5.21 to 1.5.22');
+      assert.ok(warnJob.warning?.includes('spawn ENOENT'));
+      assert.equal(stopCount, 2);
+      assert.equal(resumeCount, 2);
+      assert.equal(clearCacheCount, 2);
+      failResume = false;
+
+      // 3. WebUI self-update gates: 403 disabled, 409 dirty, 409 ahead
+      const disabledRes = await fetch(`${base}/api/updates/webui`, { method: 'POST', headers });
+      assert.equal(disabledRes.status, 403);
+
+      config.enableSelfUpdate = true;
+      gitDirtyOutput = ' M server/routes.ts\n';
+      const dirtyRes = await fetch(`${base}/api/updates/webui`, { method: 'POST', headers });
+      assert.equal(dirtyRes.status, 409);
+      gitDirtyOutput = '';
+
+      gitAhead = 1;
+      const aheadRes = await fetch(`${base}/api/updates/webui`, { method: 'POST', headers });
+      assert.equal(aheadRes.status, 409);
+      gitAhead = 0;
+
+      // 4. R10-02: Build failure after git pull triggers automatic git reset --hard rollback + dist/ restoration!
+      failWebuiBuild = true;
+      const rbStartRes = await fetch(`${base}/api/updates/webui`, { method: 'POST', headers });
+      assert.equal(rbStartRes.status, 202);
+      const rbJob = await waitForJobDone();
+      assert.equal(rbJob.state, 'failed');
+      assert.equal(rbJob.rolledBack, true);
+      assert.ok(rbJob.error?.includes('已自动回退'));
+      assert.equal(await fs.readFile(path.join(distClientDir, 'index.html'), 'utf8'), '<html>old-bundle</html>');
+      assert.equal(readPackageVersionFromDisk(tmpDir), '0.1.0');
+      assert.equal(restartModes.length, 0);
+      failWebuiBuild = false;
+
+      // 5. R10-01 + R10-02: Clean retry succeeds -> state='restarting' with bootId, running /api/status stays frozen at 0.1.0!
+      mutateLockfileOnPull = true;
+      executedCmds.length = 0;
+      const okStartRes = await fetch(`${base}/api/updates/webui`, { method: 'POST', headers });
+      assert.equal(okStartRes.status, 202);
+      const okJob = await waitForJobDone();
+      assert.equal(okJob.state, 'restarting');
+      assert.equal(okJob.bootId, testBootId);
+      assert.equal(okJob.updated, true);
+      assert.equal(okJob.restarting, true);
+      assert.equal(okJob.fromVersion, '0.1.0');
+      assert.equal(okJob.toVersion, '0.2.0');
+      assert.ok(executedCmds.some((c) => c.includes('git pull --ff-only')));
+      assert.ok(executedCmds.some((c) => c.includes(' ci')));
+      assert.ok(executedCmds.some((c) => c.includes(' run build')));
+
+      // Critical R10-01 invariant: old process's /api/status MUST still report frozen 0.1.0 + old bootId (not 0.2.0!)
+      const statusBeforeExitRes = await fetch(`${base}/api/status`, { headers });
+      assert.equal(statusBeforeExitRes.status, 200);
+      const statusBeforeExit = (await statusBeforeExitRes.json()) as { bootId?: string; webuiVersion?: string };
+      assert.equal(statusBeforeExit.bootId, testBootId);
+      assert.equal(statusBeforeExit.webuiVersion, '0.1.0');
+      assert.equal(readWebuiVersion(tmpDir), '0.1.0');
+      assert.equal(readPackageVersionFromDisk(tmpDir), '0.2.0');
+
+      await new Promise((r) => setTimeout(r, 45));
+      assert.deepEqual(restartModes, ['exit']);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
 });

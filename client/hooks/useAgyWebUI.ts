@@ -45,6 +45,7 @@ export type InfoModalTab =
   | 'plugin'
   | 'hooks'
   | 'changelog'
+  | 'updates'
   | 'help'
   | null;
 
@@ -399,6 +400,15 @@ export function useAgyWebUI() {
     },
     [showAllWorkspacesSessions]
   );
+
+  const refreshStatus = useCallback(async () => {
+    try {
+      const st = await api.getStatus();
+      setStatus(st);
+    } catch {
+      // Ignore transient status refresh errors
+    }
+  }, []);
 
   const refreshUsage = useCallback(async (force = false) => {
     setUsageLoading(true);
@@ -981,6 +991,8 @@ export function useAgyWebUI() {
           plugin: 'plugin',
           hooks: 'hooks',
           changelog: 'changelog',
+          update: 'updates',
+          updates: 'updates',
           help: 'help',
         };
         if (firstToken in modalMap) {
@@ -1329,6 +1341,7 @@ export function useAgyWebUI() {
     login,
     logout,
     status,
+    refreshStatus,
     usage,
     usageLoading,
     refreshUsage,
