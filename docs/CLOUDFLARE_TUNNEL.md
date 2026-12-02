@@ -34,7 +34,7 @@ Cloudflare Edge (+ 可选 Cloudflare Access 身份鉴权)
 ## 2. 前置条件
 
 1. 一个已托管在 **Cloudflare DNS** 下的自有域名（例如 `example.com`）。
-2. 本机已满足 `agy-webui` 运行要求（Node.js >= 20、已完成 `agy` 账号登录），且已构建生产包：
+2. 本机已满足 `agy-webui` 运行要求（Node.js `20.19+` / `22.13+` / `24+`、已完成 `agy` 账号登录），且已构建生产包：
    ```bash
    npm install
    npm run build

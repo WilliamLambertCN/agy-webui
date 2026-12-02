@@ -570,12 +570,64 @@ function sha256FileSync(filePath: string): string | null {
   }
 }
 
+export const PENDING_UPDATE_MARKER_FILE = '.agy-update-pending.json';
+const SAFE_BACKUP_DIR_RE = /^\.agy-update-bak-[a-zA-Z0-9_-]+$/;
+
+export interface PendingUpdateMarker {
+  jobId: string;
+  prevHead: string | null;
+  targetHead: string;
+  backupDirName: string;
+  hadDistBefore: boolean;
+  hadNodeModulesBefore: boolean;
+  restartMode: SelfUpdateRestartMode;
+  createdAt: string;
+}
+
+/**
+ * Cleans up the preserved self-update backup directory & pending marker once the newly
+ * started server process has successfully booted and bound its HTTP listener (R08-04).
+ */
+export function cleanupCompletedSelfUpdateBackups(projectRoot: string): {
+  cleaned: boolean;
+  backupDirName?: string;
+} {
+  const markerPath = path.join(projectRoot, PENDING_UPDATE_MARKER_FILE);
+  if (!fs.existsSync(markerPath)) {
+    return { cleaned: false };
+  }
+  let backupDirName: string | undefined;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(markerPath, 'utf8')) as Partial<PendingUpdateMarker>;
+    if (typeof parsed.backupDirName === 'string' && SAFE_BACKUP_DIR_RE.test(parsed.backupDirName)) {
+      backupDirName = parsed.backupDirName;
+      const backupDir = path.join(projectRoot, backupDirName);
+      if (fs.existsSync(backupDir)) {
+        fs.rmSync(backupDir, { recursive: true, force: true });
+      }
+    }
+  } catch {
+    // Corrupted marker: still remove marker file without touching any unvalidated path
+  }
+  try {
+    fs.rmSync(markerPath, { force: true });
+  } catch {
+    // Best-effort marker cleanup
+  }
+  if (backupDirName) {
+    console.log(`[update] New server process is listening; cleaned up previous update backup (${backupDirName}).`);
+  }
+  return { cleaned: true, backupDirName };
+}
+
 /**
  * Spawns a tiny detached Node helper for `SELF_UPDATE_RESTART_MODE=spawn` (unsupervised machines).
  * All parameters are passed via environment variables (zero string interpolation into code):
  * 1. Waits until `oldPid` fully exits so the listening port is freed.
  * 2. Waits 2.5s and probes the port: if an external daemon already respawned the server, exits cleanly.
- * 3. Only if the port is still closed, spawns the updated entry script with the original argv.
+ * 3. Spawns the updated entry script and polls readiness up to 15s.
+ * 4. If the new process exits early or fails to open the port, restores `dist`, `node_modules`, and
+ *    clean Git HEAD from `.agy-update-pending.json` + backup dir and respawns the previous version (R08-04).
  */
 export function spawnDetachedSelfRestart(options: {
   oldPid: number;
@@ -593,14 +645,17 @@ export function spawnDetachedSelfRestart(options: {
         ? '::1'
         : options.host;
   const helperScript = [
+    "const fs = require('node:fs');",
     "const net = require('node:net');",
-    "const { spawn } = require('node:child_process');",
+    "const path = require('node:path');",
+    "const { execFileSync, spawn } = require('node:child_process');",
     'const oldPid = Number(process.env.AGY_RESTART_OLD_PID || 0);',
     'const port = Number(process.env.AGY_RESTART_PORT || 3080);',
     "const probeHost = process.env.AGY_RESTART_PROBE_HOST || '127.0.0.1';",
     "const entry = process.env.AGY_RESTART_ENTRY || '';",
     "const cwd = process.env.AGY_RESTART_CWD || process.cwd();",
     "const extraArgv = JSON.parse(process.env.AGY_RESTART_ARGV_JSON || '[]');",
+    `const pendingFile = path.join(cwd, '${PENDING_UPDATE_MARKER_FILE}');`,
     'const sleep = (ms) => new Promise((r) => setTimeout(r, ms));',
     'const isAlive = (pid) => { if (!pid) return false; try { process.kill(pid, 0); return true; } catch { return false; } };',
     'const isPortOpen = () => new Promise((resolve) => {',
@@ -610,6 +665,56 @@ export function spawnDetachedSelfRestart(options: {
     "  sock.once('connect', () => done(true));",
     "  sock.once('error', () => done(false));",
     '});',
+    'const moveSafe = (src, dest) => {',
+    '  try { fs.renameSync(src, dest); } catch (e) {',
+    "    if (e && (e.code === 'EXDEV' || e.code === 'EPERM' || e.code === 'EBUSY')) {",
+    '      fs.cpSync(src, dest, { recursive: true });',
+    '      fs.rmSync(src, { recursive: true, force: true });',
+    '      return;',
+    '    }',
+    '    throw e;',
+    '  }',
+    '};',
+    'const rollbackPending = () => {',
+    '  if (!fs.existsSync(pendingFile)) return false;',
+    '  let marker;',
+    "  try { marker = JSON.parse(fs.readFileSync(pendingFile, 'utf8')); } catch { return false; }",
+    "  const bakName = marker && typeof marker.backupDirName === 'string' ? marker.backupDirName : '';",
+    '  if (!/^\\.agy-update-bak-[a-zA-Z0-9_-]+$/.test(bakName)) return false;',
+    '  const bakRoot = path.join(cwd, bakName);',
+    '  if (!fs.existsSync(bakRoot)) return false;',
+    '  let ok = true;',
+    "  const distBak = path.join(bakRoot, 'dist');",
+    "  const nmBak = path.join(bakRoot, 'node_modules');",
+    "  const liveDist = path.join(cwd, 'dist');",
+    "  const liveNm = path.join(cwd, 'node_modules');",
+    '  try {',
+    '    if (fs.existsSync(distBak)) {',
+    '      fs.rmSync(liveDist, { recursive: true, force: true });',
+    '      moveSafe(distBak, liveDist);',
+    '    }',
+    '  } catch { ok = false; }',
+    '  try {',
+    '    if (fs.existsSync(nmBak)) {',
+    '      fs.rmSync(liveNm, { recursive: true, force: true });',
+    '      moveSafe(nmBak, liveNm);',
+    '    }',
+    '  } catch { ok = false; }',
+    "  const prevHead = marker && typeof marker.prevHead === 'string' ? marker.prevHead : '';",
+    '  if (/^[0-9a-f]{7,64}$/i.test(prevHead)) {',
+    '    try {',
+    "      const st = execFileSync('git', ['status', '--porcelain', '--untracked-files=no'], { cwd, encoding: 'utf8', timeout: 8000, windowsHide: true });",
+    '      if (!st.trim()) {',
+    "        execFileSync('git', ['reset', '--hard', prevHead], { cwd, encoding: 'utf8', timeout: 15000, windowsHide: true });",
+    '      }',
+    '    } catch { ok = false; }',
+    '  }',
+    '  if (ok) {',
+    '    try { fs.rmSync(bakRoot, { recursive: true, force: true }); } catch {}',
+    '    try { fs.rmSync(pendingFile, { force: true }); } catch {}',
+    '  }',
+    '  return ok;',
+    '};',
     '(async () => {',
     '  const deadline = Date.now() + 15000;',
     '  while (Date.now() < deadline && isAlive(oldPid)) await sleep(200);',
@@ -625,7 +730,23 @@ export function spawnDetachedSelfRestart(options: {
     '  delete cleanEnv.AGY_RESTART_ARGV_JSON;',
     "  const child = spawn(process.execPath, [entry, ...extraArgv], { cwd, env: cleanEnv, detached: true, stdio: 'ignore', windowsHide: true });",
     '  child.unref();',
-    '  process.exit(0);',
+    '  const readyDeadline = Date.now() + 15000;',
+    '  let ready = false;',
+    '  while (Date.now() < readyDeadline) {',
+    '    if (await isPortOpen()) { ready = true; break; }',
+    '    if (child.pid && !isAlive(child.pid)) break;',
+    '    await sleep(400);',
+    '  }',
+    '  if (ready) process.exit(0);',
+    '  if (child.pid && isAlive(child.pid)) {',
+    '    try { process.kill(child.pid); } catch {}',
+    '    await sleep(500);',
+    '  }',
+    '  if (rollbackPending() && fs.existsSync(entry)) {',
+    "    const recovered = spawn(process.execPath, [entry, ...extraArgv], { cwd, env: cleanEnv, detached: true, stdio: 'ignore', windowsHide: true });",
+    '    recovered.unref();',
+    '  }',
+    '  process.exit(1);',
     '})().catch(() => process.exit(1));',
   ].join('\n');
 
@@ -1367,6 +1488,7 @@ export class UpdateService {
     let npmInstallAttempted = false;
     let restartScheduled = false;
     let preserveBackupForManualRecovery = false;
+    let preserveBackupUntilBoot = false;
 
     const flushLogs = (phase?: string) => {
       if (this.currentJob.jobId !== jobId) return;
@@ -1459,6 +1581,21 @@ export class UpdateService {
           env: npmEnv,
           timeoutMs: 15_000,
         });
+        logs.push('$ node dist/server/server/index.js --self-check (staging)');
+        flushLogs('正在隔离目录执行新版本启动自检 (--self-check)...');
+        const selfCheckRes = await this.runCommand(process.execPath, [stagedServerEntry, '--self-check'], {
+          cwd: stagingDir,
+          env: {
+            ...npmEnv,
+            AUTH_TOKEN: npmEnv.AUTH_TOKEN || 'self-check-ephemeral-token-1234',
+          },
+          timeoutMs: 15_000,
+        });
+        if (!selfCheckRes.stdout.includes('AGY_SELF_CHECK_OK')) {
+          throw new Error(
+            `隔离启动自检未返回就绪标记：${clampLogOutput(selfCheckRes.stdout || selfCheckRes.stderr || 'empty output')}`
+          );
+        }
       }
 
       // Pre-swap guards: verify no sessions started AND no local tracked edits appeared mid-build
@@ -1535,6 +1672,22 @@ export class UpdateService {
 
       this.cachedCheck = null;
       if (this.onRestart) {
+        const pendingMarker: PendingUpdateMarker = {
+          jobId,
+          prevHead,
+          targetHead,
+          backupDirName: path.basename(backupRoot),
+          hadDistBefore,
+          hadNodeModulesBefore,
+          restartMode,
+          createdAt: new Date().toISOString(),
+        };
+        fs.writeFileSync(
+          path.join(projectRoot, PENDING_UPDATE_MARKER_FILE),
+          `${JSON.stringify(pendingMarker, null, 2)}\n`,
+          'utf8'
+        );
+        preserveBackupUntilBoot = true;
         restartScheduled = true;
         this.currentJob = {
           ...this.currentJob,
@@ -1685,7 +1838,7 @@ export class UpdateService {
           // Best-effort staging cleanup
         }
       }
-      if (!preserveBackupForManualRecovery && fs.existsSync(backupRoot)) {
+      if (!preserveBackupForManualRecovery && !preserveBackupUntilBoot && fs.existsSync(backupRoot)) {
         try {
           fs.rmSync(backupRoot, { recursive: true, force: true });
         } catch {

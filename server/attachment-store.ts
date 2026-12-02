@@ -245,13 +245,23 @@ export function isLikelyTextBuffer(buf: Buffer, mimeType: string, fileName: stri
  * (never writing into user Git workspaces) so chat snapshots stay tiny and attachments
  * load lazily only when clicked.
  */
+export interface AttachmentStoreLimits {
+  maxItems?: number;
+  maxBytes?: number;
+}
+
 export class AttachmentStore {
   private readonly baseDir: string;
+  private readonly maxItems: number;
+  private readonly maxBytes: number;
   private readonly items = new Map<string, StoredAttachment>();
+  private readonly pinnedCounts = new Map<string, number>();
   private totalBytes = 0;
 
-  constructor(baseDir: string = getDefaultUploadsDir()) {
+  constructor(baseDir: string = getDefaultUploadsDir(), limits?: AttachmentStoreLimits) {
     this.baseDir = baseDir;
+    this.maxItems = Math.max(1, limits?.maxItems ?? MAX_STORE_ITEMS);
+    this.maxBytes = Math.max(1, limits?.maxBytes ?? MAX_STORE_BYTES);
     void this.sweepStaleTempFiles();
   }
 
@@ -306,6 +316,7 @@ export class AttachmentStore {
     if (buf.length > MAX_ATTACHMENT_BYTES) {
       throw new AttachmentError(`单文件大小不能超过 ${Math.round(MAX_ATTACHMENT_BYTES / (1024 * 1024))} MB`, 413);
     }
+    this.assertOwnedCapacity(buf.length);
 
     const mimeType = resolveAttachmentMime(rawMimeType, rawName);
     const name = sanitizeAttachmentName(rawName, mimeType);
@@ -349,6 +360,7 @@ export class AttachmentStore {
     if (buf.length > MAX_ATTACHMENT_BYTES) {
       throw new AttachmentError(`单文件大小不能超过 ${Math.round(MAX_ATTACHMENT_BYTES / (1024 * 1024))} MB`, 413);
     }
+    this.assertOwnedCapacity(buf.length);
 
     const mimeType = resolveAttachmentMime(rawMimeType, rawName);
     const name = sanitizeAttachmentName(rawName, mimeType);
@@ -404,6 +416,11 @@ export class AttachmentStore {
       return existing;
     }
 
+    const { pinnedItems } = this.getPinnedUsage();
+    if (pinnedItems + 1 > this.maxItems) {
+      return null;
+    }
+
     const name = sanitizeAttachmentName(rawName || path.basename(realDiskPath), mimeType);
     const record: StoredAttachment = {
       attachmentId: id,
@@ -442,7 +459,58 @@ export class AttachmentStore {
     }
   }
 
+  pin(id: string): boolean {
+    if (!isValidAttachmentId(id) || !this.items.has(id)) return false;
+    this.pinnedCounts.set(id, (this.pinnedCounts.get(id) ?? 0) + 1);
+    return true;
+  }
+
+  unpin(id: string): void {
+    const cur = this.pinnedCounts.get(id);
+    if (!cur) return;
+    if (cur <= 1) {
+      this.pinnedCounts.delete(id);
+    } else {
+      this.pinnedCounts.set(id, cur - 1);
+    }
+    this.evictIfNeeded();
+  }
+
+  isPinned(id: string): boolean {
+    return (this.pinnedCounts.get(id) ?? 0) > 0;
+  }
+
+  private getPinnedUsage(): { pinnedItems: number; pinnedOwnedBytes: number } {
+    let pinnedItems = 0;
+    let pinnedOwnedBytes = 0;
+    for (const [id, count] of this.pinnedCounts.entries()) {
+      if (count <= 0) continue;
+      const item = this.items.get(id);
+      if (!item) continue;
+      pinnedItems += 1;
+      if (item.owned) {
+        pinnedOwnedBytes += item.size;
+      }
+    }
+    return { pinnedItems, pinnedOwnedBytes };
+  }
+
+  private assertOwnedCapacity(newSize: number): void {
+    const { pinnedItems, pinnedOwnedBytes } = this.getPinnedUsage();
+    if (pinnedItems + 1 > this.maxItems || pinnedOwnedBytes + newSize > this.maxBytes) {
+      throw new AttachmentError('当前运行中回合占用的附件临时存储已达上限，请等待回合完成后重试', 507);
+    }
+  }
+
   private registerRecord(record: StoredAttachment): void {
+    if (record.owned) {
+      try {
+        this.assertOwnedCapacity(record.size);
+      } catch (err) {
+        void fsp.unlink(record.diskPath).catch(() => {});
+        throw err;
+      }
+    }
     this.items.set(record.attachmentId, record);
     if (record.owned) {
       this.totalBytes += record.size;
@@ -451,19 +519,24 @@ export class AttachmentStore {
   }
 
   private evictIfNeeded(): void {
-    while (this.items.size > MAX_STORE_ITEMS || this.totalBytes > MAX_STORE_BYTES) {
+    while (this.items.size > this.maxItems || this.totalBytes > this.maxBytes) {
       let victimKey: string | undefined;
-      if (this.totalBytes > MAX_STORE_BYTES) {
-        // When over owned byte budget, prefer evicting oldest owned temp file
+      if (this.totalBytes > this.maxBytes) {
+        // When over owned byte budget, prefer evicting oldest unpinned owned temp file
         for (const [k, v] of this.items.entries()) {
-          if (v.owned) {
+          if (v.owned && !this.isPinned(k)) {
             victimKey = k;
             break;
           }
         }
       }
-      if (!victimKey) {
-        victimKey = this.items.keys().next().value;
+      if (!victimKey && this.items.size > this.maxItems) {
+        for (const k of this.items.keys()) {
+          if (!this.isPinned(k)) {
+            victimKey = k;
+            break;
+          }
+        }
       }
       if (!victimKey) break;
       const victim = this.items.get(victimKey);
@@ -559,6 +632,7 @@ export class AttachmentStore {
       }
     }
     this.items.clear();
+    this.pinnedCounts.clear();
     this.totalBytes = 0;
   }
 }

@@ -96,11 +96,16 @@ export const api = {
   },
   createSession: (
     cwd: string,
-    prefs?: { model?: string; thoughtLevel?: string; mode?: string }
+    prefs?: { model?: string; thoughtLevel?: string; mode?: string },
+    clientRequestId?: string
   ) =>
     fetchJson<SessionSnapshot>('/api/sessions', {
       method: 'POST',
-      body: JSON.stringify({ cwd, ...(prefs || {}) }),
+      body: JSON.stringify({
+        cwd,
+        ...(prefs || {}),
+        ...(clientRequestId ? { clientRequestId } : {}),
+      }),
     }),
   loadSession: (
     sessionId: string,
@@ -147,11 +152,17 @@ export const api = {
       clientMessageId?: string;
     },
     timeoutMs = 45_000
-  ): Promise<{ ok: true; message: ChatMessage; reloaded?: boolean; stateVersion?: number }> => {
+  ): Promise<{ ok: true; message: ChatMessage; reloaded?: boolean; stateVersion?: number; bootId?: string }> => {
     const controller = new AbortController();
     const timer = window.setTimeout(() => controller.abort(), timeoutMs);
     try {
-      return await fetchJson<{ ok: true; message: ChatMessage; reloaded?: boolean; stateVersion?: number }>(
+      return await fetchJson<{
+        ok: true;
+        message: ChatMessage;
+        reloaded?: boolean;
+        stateVersion?: number;
+        bootId?: string;
+      }>(
         `/api/sessions/${encodeURIComponent(sessionId)}/prompt`,
         {
           method: 'POST',

@@ -43,7 +43,7 @@ interface RateRecord {
 
 export class AuthService {
   private readonly tokenDigest: Buffer;
-  private readonly signingKey: Buffer;
+  private signingKey: Buffer;
   private readonly trustProxy: TrustProxyMode;
   private readonly globalMaxFailures: number;
   private readonly globalWindowMs: number;
@@ -66,7 +66,19 @@ export class AuthService {
         ? Math.floor(options.globalWindowMs)
         : DEFAULT_GLOBAL_AUTH_WINDOW_MS;
     if (this.epochFile) {
-      this.sessionEpoch = readPersistedSessionEpoch(this.epochFile);
+      const loaded = readPersistedSessionEpoch(this.epochFile);
+      if (loaded.corrupted) {
+        // Fail closed: corrupted/unreadable epoch file rotates to an ephemeral per-process signing key
+        // AND advances sessionEpoch to a monotonic high-water mark so any later logout write cannot
+        // wrap back to an earlier sequential epoch (1, 2, 3...) on subsequent restarts (R08-03, R09-01).
+        console.error(
+          `[auth] Session epoch file is unreadable or corrupted (${loaded.error || this.epochFile}); using ephemeral signing key to invalidate prior cookies.`
+        );
+        this.signingKey = crypto.randomBytes(32);
+        this.sessionEpoch = Math.max(2, Date.now());
+      } else {
+        this.sessionEpoch = loaded.epoch;
+      }
     }
   }
 
@@ -84,11 +96,19 @@ export class AuthService {
     return crypto.timingSafeEqual(this.tokenDigest, candidateDigest);
   }
 
-  revokeAllSessions(): void {
+  revokeAllSessions(): { persisted: boolean; error?: string } {
     this.sessionEpoch += 1;
-    if (this.epochFile) {
-      writePersistedSessionEpoch(this.epochFile, this.sessionEpoch);
+    if (!this.epochFile) {
+      return { persisted: true };
     }
+    const writeRes = writePersistedSessionEpoch(this.epochFile, this.sessionEpoch);
+    if (!writeRes.ok) {
+      // Rotate in-process signing material immediately as defense-in-depth and surface persistence error (R08-03)
+      this.signingKey = crypto.randomBytes(32);
+      console.error(`[auth] Failed to persist session epoch (${this.epochFile}): ${writeRes.error}`);
+      return { persisted: false, error: writeRes.error };
+    }
+    return { persisted: true };
   }
 
   createSessionCookieValue(nowMs: number = Date.now()): string {
@@ -250,22 +270,36 @@ export class AuthService {
   };
 }
 
-function readPersistedSessionEpoch(epochFile: string): number {
+function readPersistedSessionEpoch(
+  epochFile: string
+): { epoch: number; corrupted: boolean; error?: string } {
   try {
-    if (!fs.existsSync(epochFile)) return 1;
-    const parsed = Number(fs.readFileSync(epochFile, 'utf8').trim());
-    return Number.isSafeInteger(parsed) && parsed >= 1 ? parsed : 1;
-  } catch {
-    return 1;
+    if (!fs.existsSync(epochFile)) return { epoch: 1, corrupted: false };
+    const raw = fs.readFileSync(epochFile, 'utf8').trim();
+    if (!/^\d+$/.test(raw)) {
+      return { epoch: 1, corrupted: true, error: 'invalid epoch format' };
+    }
+    const parsed = Number(raw);
+    if (!Number.isSafeInteger(parsed) || parsed < 1) {
+      return { epoch: 1, corrupted: true, error: 'epoch out of valid range' };
+    }
+    return { epoch: parsed, corrupted: false };
+  } catch (err) {
+    return {
+      epoch: 1,
+      corrupted: true,
+      error: err instanceof Error ? err.message : String(err),
+    };
   }
 }
 
-function writePersistedSessionEpoch(epochFile: string, epoch: number): void {
+function writePersistedSessionEpoch(epochFile: string, epoch: number): { ok: boolean; error?: string } {
   const dir = path.dirname(epochFile);
   const tmpFile = path.join(dir, `.${path.basename(epochFile)}.${crypto.randomBytes(4).toString('hex')}.tmp`);
   try {
     fs.writeFileSync(tmpFile, `${epoch}\n`, { encoding: 'utf8', mode: 0o600 });
     fs.renameSync(tmpFile, epochFile);
+    return { ok: true };
   } catch {
     try {
       fs.rmSync(tmpFile, { force: true });
@@ -274,8 +308,12 @@ function writePersistedSessionEpoch(epochFile: string, epoch: number): void {
     }
     try {
       fs.writeFileSync(epochFile, `${epoch}\n`, { encoding: 'utf8', mode: 0o600 });
+      return { ok: true };
     } catch (err) {
-      console.error('[auth] Failed to persist session epoch:', err instanceof Error ? err.message : String(err));
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      };
     }
   }
 }

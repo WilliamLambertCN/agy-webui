@@ -74,7 +74,33 @@ export class AcpClient extends EventEmitter {
    * Temporarily stops the `agy acp` subprocess without disposing the client so `agy update`
    * can safely replace `agy.exe` on Windows without hitting a running-binary file lock.
    */
-  async stopForMaintenance(): Promise<void> {
+  async stopForMaintenance(options?: {
+    graceTimeoutMs?: number;
+    forceKillTimeoutMs?: number;
+    forceKillTree?: (pid: number) => Promise<void>;
+    isPidAlive?: (pid: number) => boolean;
+  }): Promise<void> {
+    const graceTimeoutMs = options?.graceTimeoutMs ?? 1500;
+    const forceKillTimeoutMs = options?.forceKillTimeoutMs ?? 2000;
+    const forceKillTree =
+      options?.forceKillTree ??
+      ((pid: number) =>
+        new Promise<void>((resolve) => {
+          execFile('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true, timeout: 3000 }, () =>
+            resolve()
+          );
+        }));
+    const isPidAlive =
+      options?.isPidAlive ??
+      ((pid: number) => {
+        try {
+          process.kill(pid, 0);
+          return true;
+        } catch {
+          return false;
+        }
+      });
+
     this.maintenancePaused = true;
     if (this.restartTimer) {
       clearTimeout(this.restartTimer);
@@ -119,17 +145,23 @@ export class AcpClient extends EventEmitter {
           // ignore
         }
         exitWait = (async () => {
-          const stopped = await waitForExit(1500);
+          const stopped = await waitForExit(graceTimeoutMs);
           if (!stopped && child.exitCode === null && child.signalCode === null) {
             if (process.platform === 'win32' && child.pid) {
-              execFile('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true }, () => {});
+              await forceKillTree(child.pid);
             }
             try {
               child.kill(process.platform === 'win32' ? undefined : 'SIGKILL');
             } catch {
               // ignore
             }
-            await waitForExit(500);
+            const stoppedAfterKill = await waitForExit(forceKillTimeoutMs);
+            const stillAliveByPid = child.pid ? isPidAlive(child.pid) : false;
+            if ((!stoppedAfterKill && child.exitCode === null && child.signalCode === null) || stillAliveByPid) {
+              throw new Error(
+                '无法确认旧 agy acp 进程已完全退出，为避免文件锁冲突已中止本次 CLI 更新，请稍后重试'
+              );
+            }
           }
         })();
       }

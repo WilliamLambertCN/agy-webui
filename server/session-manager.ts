@@ -601,12 +601,35 @@ export class SessionManager {
         promise: Promise<{ message: ChatMessage; reloaded: boolean; stateVersion: number; completion: Promise<void> }>;
       }
     | {
-        status: 'accepted';
+        status: 'running';
         message: ChatMessage;
         reloaded: boolean;
         stateVersion: number;
         completion: Promise<void>;
         acceptedAt: number;
+      }
+    | {
+        status: 'completed';
+        message: ChatMessage;
+        reloaded: boolean;
+        stateVersion: number;
+        completion: Promise<void>;
+        acceptedAt: number;
+        completedAt: number;
+      }
+  >();
+  private readonly createSessionIdempotency = new Map<
+    string,
+    | {
+        status: 'pending';
+        promise: Promise<SessionSnapshot>;
+      }
+    | {
+        status: 'created';
+        sessionId: string;
+        cwd: string;
+        snapshot: SessionSnapshot;
+        createdAt: number;
       }
   >();
   private lastKnownConfigOptions: AcpConfigOption[] | null = null;
@@ -729,11 +752,35 @@ export class SessionManager {
     state.subscribers.clear();
   }
 
+  private cancelSessionPendingInteractions(state: ManagedSessionState): void {
+    for (const [reqId, entry] of state.pendingPermissions.entries()) {
+      state.pendingPermissions.delete(reqId);
+      try {
+        entry.respond({ outcome: { outcome: 'cancelled' } });
+      } finally {
+        this.broadcastGlobal({ type: 'permission_resolved', sessionId: state.sessionId, requestId: reqId });
+      }
+    }
+    for (const [reqId, entry] of state.pendingElicitations.entries()) {
+      state.pendingElicitations.delete(reqId);
+      try {
+        entry.respond({ action: 'cancel' });
+      } finally {
+        this.broadcastGlobal({ type: 'elicitation_resolved', sessionId: state.sessionId, requestId: reqId });
+      }
+    }
+  }
+
+  private revokeUntrustedSession(state: ManagedSessionState): void {
+    this.detachRevokedSessionSubscribers(state);
+    this.cancelSessionPendingInteractions(state);
+  }
+
   private assertSessionTrusted(state: ManagedSessionState) {
     try {
       return this.workspaces.assertTrusted(state.cwd);
     } catch (err) {
-      this.detachRevokedSessionSubscribers(state);
+      this.revokeUntrustedSession(state);
       throw err;
     }
   }
@@ -779,7 +826,7 @@ export class SessionManager {
 
       const active = this.sessions.get(sessionId);
       if (active && !isTrustedWorkspace) {
-        this.detachRevokedSessionSubscribers(active);
+        this.revokeUntrustedSession(active);
       }
 
       if (!includeUntrusted && !isTrustedWorkspace) continue;
@@ -884,26 +931,90 @@ export class SessionManager {
     }
   }
 
+  private pruneCreateSessionIdempotency(nowMs: number): void {
+    const ttlMs = 15 * 60 * 1000;
+    for (const [key, entry] of this.createSessionIdempotency.entries()) {
+      if (entry.status === 'created' && nowMs - entry.createdAt > ttlMs) {
+        this.createSessionIdempotency.delete(key);
+      }
+    }
+    if (this.createSessionIdempotency.size > 200) {
+      for (const [key, entry] of this.createSessionIdempotency.entries()) {
+        if (this.createSessionIdempotency.size <= 150) break;
+        if (entry.status === 'created') {
+          this.createSessionIdempotency.delete(key);
+        }
+      }
+    }
+  }
+
   async createSession(
     rawCwd: string,
-    initialPrefs?: { model?: string; thoughtLevel?: string; mode?: string }
+    initialPrefs?: { model?: string; thoughtLevel?: string; mode?: string },
+    clientRequestId?: string
   ): Promise<SessionSnapshot> {
     const ws = this.workspaces.assertTrusted(rawCwd);
+    const cleanReqId = clientRequestId?.trim() || undefined;
+    if (cleanReqId) {
+      this.pruneCreateSessionIdempotency(Date.now());
+      const idemKey = `${ws.normalizedPath}:${cleanReqId}`;
+      const existing = this.createSessionIdempotency.get(idemKey);
+      if (existing) {
+        if (existing.status === 'pending') {
+          return existing.promise;
+        }
+        const liveState = this.sessions.get(existing.sessionId);
+        if (liveState && !liveState.isReplaying && !this.loadingPromises.has(existing.sessionId)) {
+          this.assertSessionTrusted(liveState);
+          return this.buildSnapshot(liveState);
+        }
+        return { ...existing.snapshot, messages: existing.snapshot.messages.map((m) => cloneMessage(m, true)) };
+      }
+
+      const task = this.executeCreateSession(ws.path, initialPrefs).then(
+        (snapshot) => {
+          this.createSessionIdempotency.set(idemKey, {
+            status: 'created',
+            sessionId: snapshot.sessionId,
+            cwd: snapshot.cwd,
+            snapshot,
+            createdAt: Date.now(),
+          });
+          return snapshot;
+        },
+        (err) => {
+          if (this.createSessionIdempotency.get(idemKey)?.status === 'pending') {
+            this.createSessionIdempotency.delete(idemKey);
+          }
+          throw err;
+        }
+      );
+      this.createSessionIdempotency.set(idemKey, { status: 'pending', promise: task });
+      return task;
+    }
+
+    return this.executeCreateSession(ws.path, initialPrefs);
+  }
+
+  private async executeCreateSession(
+    wsPath: string,
+    initialPrefs?: { model?: string; thoughtLevel?: string; mode?: string }
+  ): Promise<SessionSnapshot> {
     const resp = await this.acp.request<{
       sessionId: string;
       modes?: AcpModesState;
       configOptions?: unknown[];
     }>('session/new', {
-      cwd: ws.path,
+      cwd: wsPath,
       mcpServers: [],
     });
 
     const sessionId = resp.sessionId;
     const existing = this.sessions.get(sessionId);
     const prevHighest = this.lastSessionStateVersion.get(sessionId);
-    const state = existing || this.createEmptyState(sessionId, ws.path, prevHighest !== undefined ? prevHighest + 1 : 0);
-    state.cwd = ws.path;
-    this.knownSessionCwds.set(sessionId, ws.path);
+    const state = existing || this.createEmptyState(sessionId, wsPath, prevHighest !== undefined ? prevHighest + 1 : 0);
+    state.cwd = wsPath;
+    this.knownSessionCwds.set(sessionId, wsPath);
     this.recordSessionStateVersion(sessionId, state.stateVersion);
     state.modes = resp.modes || state.modes;
     state.configOptions = normalizeConfigOptions(resp.configOptions);
@@ -937,7 +1048,7 @@ export class SessionManager {
     }
     if (initialPrefs?.mode) {
       if (state.modes && state.modes.currentModeId !== initialPrefs.mode) {
-        await this.setMode(sessionId, initialPrefs.mode).catch(() => {});
+        await this.applyModeOnAcp(state, initialPrefs.mode, false).catch(() => {});
       }
     } else {
       await this.syncSessionModeFromSettings(state);
@@ -1007,13 +1118,20 @@ export class SessionManager {
     return this.buildSnapshot(loadedState, messageLimit);
   }
 
+  private async waitForInFlightLoad(sessionId: string): Promise<boolean> {
+    const inFlight = this.loadingPromises.get(sessionId);
+    if (!inFlight) return false;
+    await inFlight;
+    return true;
+  }
+
   async getMessagesBefore(
     sessionId: string,
     beforeMessageId: string,
     limit = DEFAULT_SESSION_PAGE_LIMIT,
     rawCwd?: string
   ): Promise<SessionMessagesPage> {
-    if (!this.sessions.has(sessionId)) {
+    if (this.loadingPromises.has(sessionId) || !this.sessions.has(sessionId)) {
       await this.loadOrGetSession(sessionId, rawCwd, false);
     }
     const state = this.sessions.get(sessionId);
@@ -1053,7 +1171,7 @@ export class SessionManager {
     rawCwd?: string
   ): Promise<ToolCallItem | null> {
     if (!toolCallId) return null;
-    if (!this.sessions.has(sessionId)) {
+    if (this.loadingPromises.has(sessionId) || !this.sessions.has(sessionId)) {
       await this.loadOrGetSession(sessionId, rawCwd, false);
     }
     const state = this.sessions.get(sessionId);
@@ -1170,6 +1288,7 @@ export class SessionManager {
 
   private async ensureSessionLoadedInAcp(state: ManagedSessionState): Promise<void> {
     this.assertSessionTrusted(state);
+    await this.waitForInFlightLoad(state.sessionId);
     const pendingClose = this.closingPromises.get(state.sessionId);
     if (pendingClose) {
       await pendingClose;
@@ -1339,11 +1458,16 @@ export class SessionManager {
         state.modes.currentModeId !== preservedModeId &&
         state.modes.availableModes.some((m) => m.id === preservedModeId)
       ) {
-        await this.setMode(sessionId, preservedModeId).catch(() => {});
+        await this.applyModeOnAcp(state, preservedModeId, false).catch(() => {});
       } else {
         await this.syncSessionModeFromSettings(state);
       }
       this.evictIdleSessionsIfNeeded(sessionId);
+      if (state.subscribers.size > 0) {
+        if (!this.isCwdCurrentlyTrusted(state.cwd)) {
+          this.revokeUntrustedSession(state);
+        }
+      }
       if (state.subscribers.size > 0) {
         const snapshotCache = new Map<string, string>();
         for (const ws of state.subscribers) {
@@ -1477,7 +1601,7 @@ export class SessionManager {
     const seq = this.bumpSocketSubSeq(ws, sessionId);
 
     const state = this.sessions.get(sessionId);
-    if (state) {
+    if (state && !state.isReplaying && !this.loadingPromises.has(sessionId)) {
       this.assertSessionTrusted(state);
       if (!this.isSocketSubDesired(ws, sessionId, seq)) return;
       state.subscribers.add(ws);
@@ -1502,9 +1626,9 @@ export class SessionManager {
 
   getCachedSnapshot(sessionId: string, messageLimit: SessionMessageLimit = 'auto'): SessionSnapshot | null {
     const state = this.sessions.get(sessionId);
-    if (!state) return null;
+    if (!state || state.isReplaying || this.loadingPromises.has(sessionId)) return null;
     if (!this.isCwdCurrentlyTrusted(state.cwd)) {
-      this.detachRevokedSessionSubscribers(state);
+      this.revokeUntrustedSession(state);
       return null;
     }
     const effectiveLimit: SessionMessageLimit = messageLimit === 0 ? undefined : messageLimit;
@@ -1523,7 +1647,7 @@ export class SessionManager {
     const elicitations: PendingElicitation[] = [];
     for (const s of this.sessions.values()) {
       if (!this.isCwdCurrentlyTrusted(s.cwd)) {
-        this.detachRevokedSessionSubscribers(s);
+        this.revokeUntrustedSession(s);
         continue;
       }
       for (const entry of s.pendingPermissions.values()) {
@@ -1566,14 +1690,14 @@ export class SessionManager {
   private prunePromptIdempotency(nowMs: number): void {
     const ttlMs = 15 * 60 * 1000;
     for (const [key, entry] of this.promptIdempotency.entries()) {
-      if (entry.status === 'accepted' && nowMs - entry.acceptedAt > ttlMs) {
+      if (entry.status === 'completed' && nowMs - entry.completedAt > ttlMs) {
         this.promptIdempotency.delete(key);
       }
     }
     if (this.promptIdempotency.size > 500) {
       for (const [key, entry] of this.promptIdempotency.entries()) {
         if (this.promptIdempotency.size <= 400) break;
-        if (entry.status === 'accepted') {
+        if (entry.status === 'completed') {
           this.promptIdempotency.delete(key);
         }
       }
@@ -1630,14 +1754,33 @@ export class SessionManager {
         preferredConfig
       ).then(
         (res) => {
-          this.promptIdempotency.set(idemKey, {
-            status: 'accepted',
+          const runningEntry = {
+            status: 'running' as const,
             message: cloneMessage(res.message),
             reloaded: res.reloaded,
             stateVersion: res.stateVersion,
             completion: res.completion,
             acceptedAt: Date.now(),
-          });
+          };
+          this.promptIdempotency.set(idemKey, runningEntry);
+          void res.completion
+            .catch(() => {})
+            .finally(() => {
+              const cur = this.promptIdempotency.get(idemKey);
+              if (cur === runningEntry) {
+                const finishedAt = Date.now();
+                this.promptIdempotency.set(idemKey, {
+                  status: 'completed',
+                  message: cur.message,
+                  reloaded: cur.reloaded,
+                  stateVersion: cur.stateVersion,
+                  completion: cur.completion,
+                  acceptedAt: cur.acceptedAt,
+                  completedAt: finishedAt,
+                });
+                this.prunePromptIdempotency(finishedAt);
+              }
+            });
           return res;
         },
         (err) => {
@@ -1672,246 +1815,258 @@ export class SessionManager {
   ): Promise<{ message: ChatMessage; reloaded: boolean; stateVersion: number; completion: Promise<void> }> {
     const trimmed = text.trim();
     const loadedAttachments: Array<{ meta: StoredAttachment; buf: Buffer }> = [];
-    if (attachmentIds.length > 0) {
-      if (!this.attachments) {
-        throw new AttachmentError('附件存储不可用，无法发送包含附件的消息', 503);
+    const pinnedAttachmentIds: string[] = [];
+    let unpinned = false;
+    const unpinAttachments = () => {
+      if (unpinned || pinnedAttachmentIds.length === 0 || !this.attachments) return;
+      unpinned = true;
+      for (const attId of pinnedAttachmentIds) {
+        this.attachments.unpin(attId);
       }
-      const seen = new Set<string>();
-      const missingItems: string[] = [];
-      for (const id of attachmentIds) {
-        if (seen.has(id)) continue;
-        seen.add(id);
-        const found = this.attachments.get(id);
-        if (!found) {
-          missingItems.push(id);
-          continue;
-        }
-        const buf = await this.attachments.readBuffer(found.attachmentId);
-        if (!buf) {
-          missingItems.push(`${found.name} (${found.attachmentId})`);
-          continue;
-        }
-        loadedAttachments.push({ meta: found, buf });
-      }
-      if (missingItems.length > 0) {
-        throw new AttachmentError(
-          `以下附件已失效或无法读取，请重新上传后再发送：${missingItems.join('、')}`,
-          400
-        );
-      }
-    }
+    };
 
-    if (!trimmed && images.length === 0 && loadedAttachments.length === 0) {
-      throw new Error('Prompt cannot be empty');
-    }
+    try {
+      if (attachmentIds.length > 0) {
+        if (!this.attachments) {
+          throw new AttachmentError('附件存储不可用，无法发送包含附件的消息', 503);
+        }
+        const seen = new Set<string>();
+        const missingItems: string[] = [];
+        for (const id of attachmentIds) {
+          if (seen.has(id)) continue;
+          seen.add(id);
+          const found = this.attachments.get(id);
+          if (!found) {
+            missingItems.push(id);
+            continue;
+          }
+          const needsDiskPin =
+            found.kind !== 'image' && !(found.isText && found.size <= INLINE_TEXT_MAX_BYTES);
+          if (needsDiskPin && this.attachments.pin(found.attachmentId)) {
+            pinnedAttachmentIds.push(found.attachmentId);
+          }
+          const buf = await this.attachments.readBuffer(found.attachmentId);
+          if (!buf) {
+            missingItems.push(`${found.name} (${found.attachmentId})`);
+            continue;
+          }
+          loadedAttachments.push({ meta: found, buf });
+        }
+        if (missingItems.length > 0) {
+          throw new AttachmentError(
+            `以下附件已失效或无法读取，请重新上传后再发送：${missingItems.join('、')}`,
+            400
+          );
+        }
+      }
 
-    // Auto-load session when not yet in memory (e.g. after server restart or idle eviction)
-    let reloaded = false;
-    let state = this.sessions.get(sessionId);
-    if (!state) {
-      reloaded = true;
-      await this.loadOrGetSession(sessionId, rawCwd, false, preferredConfig);
-      state = this.sessions.get(sessionId);
+      if (!trimmed && images.length === 0 && loadedAttachments.length === 0) {
+        throw new Error('Prompt cannot be empty');
+      }
+
+      // Share the same cold-load barrier with concurrent GET / subscribe so we never issue a duplicate session/load
+      const waitedInFlightLoad = await this.waitForInFlightLoad(sessionId);
+
+      // Auto-load session when not yet in memory (e.g. after server restart or idle eviction)
+      let reloaded = waitedInFlightLoad;
+      let state = this.sessions.get(sessionId);
       if (!state) {
-        throw new Error(`Session not loaded: ${sessionId}`);
-      }
-    } else {
-      this.assertSessionTrusted(state);
-    }
-
-    // Auto-rehydrate session in ACP if the child process restarted or recycled (also validates trust)
-    await this.ensureSessionLoadedInAcp(state);
-
-    // Once an unconfigured session actually sends a prompt, lock in its active model & thought_level
-    // so future changes to global settings.json won't silently alter this session's configuration.
-    if (!this.sessionPreferredConfig.has(sessionId) && state.configOptions.length > 0) {
-      const m = state.configOptions.find((o) => o.id === 'model' || o.category === 'model')?.currentValue;
-      const t = state.configOptions.find(
-        (o) => o.id === 'thought_level' || o.category === 'thought_level'
-      )?.currentValue;
-      if (m || t) {
-        this.recordSessionPref(sessionId, { model: m, thoughtLevel: t });
-      }
-    }
-
-    // Build ACP prompt content blocks + lightweight lazy-loaded UI blocks using pre-validated buffers
-    const promptBlocks: Array<Record<string, unknown>> = [];
-    const uiBlocks: ChatBlock[] = [];
-    const localTextsToSuppress: string[] = [];
-
-    if (trimmed) {
-      promptBlocks.push({ type: 'text', text: trimmed });
-      uiBlocks.push({ id: `blk_${crypto.randomBytes(5).toString('hex')}`, kind: 'text', text: trimmed });
-      localTextsToSuppress.push(trimmed);
-    }
-
-    for (const img of images) {
-      if (!img.data || !img.mimeType) continue;
-      promptBlocks.push({
-        type: 'image',
-        data: img.data,
-        mimeType: img.mimeType,
-      });
-      const stored = this.attachments?.saveBase64Sync(img.data, img.name, img.mimeType);
-      if (stored) {
-        uiBlocks.push({
-          id: `blk_${crypto.randomBytes(5).toString('hex')}`,
-          kind: 'image',
-          mimeType: stored.mimeType,
-          attachmentId: stored.attachmentId,
-          name: stored.name,
-          size: stored.size,
-        });
+        reloaded = true;
+        await this.loadOrGetSession(sessionId, rawCwd, false, preferredConfig);
+        state = this.sessions.get(sessionId);
+        if (!state) {
+          throw new Error(`Session not loaded: ${sessionId}`);
+        }
       } else {
-        uiBlocks.push({
-          id: `blk_${crypto.randomBytes(5).toString('hex')}`,
-          kind: 'image',
-          mimeType: img.mimeType,
-          data: img.data,
-          name: img.name,
-        });
+        this.assertSessionTrusted(state);
       }
-    }
 
-    for (const { meta: att, buf } of loadedAttachments) {
-      if (att.kind === 'image') {
+      // Auto-rehydrate session in ACP if the child process restarted or recycled (also validates trust)
+      await this.ensureSessionLoadedInAcp(state);
+
+      // Once an unconfigured session actually sends a prompt, lock in its active model & thought_level
+      // so future changes to global settings.json won't silently alter this session's configuration.
+      if (!this.sessionPreferredConfig.has(sessionId) && state.configOptions.length > 0) {
+        const m = state.configOptions.find((o) => o.id === 'model' || o.category === 'model')?.currentValue;
+        const t = state.configOptions.find(
+          (o) => o.id === 'thought_level' || o.category === 'thought_level'
+        )?.currentValue;
+        if (m || t) {
+          this.recordSessionPref(sessionId, { model: m, thoughtLevel: t });
+        }
+      }
+
+      // Build ACP prompt content blocks + lightweight lazy-loaded UI blocks using pre-validated buffers
+      const promptBlocks: Array<Record<string, unknown>> = [];
+      const uiBlocks: ChatBlock[] = [];
+      const localTextsToSuppress: string[] = [];
+
+      if (trimmed) {
+        promptBlocks.push({ type: 'text', text: trimmed });
+        uiBlocks.push({ id: `blk_${crypto.randomBytes(5).toString('hex')}`, kind: 'text', text: trimmed });
+        localTextsToSuppress.push(trimmed);
+      }
+
+      for (const img of images) {
+        if (!img.data || !img.mimeType) continue;
         promptBlocks.push({
           type: 'image',
-          data: buf.toString('base64'),
-          mimeType: att.mimeType,
+          data: img.data,
+          mimeType: img.mimeType,
         });
-        uiBlocks.push({
-          id: `blk_${crypto.randomBytes(5).toString('hex')}`,
-          kind: 'image',
-          mimeType: att.mimeType,
-          attachmentId: att.attachmentId,
-          name: att.name,
-          size: att.size,
-        });
-      } else {
-        if (att.isText && att.size <= INLINE_TEXT_MAX_BYTES) {
-          const fileText = buf.toString('utf8');
-          const fileUri = `file:///${att.diskPath.replace(/\\/g, '/').replace(/^\/+/, '')}`;
-          promptBlocks.push({
-            type: 'resource',
-            resource: {
-              uri: fileUri,
-              mimeType: att.mimeType,
-              text: fileText,
-            },
+        const stored = this.attachments?.saveBase64Sync(img.data, img.name, img.mimeType);
+        if (stored) {
+          uiBlocks.push({
+            id: `blk_${crypto.randomBytes(5).toString('hex')}`,
+            kind: 'image',
+            mimeType: stored.mimeType,
+            attachmentId: stored.attachmentId,
+            name: stored.name,
+            size: stored.size,
           });
         } else {
-          const refNote = `[用户上传了附件「${att.name}」（${att.mimeType}，${formatAttachmentBytes(att.size)}），已保存至临时路径：${att.diskPath}。如需查看或分析该文件内容，请使用 read_file 或合适工具读取。]`;
-          promptBlocks.push({ type: 'text', text: refNote });
-          localTextsToSuppress.push(refNote);
-        }
-        uiBlocks.push({
-          id: `blk_${crypto.randomBytes(5).toString('hex')}`,
-          kind: 'file',
-          attachmentId: att.attachmentId,
-          name: att.name,
-          mimeType: att.mimeType,
-          size: att.size,
-          isText: att.isText,
-        });
-      }
-    }
-
-    if (promptBlocks.length === 0) {
-      throw new Error('Prompt cannot be empty');
-    }
-
-    // Record user message immediately so HTTP 202 ACK and WS subscribers share the exact message id
-    const userMsg: ChatMessage = {
-      id: `msg_${crypto.randomBytes(6).toString('hex')}`,
-      role: 'user',
-      timestamp: new Date().toISOString(),
-      blocks: uiBlocks,
-    };
-    state.messages.push(userMsg);
-    for (const localText of localTextsToSuppress) {
-      state.pendingLocalPromptTexts.push(localText);
-    }
-    state.lastActiveAt = Date.now();
-    state.lastError = null;
-    state.activePromptCount += 1;
-    state.isRunning = true;
-    state.stateVersion += 1;
-    this.recordSessionStateVersion(sessionId, state.stateVersion);
-    const acceptedStateVersion = state.stateVersion;
-
-    const acceptedMessage = cloneMessage(userMsg);
-    this.broadcastSession(state, {
-      type: 'session_delta',
-      sessionId,
-      patch: { kind: 'message_append', message: acceptedMessage },
-    });
-    this.broadcastSession(state, {
-      type: 'session_delta',
-      sessionId,
-      patch: { kind: 'running_state', isRunning: true, lastError: null, stateVersion: acceptedStateVersion },
-    });
-
-    const completion = (async () => {
-      try {
-        // No timeout: long-running agent tasks can run for tens of minutes
-        await this.acp.request('session/prompt', { sessionId, prompt: promptBlocks }, 0);
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        state.lastError = msg;
-        this.broadcastSession(state, { type: 'error', sessionId, message: msg });
-      } finally {
-        state.activePromptCount = Math.max(0, state.activePromptCount - 1);
-        state.isRunning = state.activePromptCount > 0;
-        state.lastActiveAt = Date.now();
-        state.stateVersion += 1;
-        this.recordSessionStateVersion(sessionId, state.stateVersion);
-        if (!state.isRunning) {
-          state.pendingLocalPromptTexts.length = 0;
-        }
-        this.broadcastSession(state, {
-          type: 'session_delta',
-          sessionId,
-          patch: {
-            kind: 'running_state',
-            isRunning: state.isRunning,
-            lastError: state.lastError,
-            stateVersion: state.stateVersion,
-          },
-        });
-        if (!state.isRunning && !state.lastError) {
-          this.onTurnFinished?.(sessionId);
+          uiBlocks.push({
+            id: `blk_${crypto.randomBytes(5).toString('hex')}`,
+            kind: 'image',
+            mimeType: img.mimeType,
+            data: img.data,
+            name: img.name,
+          });
         }
       }
-    })();
 
-    return { message: acceptedMessage, reloaded, stateVersion: acceptedStateVersion, completion };
+      for (const { meta: att, buf } of loadedAttachments) {
+        if (att.kind === 'image') {
+          promptBlocks.push({
+            type: 'image',
+            data: buf.toString('base64'),
+            mimeType: att.mimeType,
+          });
+          uiBlocks.push({
+            id: `blk_${crypto.randomBytes(5).toString('hex')}`,
+            kind: 'image',
+            mimeType: att.mimeType,
+            attachmentId: att.attachmentId,
+            name: att.name,
+            size: att.size,
+          });
+        } else {
+          if (att.isText && att.size <= INLINE_TEXT_MAX_BYTES) {
+            const fileText = buf.toString('utf8');
+            const fileUri = `file:///${att.diskPath.replace(/\\/g, '/').replace(/^\/+/, '')}`;
+            promptBlocks.push({
+              type: 'resource',
+              resource: {
+                uri: fileUri,
+                mimeType: att.mimeType,
+                text: fileText,
+              },
+            });
+          } else {
+            const refNote = `[用户上传了附件「${att.name}」（${att.mimeType}，${formatAttachmentBytes(att.size)}），已保存至临时路径：${att.diskPath}。如需查看或分析该文件内容，请使用 read_file 或合适工具读取。]`;
+            promptBlocks.push({ type: 'text', text: refNote });
+            localTextsToSuppress.push(refNote);
+          }
+          uiBlocks.push({
+            id: `blk_${crypto.randomBytes(5).toString('hex')}`,
+            kind: 'file',
+            attachmentId: att.attachmentId,
+            name: att.name,
+            mimeType: att.mimeType,
+            size: att.size,
+            isText: att.isText,
+          });
+        }
+      }
+
+      if (promptBlocks.length === 0) {
+        throw new Error('Prompt cannot be empty');
+      }
+
+      // Record user message immediately so HTTP 202 ACK and WS subscribers share the exact message id
+      const userMsg: ChatMessage = {
+        id: `msg_${crypto.randomBytes(6).toString('hex')}`,
+        role: 'user',
+        timestamp: new Date().toISOString(),
+        blocks: uiBlocks,
+      };
+      state.messages.push(userMsg);
+      for (const localText of localTextsToSuppress) {
+        state.pendingLocalPromptTexts.push(localText);
+      }
+      state.lastActiveAt = Date.now();
+      state.lastError = null;
+      state.activePromptCount += 1;
+      state.isRunning = true;
+      state.stateVersion += 1;
+      this.recordSessionStateVersion(sessionId, state.stateVersion);
+      const acceptedStateVersion = state.stateVersion;
+
+      const acceptedMessage = cloneMessage(userMsg);
+      this.broadcastSession(state, {
+        type: 'session_delta',
+        sessionId,
+        patch: { kind: 'message_append', message: acceptedMessage },
+      });
+      this.broadcastSession(state, {
+        type: 'session_delta',
+        sessionId,
+        patch: { kind: 'running_state', isRunning: true, lastError: null, stateVersion: acceptedStateVersion },
+      });
+
+      const completion = (async () => {
+        try {
+          // No timeout: long-running agent tasks can run for tens of minutes
+          await this.acp.request('session/prompt', { sessionId, prompt: promptBlocks }, 0);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          state.lastError = msg;
+          this.broadcastSession(state, { type: 'error', sessionId, message: msg });
+        } finally {
+          unpinAttachments();
+          state.activePromptCount = Math.max(0, state.activePromptCount - 1);
+          state.isRunning = state.activePromptCount > 0;
+          state.lastActiveAt = Date.now();
+          state.stateVersion += 1;
+          this.recordSessionStateVersion(sessionId, state.stateVersion);
+          if (!state.isRunning) {
+            state.pendingLocalPromptTexts.length = 0;
+          }
+          this.broadcastSession(state, {
+            type: 'session_delta',
+            sessionId,
+            patch: {
+              kind: 'running_state',
+              isRunning: state.isRunning,
+              lastError: state.lastError,
+              stateVersion: state.stateVersion,
+            },
+          });
+          if (!state.isRunning && !state.lastError) {
+            this.onTurnFinished?.(sessionId);
+          }
+        }
+      })();
+
+      return { message: acceptedMessage, reloaded, stateVersion: acceptedStateVersion, completion };
+    } catch (err) {
+      unpinAttachments();
+      throw err;
+    }
   }
 
   async cancelTurn(sessionId: string): Promise<void> {
     const state = this.sessions.get(sessionId);
     if (!state) return;
-    this.assertSessionTrusted(state);
-    for (const [reqId, entry] of state.pendingPermissions.entries()) {
-      state.pendingPermissions.delete(reqId);
-      try {
-        entry.respond({ outcome: { outcome: 'cancelled' } });
-      } finally {
-        this.broadcastGlobal({ type: 'permission_resolved', sessionId, requestId: reqId });
-      }
+    if (!this.isCwdCurrentlyTrusted(state.cwd)) {
+      this.detachRevokedSessionSubscribers(state);
     }
-    for (const [reqId, entry] of state.pendingElicitations.entries()) {
-      state.pendingElicitations.delete(reqId);
-      try {
-        entry.respond({ action: 'cancel' });
-      } finally {
-        this.broadcastGlobal({ type: 'elicitation_resolved', sessionId, requestId: reqId });
-      }
-    }
+    this.cancelSessionPendingInteractions(state);
     await this.acp.notify('session/cancel', { sessionId });
   }
 
   async setConfigOption(sessionId: string, configId: string, value: string): Promise<void> {
+    await this.waitForInFlightLoad(sessionId);
     const state = this.sessions.get(sessionId);
     if (!state) throw new Error(`Session not loaded: ${sessionId}`);
     this.assertSessionTrusted(state);
@@ -2070,21 +2225,28 @@ export class SessionManager {
     });
   }
 
+  private async applyModeOnAcp(state: ManagedSessionState, modeId: string, broadcast = true): Promise<void> {
+    await this.acp.request('session/set_mode', { sessionId: state.sessionId, modeId });
+    state.lastActiveAt = Date.now();
+    if (state.modes) {
+      state.modes = { ...state.modes, currentModeId: modeId };
+      if (broadcast) {
+        this.broadcastSession(state, {
+          type: 'session_delta',
+          sessionId: state.sessionId,
+          patch: { kind: 'metadata_update', modes: state.modes },
+        });
+      }
+    }
+  }
+
   async setMode(sessionId: string, modeId: string): Promise<void> {
+    await this.waitForInFlightLoad(sessionId);
     const state = this.sessions.get(sessionId);
     if (!state) throw new Error(`Session not loaded: ${sessionId}`);
     this.assertSessionTrusted(state);
     await this.ensureSessionLoadedInAcp(state);
-    await this.acp.request('session/set_mode', { sessionId, modeId });
-    state.lastActiveAt = Date.now();
-    if (state.modes) {
-      state.modes = { ...state.modes, currentModeId: modeId };
-      this.broadcastSession(state, {
-        type: 'session_delta',
-        sessionId,
-        patch: { kind: 'metadata_update', modes: state.modes },
-      });
-    }
+    await this.applyModeOnAcp(state, modeId, true);
   }
 
   respondPermission(
@@ -2176,6 +2338,10 @@ export class SessionManager {
 
     const patches = applyAcpSessionUpdate(state, updateObj, this.attachments);
     if (state.isReplaying || state.silentRehydrate) return;
+    if (!this.isCwdCurrentlyTrusted(state.cwd)) {
+      this.revokeUntrustedSession(state);
+      return;
+    }
 
     for (const patch of patches) {
       this.broadcastSession(state, {
@@ -2191,6 +2357,11 @@ export class SessionManager {
       const sessionId = String(evt.params.sessionId || '');
       const state = this.sessions.get(sessionId);
       if (!state) {
+        evt.respond({ action: 'cancel' });
+        return;
+      }
+      if (!this.isCwdCurrentlyTrusted(state.cwd)) {
+        this.revokeUntrustedSession(state);
         evt.respond({ action: 'cancel' });
         return;
       }
@@ -2224,6 +2395,11 @@ export class SessionManager {
     const sessionId = String(evt.params.sessionId || '');
     const state = this.sessions.get(sessionId);
     if (!state) {
+      evt.respond({ outcome: { outcome: 'cancelled' } });
+      return;
+    }
+    if (!this.isCwdCurrentlyTrusted(state.cwd)) {
+      this.revokeUntrustedSession(state);
       evt.respond({ outcome: { outcome: 'cancelled' } });
       return;
     }
@@ -2342,7 +2518,7 @@ export class SessionManager {
     if (!targetMode || state.modes.currentModeId === targetMode) return;
     const isAvailable = state.modes.availableModes.some((m) => m.id === targetMode);
     if (!isAvailable) return;
-    await this.setMode(state.sessionId, targetMode).catch(() => {});
+    await this.applyModeOnAcp(state, targetMode, false).catch(() => {});
   }
 
   /**
@@ -2522,6 +2698,11 @@ export class SessionManager {
   }
 
   private broadcastSession(state: ManagedSessionState, payload: ServerWsMessage): void {
+    if (state.subscribers.size === 0) return;
+    if (!this.isCwdCurrentlyTrusted(state.cwd)) {
+      this.revokeUntrustedSession(state);
+      return;
+    }
     const serialized = JSON.stringify(payload);
     for (const ws of state.subscribers) {
       if (ws.readyState === ws.OPEN) {

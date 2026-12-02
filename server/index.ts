@@ -13,9 +13,26 @@ import { createJsonGzipMiddleware } from './compression.js';
 import { getAccessibleUrls, loadServerConfig, readWebuiVersion } from './config.js';
 import { createApiRouter } from './routes.js';
 import { SessionManager } from './session-manager.js';
-import { spawnDetachedSelfRestart, UpdateService } from './update-service.js';
+import {
+  cleanupCompletedSelfUpdateBackups,
+  spawnDetachedSelfRestart,
+  UpdateService,
+} from './update-service.js';
 import { WorkspaceService } from './workspace-service.js';
 import { parseClientWsMessage, validateWsOrigin } from './ws-guard.js';
+
+if (process.argv.includes('--self-check')) {
+  const checkConfig = loadServerConfig();
+  const checkClientIndex = path.join(checkConfig.projectRoot, 'dist', 'client', 'index.html');
+  if (!fs.existsSync(checkClientIndex)) {
+    console.error(`[self-check] missing client entry: ${checkClientIndex}`);
+    process.exit(1);
+  }
+  const checkVersion = readWebuiVersion(checkConfig.projectRoot);
+  express();
+  console.log(`AGY_SELF_CHECK_OK ${checkVersion}`);
+  process.exit(0);
+}
 
 const config = loadServerConfig();
 const bootId = crypto.randomBytes(6).toString('hex');
@@ -239,6 +256,7 @@ wss.on('connection', (ws: WebSocket, req: http.IncomingMessage) => {
     type: 'acp_status',
     connected: acpStatus.connected,
     version: acpStatus.version,
+    bootId,
   });
 
   // Immediately hydrate all currently pending approvals/questions so browser refreshes & reconnects restore popups
@@ -343,6 +361,7 @@ function sendWs(ws: WebSocket, payload: ServerWsMessage): void {
 }
 
 server.listen(config.port, config.host, () => {
+  cleanupCompletedSelfUpdateBackups(config.projectRoot);
   const urls = getAccessibleUrls(config.host, config.port);
   const trusted = workspaces.listTrusted();
   const isLoopback = config.host === '127.0.0.1' || config.host === 'localhost' || config.host === '::1';

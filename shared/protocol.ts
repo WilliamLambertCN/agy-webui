@@ -77,6 +77,7 @@ export interface UsageSummary {
     remaining: number;
     upgradeUri?: string;
   };
+  creditsError?: string;
   error?: string;
 }
 
@@ -274,6 +275,7 @@ export interface SessionSnapshot {
   title: string;
   isRunning: boolean;
   stateVersion?: number;
+  bootId?: string;
   usage: ContextUsage | null;
   configOptions: AcpConfigOption[];
   modes: AcpModesState | null;
@@ -340,7 +342,7 @@ export type ServerWsMessage =
   | { type: 'elicitation_resolved'; sessionId: string; requestId: string }
   | { type: 'pending_sync'; permissions: PendingPermission[]; elicitations: PendingElicitation[] }
   | { type: 'quota_updated'; usage: UsageSummary }
-  | { type: 'acp_status'; connected: boolean; version: string; error?: string }
+  | { type: 'acp_status'; connected: boolean; version: string; error?: string; bootId?: string }
   | { type: 'error'; sessionId?: string; message: string };
 
 export type SessionDeltaPatch =
@@ -437,6 +439,61 @@ export interface UpdateJobStatus {
 export interface UpdateStartResponse {
   ok: true;
   job: UpdateJobStatus;
+}
+
+export class SessionStateVersionTracker {
+  private bootId: string | null = null;
+  private readonly versions = new Map<string, number>();
+
+  syncBootId(incomingBootId?: string): boolean {
+    if (!incomingBootId) return false;
+    const changed = Boolean(this.bootId && this.bootId !== incomingBootId);
+    if (changed) {
+      this.versions.clear();
+    }
+    this.bootId = incomingBootId;
+    return changed;
+  }
+
+  getBootId(): string | null {
+    return this.bootId;
+  }
+
+  getVersion(sessionId: string): number {
+    return this.versions.get(sessionId) ?? -1;
+  }
+
+  applySnapshot(sessionId: string, stateVersion?: number, incomingBootId?: string): void {
+    this.syncBootId(incomingBootId);
+    if (typeof stateVersion !== 'number') return;
+    const prev = this.versions.get(sessionId) ?? -1;
+    if (stateVersion >= prev) {
+      this.versions.set(sessionId, stateVersion);
+    }
+  }
+
+  shouldApplyDelta(sessionId: string, stateVersion?: number, incomingBootId?: string): boolean {
+    this.syncBootId(incomingBootId);
+    if (typeof stateVersion !== 'number') return true;
+    const prev = this.versions.get(sessionId) ?? -1;
+    if (stateVersion < prev) return false;
+    this.versions.set(sessionId, stateVersion);
+    return true;
+  }
+
+  shouldApplyPromptAck(sessionId: string, stateVersion?: number, incomingBootId?: string): boolean {
+    this.syncBootId(incomingBootId);
+    if (typeof stateVersion !== 'number' || stateVersion < 0) return true;
+    const prev = this.versions.get(sessionId) ?? -1;
+    if (stateVersion <= prev) return false;
+    this.versions.set(sessionId, stateVersion);
+    return true;
+  }
+
+  reset(): void {
+    this.bootId = null;
+    this.versions.clear();
+  }
 }
 
 export const WEBUI_BRIDGED_COMMANDS: AcpSlashCommand[] = [

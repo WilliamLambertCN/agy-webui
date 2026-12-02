@@ -12,7 +12,7 @@ import { WebSocket, WebSocketServer } from 'ws';
 import { buildElicitationContent } from '../client/lib/elicitation.js';
 import { formatToolCardTitle, parseFileLinkHref, toDisplayRelativePath } from '../client/lib/fileLinks.js';
 import { AcpClient } from '../server/acp-client.js';
-import { AttachmentStore } from '../server/attachment-store.js';
+import { AttachmentError, AttachmentStore } from '../server/attachment-store.js';
 import {
   AuthService,
   formatClientLogMeta,
@@ -56,11 +56,13 @@ import {
 import {
   buildNpmEnv,
   clampLogOutput,
+  cleanupCompletedSelfUpdateBackups,
   compareSemver,
   fetchGitHubHttpsText,
   normalizeSemverTag,
   parseGitStatusDirtyFiles,
   parseGitStatusDirtySummary,
+  PENDING_UPDATE_MARKER_FILE,
   redactSensitiveUrls,
   stripAnsi,
   UpdateService,
@@ -74,6 +76,7 @@ import {
   WorkspaceService,
 } from '../server/workspace-service.js';
 import { parseClientWsMessage, validateWsOrigin } from '../server/ws-guard.js';
+import { SessionStateVersionTracker } from '../shared/protocol.js';
 
 function makeEmptyManagedState(overrides: Partial<ManagedSessionState> = {}): ManagedSessionState {
   return {
@@ -3997,6 +4000,9 @@ test('UpdateService: async 202 update jobs, bootId/frozen version, maintenance 5
       if (args[0] === '--check') {
         return { stdout: '', stderr: '' };
       }
+      if (args.includes('--self-check')) {
+        return { stdout: 'AGY_SELF_CHECK_OK 0.2.0\n', stderr: '' };
+      }
       return { stdout: '', stderr: '' };
     };
 
@@ -5144,5 +5150,820 @@ test('R14-01, R14-04 & R14-05: monotonic stateVersion across eviction, evicted i
     );
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('R08-01: WorkspaceService.getGitDiff scopes directory pathspecs safely and blocks cross-subdir renames', async () => {
+  const execFileAsync = promisify(execFile);
+  const tmpRepo = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-webui-r0801-'));
+  const subDir = path.join(tmpRepo, 'packages', 'app');
+  const nestedDir = path.join(subDir, 'nested');
+  const git = (args: string[]) => execFileAsync('git', ['-C', tmpRepo, ...args], { windowsHide: true });
+
+  try {
+    await fs.mkdir(nestedDir, { recursive: true });
+    await git(['init']);
+    await git(['config', 'user.email', 'test@example.com']);
+    await git(['config', 'user.name', 'Test User']);
+
+    await fs.writeFile(path.join(tmpRepo, 'outside.env'), 'OUTSIDE_SECRET=topsecret_outside\n', 'utf8');
+    await fs.writeFile(path.join(tmpRepo, 'outside.txt'), 'outside-plain-v1\n', 'utf8');
+    await fs.writeFile(path.join(nestedDir, '.env'), 'NESTED_SECRET=topsecret_nested\n', 'utf8');
+    await fs.writeFile(path.join(nestedDir, 'safe.txt'), 'nested-safe-v1\n', 'utf8');
+    await git(['add', '-A']);
+    await git(['commit', '-m', 'init']);
+
+    // Modify both nested/safe.txt and nested/.env (unstaged + staged)
+    await fs.writeFile(path.join(nestedDir, 'safe.txt'), 'nested-safe-v2\n', 'utf8');
+    await fs.writeFile(path.join(nestedDir, '.env'), 'NESTED_SECRET=leaked_via_dir_diff\n', 'utf8');
+
+    const settingsPath = path.join(tmpRepo, 'settings.json');
+    await fs.writeFile(settingsPath, JSON.stringify({ trustedWorkspaces: [subDir] }), 'utf8');
+    const wsService = new WorkspaceService({
+      agySettingsPath: settingsPath,
+      extraWorkspaces: [],
+      projectRoot: subDir,
+    } as unknown as ServerConfig);
+
+    // 1. Directory target (`nested` and `.`) MUST reuse per-file filtering and NEVER leak nested/.env
+    const dirDiff = await wsService.getGitDiff(subDir, 'nested');
+    assert.ok(dirDiff.diff.includes('nested-safe-v2'));
+    assert.ok(!dirDiff.diff.includes('leaked_via_dir_diff'));
+    const dotDiff = await wsService.getGitDiff(subDir, '.');
+    assert.ok(dotDiff.diff.includes('nested-safe-v2'));
+    assert.ok(!dotDiff.diff.includes('leaked_via_dir_diff'));
+
+    // 2. Cross-subdirectory renames from outside trusted subdir into subdir MUST be blocked on both aggregate & single-file
+    await git(['mv', 'outside.env', 'packages/app/from-outside-env.txt']);
+    await git(['mv', 'outside.txt', 'packages/app/from-outside-plain.txt']);
+    const agg = await wsService.getGitDiff(subDir);
+    assert.ok(!agg.stagedDiff.includes('topsecret_outside'));
+    assert.ok(!agg.stagedDiff.includes('outside-plain-v1'));
+    await assert.rejects(() => wsService.getGitDiff(subDir, 'from-outside-env.txt'), /禁止查看敏感文件差异/);
+    await assert.rejects(() => wsService.getGitDiff(subDir, 'from-outside-plain.txt'), /禁止查看越界来源文件差异/);
+  } finally {
+    await fs.rm(tmpRepo, { recursive: true, force: true });
+  }
+});
+
+test('R08-02 & R08-03: Trust revocation isolates background streams/ACP requests while allowing cancelTurn; AuthService handles corrupted/unwritable epoch safely', async () => {
+  const { EventEmitter } = await import('node:events');
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-webui-r0802-'));
+  const wsA = path.join(tmpDir, 'ws-a');
+  const wsB = path.join(tmpDir, 'ws-b');
+  const settingsPath = path.join(tmpDir, 'settings.json');
+
+  try {
+    await fs.mkdir(wsA, { recursive: true });
+    await fs.mkdir(wsB, { recursive: true });
+    await fs.writeFile(
+      settingsPath,
+      JSON.stringify({
+        trustedWorkspaces: [wsA, wsB],
+        permissions: { allow: ['write_file(*)'] },
+      }),
+      'utf8'
+    );
+
+    const wsService = new WorkspaceService({
+      agySettingsPath: settingsPath,
+      extraWorkspaces: [],
+      projectRoot: wsB,
+    } as unknown as ServerConfig);
+
+    const acpEmitter = new EventEmitter();
+    let resolvePrompt: (() => void) | null = null;
+    const cancelCalls: string[] = [];
+    const fakeAcp = Object.assign(acpEmitter, {
+      async request(method: string) {
+        if (method === 'session/new') return { sessionId: 'sess-r0802', configOptions: [], modes: null };
+        if (method === 'session/prompt') {
+          await new Promise<void>((r) => {
+            resolvePrompt = r;
+          });
+          return {};
+        }
+        return {};
+      },
+      async notify(method: string, params: Record<string, unknown>) {
+        if (method === 'session/cancel') cancelCalls.push(String(params.sessionId || ''));
+      },
+      getStatus: () => ({ connected: true, serverName: 'ACP', version: '1.5.22', stderrTail: [] }),
+    });
+
+    const mgr = new SessionManager(fakeAcp as unknown as AcpClient, wsService, {
+      initialMetaWaitMs: 0,
+      agySettingsPath: settingsPath,
+      applyCliPermissions: true,
+    });
+    await mgr.createSession(wsA);
+
+    const wsMsgs: Array<Record<string, unknown>> = [];
+    const fakeSocket = Object.assign(new EventEmitter(), {
+      OPEN: 1,
+      readyState: 1,
+      send(raw: string) {
+        wsMsgs.push(JSON.parse(raw) as Record<string, unknown>);
+      },
+    }) as unknown as WebSocket;
+    mgr.registerSocket(fakeSocket);
+    await mgr.subscribe(fakeSocket, 'sess-r0802', true);
+
+    const started = await mgr.acceptAndStartPrompt('sess-r0802', 'run something');
+    wsMsgs.length = 0;
+
+    // Revoke workspace trust WHILE the turn is actively running!
+    await fs.writeFile(
+      settingsPath,
+      JSON.stringify({ trustedWorkspaces: [wsB], permissions: { allow: ['write_file(*)'] } }),
+      'utf8'
+    );
+
+    // 1. Streaming session/update MUST NOT leak delta to old subscriber; subscriber must be detached with error
+    acpEmitter.emit('notification', {
+      method: 'session/update',
+      params: {
+        sessionId: 'sess-r0802',
+        update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'secret-delta' } },
+      },
+    });
+    assert.ok(!wsMsgs.some((m) => m.type === 'session_delta'));
+    assert.ok(wsMsgs.some((m) => m.type === 'error'));
+    wsMsgs.length = 0;
+
+    // 2. ACP permission request MUST be cancelled immediately (NEVER auto-allowed via CLI rules or broadcast!)
+    let permResp: unknown = null;
+    acpEmitter.emit('serverRequest', {
+      id: 91,
+      method: 'session/request_permission',
+      params: {
+        sessionId: 'sess-r0802',
+        toolCall: { toolCallId: 'tc-1', name: 'write_file', title: 'Write secret' },
+        options: [{ optionId: 'allow_once', name: 'Allow', kind: 'allow_once' }],
+      },
+      respond: (v: unknown) => {
+        permResp = v;
+      },
+      reject: () => {},
+    });
+    assert.deepEqual(permResp, { outcome: { outcome: 'cancelled' } });
+    assert.ok(!wsMsgs.some((m) => m.type === 'permission_requested'));
+
+    // 3. ACP elicitation/create MUST also be cancelled immediately without broadcasting
+    let elicitResp: unknown = null;
+    acpEmitter.emit('serverRequest', {
+      id: 92,
+      method: 'elicitation/create',
+      params: { sessionId: 'sess-r0802', message: 'Confirm?' },
+      respond: (v: unknown) => {
+        elicitResp = v;
+      },
+      reject: () => {},
+    });
+    assert.deepEqual(elicitResp, { action: 'cancel' });
+    assert.ok(!wsMsgs.some((m) => m.type === 'elicitation_requested'));
+
+    // 4. cancelTurn MUST still succeed after revocation so users can safely stop the in-flight turn
+    await mgr.cancelTurn('sess-r0802');
+    assert.deepEqual(cancelCalls, ['sess-r0802']);
+    (resolvePrompt as (() => void) | null)?.();
+    await started.completion;
+
+    // R08-03a + R09-01: Corrupted epoch file rotates signing key AND advances sessionEpoch high-water mark
+    // so a subsequent logout + second restart can NEVER wrap back to epoch=2 and revive previously revoked cookies!
+    const token = 'r0803-super-secret-token-1234';
+    const epochFile = path.join(tmpDir, '.agy-webui.epoch');
+    const auth1 = new AuthService(token, 'loopback', { epochFile });
+    const oldEpoch1Cookie = auth1.createSessionCookieValue();
+    assert.equal(auth1.verifySessionCookieValue(oldEpoch1Cookie), true);
+    assert.equal(auth1.revokeAllSessions().persisted, true); // epoch -> 2
+    const oldEpoch2Cookie = auth1.createSessionCookieValue();
+    assert.equal(auth1.verifySessionCookieValue(oldEpoch2Cookie), true);
+    assert.equal(auth1.revokeAllSessions().persisted, true); // epoch -> 3 (revokes epoch=2 cookie)
+    assert.equal(auth1.verifySessionCookieValue(oldEpoch2Cookie), false);
+
+    // Corrupt epoch file and restart #1
+    await fs.writeFile(epochFile, 'not-a-valid-epoch!!!\n', 'utf8');
+    const auth2 = new AuthService(token, 'loopback', { epochFile });
+    assert.equal(auth2.verifySessionCookieValue(oldEpoch1Cookie), false);
+    assert.equal(auth2.verifySessionCookieValue(oldEpoch2Cookie), false);
+    const freshCookie = auth2.createSessionCookieValue();
+    assert.equal(auth2.verifySessionCookieValue(freshCookie), true);
+
+    // Perform a normal logout on restart #1 (writes recovered high-water epoch to disk), then restart #2
+    assert.equal(auth2.revokeAllSessions().persisted, true);
+    const auth2AfterSecondRestart = new AuthService(token, 'loopback', { epochFile });
+    assert.equal(auth2AfterSecondRestart.verifySessionCookieValue(oldEpoch1Cookie), false);
+    assert.equal(auth2AfterSecondRestart.verifySessionCookieValue(oldEpoch2Cookie), false);
+    assert.equal(auth2AfterSecondRestart.verifySessionCookieValue(freshCookie), false);
+    const postRecoveryCookie = auth2AfterSecondRestart.createSessionCookieValue();
+    assert.equal(auth2AfterSecondRestart.verifySessionCookieValue(postRecoveryCookie), true);
+
+    // R08-03b: Unwritable epochFile (directory path) returns persisted: false, rotates in-process key, and /api/auth/logout returns 500
+    const badEpochDir = path.join(tmpDir, 'epoch-is-a-dir');
+    await fs.mkdir(badEpochDir, { recursive: true });
+    const auth3 = new AuthService(token, 'loopback', { epochFile: badEpochDir });
+    const cookie3 = auth3.createSessionCookieValue();
+    assert.equal(auth3.verifySessionCookieValue(cookie3), true);
+
+    let wsDisconnected = 0;
+    const app = express();
+    app.use(express.json());
+    app.use(
+      '/api',
+      createApiRouter({
+        config: { projectRoot: tmpDir, trustProxy: 'loopback' } as unknown as ServerConfig,
+        auth: auth3,
+        acp: fakeAcp as unknown as AcpClient,
+        cli: {} as unknown as CliBridge,
+        workspaces: wsService,
+        sessions: mgr,
+        disconnectAllSockets: () => {
+          wsDisconnected += 1;
+        },
+      })
+    );
+    const srv = http.createServer(app);
+    await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', () => resolve()));
+    try {
+      const { port } = srv.address() as { port: number };
+      const res = await fetch(`http://127.0.0.1:${port}/api/auth/logout`, {
+        method: 'POST',
+        headers: { Cookie: `agy_webui_session=${cookie3}` },
+      });
+      assert.equal(res.status, 500);
+      const body = (await res.json()) as { ok?: boolean; persisted?: boolean; error?: string };
+      assert.equal(body.persisted, false);
+      assert.match(body.error || '', /持久化/);
+      assert.equal(wsDisconnected, 1);
+      // In-process signing key rotated immediately even when disk persistence failed
+      assert.equal(auth3.verifySessionCookieValue(cookie3), false);
+    } finally {
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+    }
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('R08-04 & R08-11: UpdateService probes candidate via real Node --self-check, preserves backup until listen cleanup, and aborts CLI update when ACP fails to exit', async () => {
+  const execFileAsync = promisify(execFile);
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-webui-r0804-'));
+  try {
+    await fs.mkdir(path.join(tmpDir, 'dist', 'client'), { recursive: true });
+    await fs.mkdir(path.join(tmpDir, 'dist', 'server', 'server'), { recursive: true });
+    await fs.writeFile(path.join(tmpDir, 'package.json'), JSON.stringify({ name: 'agy-webui', version: '0.1.0' }), 'utf8');
+    await fs.writeFile(path.join(tmpDir, 'package-lock.json'), '{"rev":1}', 'utf8');
+    await fs.writeFile(path.join(tmpDir, 'dist', 'client', 'index.html'), '<html>old</html>', 'utf8');
+    await fs.writeFile(path.join(tmpDir, 'dist', 'server', 'server', 'index.js'), 'export const v = 1;\n', 'utf8');
+
+    let injectBrokenImport = true;
+    let mergeCalls = 0;
+    const realNodeProbeRunner: CommandRunner = async (command, args, options) => {
+      if (command === process.execPath && (args[0] === '--check' || args.includes('--self-check'))) {
+        // Execute REAL Node for both `--check` and `--self-check`!
+        const { stdout, stderr } = await execFileAsync(command, args, {
+          cwd: options.cwd,
+          env: options.env,
+          timeout: options.timeoutMs,
+          windowsHide: true,
+        });
+        return { stdout, stderr };
+      }
+      if (command === 'git') {
+        const sub = args[0];
+        if (sub === 'rev-parse' && args[1] === '--is-inside-work-tree') return { stdout: 'true\n', stderr: '' };
+        if (sub === 'rev-parse' && args[1] === '--abbrev-ref' && args[2] === 'HEAD') return { stdout: 'main\n', stderr: '' };
+        if (sub === 'rev-parse' && args[1] === 'HEAD') return { stdout: '1111111222233334444555566667777888899990\n', stderr: '' };
+        if (sub === 'rev-parse' && args[1] === 'origin/main') return { stdout: '2222222333344445555666677778888999900001\n', stderr: '' };
+        if (sub === 'rev-parse' && args[1] === '--short') return { stdout: '2222222\n', stderr: '' };
+        if (sub === 'rev-parse' && args.includes('@{u}')) return { stdout: 'origin/main\n', stderr: '' };
+        if (sub === 'status') return { stdout: '', stderr: '' };
+        if (sub === 'fetch') return { stdout: '', stderr: '' };
+        if (sub === 'rev-list') return { stdout: '0\t1\n', stderr: '' };
+        if (sub === 'merge') {
+          mergeCalls += 1;
+          await fs.writeFile(path.join(tmpDir, 'package.json'), JSON.stringify({ name: 'agy-webui', version: '0.2.0' }), 'utf8');
+          return { stdout: 'Fast-forward\n', stderr: '' };
+        }
+        if (sub === 'worktree' && args[1] === 'add') {
+          await fs.mkdir(args[3], { recursive: true });
+          await fs.writeFile(path.join(args[3], 'package.json'), JSON.stringify({ name: 'agy-webui', version: '0.2.0', type: 'module' }), 'utf8');
+          await fs.writeFile(path.join(args[3], 'package-lock.json'), '{"rev":1}', 'utf8');
+          return { stdout: '', stderr: '' };
+        }
+        if (sub === 'worktree' && args[1] === 'remove') {
+          await fs.rm(args[3], { recursive: true, force: true });
+          return { stdout: '', stderr: '' };
+        }
+      }
+      if (args.includes('build')) {
+        const cwdDir = options.cwd || tmpDir;
+        await fs.mkdir(path.join(cwdDir, 'dist', 'client'), { recursive: true });
+        await fs.mkdir(path.join(cwdDir, 'dist', 'server', 'server'), { recursive: true });
+        await fs.writeFile(path.join(cwdDir, 'dist', 'client', 'index.html'), '<html>new</html>', 'utf8');
+        // Syntactically valid JS that passes `node --check`, but fails runtime ESM import during `--self-check`!
+        const entryCode = injectBrokenImport
+          ? "import './missing-runtime-dep.js';\nconsole.log('AGY_SELF_CHECK_OK 0.2.0');\n"
+          : "if (process.argv.includes('--self-check')) { console.log('AGY_SELF_CHECK_OK 0.2.0'); process.exit(0); }\n";
+        await fs.writeFile(path.join(cwdDir, 'dist', 'server', 'server', 'index.js'), entryCode, 'utf8');
+        return { stdout: 'built\n', stderr: '' };
+      }
+      return { stdout: '', stderr: '' };
+    };
+
+    let restartCalled = 0;
+    let agyUpdateCalled = 0;
+    let cliMaintBlocked = false;
+    const cliMaintTransitions: boolean[] = [];
+    let waitForIdleCalls = 0;
+    const upd = new UpdateService(
+      {
+        host: '127.0.0.1',
+        port: 3080,
+        agyBin: 'agy',
+        agySettingsPath: '/nonexistent',
+        projectRoot: tmpDir,
+        childEnv: process.env,
+        enableSelfUpdate: true,
+        selfUpdateRestartMode: 'exit',
+        processPerSession: false,
+      } as unknown as ServerConfig,
+      {
+        getStatus: () => ({ connected: true, serverName: 'ACP', version: '1.5.21', stderrTail: [] }),
+        async stopForMaintenance() {
+          throw new Error('Failed to confirm old agy acp process (pid=99999) exited');
+        },
+        async resumeAfterMaintenance() {},
+      } as unknown as AcpClient,
+      {
+        async getVersion() {
+          return '1.5.21';
+        },
+        setMaintenanceBlocked(blocked: boolean) {
+          cliMaintBlocked = blocked;
+          cliMaintTransitions.push(blocked);
+        },
+        async waitForIdle() {
+          waitForIdleCalls += 1;
+          return true;
+        },
+        clearVersionCache() {},
+      } as unknown as CliBridge,
+      { hasAnyActiveWork: () => false } as unknown as SessionManager,
+      {
+        runCommand: async (cmd, args, opts) => {
+          if (args[0] === 'update') {
+            agyUpdateCalled += 1;
+          }
+          return realNodeProbeRunner(cmd, args, opts);
+        },
+        fetchRemote: async () => ({
+          status: 200,
+          body: JSON.stringify({
+            tag_name: '1.5.22',
+            html_url: 'https://github.com/google-antigravity/antigravity-cli/releases/tag/1.5.22',
+            body: 'new cli',
+          }),
+        }),
+        onRestart: () => {
+          restartCalled += 1;
+        },
+        restartDelayMs: 10,
+      }
+    );
+
+    // 1. Fault-injected missing runtime dependency: real `node --check` passes, real `--self-check` fails BEFORE swap!
+    await upd.startWebuiUpdate();
+    for (let i = 0; i < 80 && (upd.isUpdating() || upd.getUpdateStatus().state === 'running'); i++) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    const failedJob = upd.getUpdateStatus();
+    assert.equal(failedJob.state, 'failed');
+    assert.equal(failedJob.rolledBack, true);
+    assert.match(failedJob.error || '', /ERR_MODULE_NOT_FOUND|missing-runtime-dep/);
+    assert.equal(mergeCalls, 0);
+    assert.equal(restartCalled, 0);
+    assert.equal(await fs.readFile(path.join(tmpDir, 'dist', 'client', 'index.html'), 'utf8'), '<html>old</html>');
+    assert.equal(
+      await fs
+        .access(path.join(tmpDir, PENDING_UPDATE_MARKER_FILE))
+        .then(() => true)
+        .catch(() => false),
+      false
+    );
+
+    // 2. R08-11: CLI update aborts cleanly BEFORE running `agy update` if ACP fails to confirm exit!
+    await upd.startCliUpdate();
+    for (let i = 0; i < 60 && (upd.isUpdating() || upd.getUpdateStatus().state === 'running'); i++) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    const cliFailed = upd.getUpdateStatus();
+    assert.equal(cliFailed.state, 'failed');
+    assert.equal(agyUpdateCalled, 0);
+    assert.equal(waitForIdleCalls, 1);
+    assert.ok(cliMaintTransitions.length >= 2);
+    assert.equal(cliMaintTransitions[0], true);
+    assert.equal(cliMaintTransitions[cliMaintTransitions.length - 1], false);
+    assert.equal(cliMaintBlocked, false);
+    assert.equal(upd.isUpdating(), false);
+    assert.match(cliFailed.error || '', /pid=99999/);
+
+    // 3. Valid candidate passes real `--self-check` -> swaps AND retains backup + pending marker until listen cleanup!
+    injectBrokenImport = false;
+    await upd.startWebuiUpdate();
+    for (let i = 0; i < 80 && upd.getUpdateStatus().state === 'running'; i++) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    const okJob = upd.getUpdateStatus();
+    assert.equal(okJob.state, 'restarting', `Unexpected failure: ${okJob.error || okJob.output}`);
+    assert.equal(mergeCalls, 1);
+
+    const markerPath = path.join(tmpDir, PENDING_UPDATE_MARKER_FILE);
+    const marker = JSON.parse(await fs.readFile(markerPath, 'utf8')) as {
+      backupDirName: string;
+      prevHead: string;
+    };
+    assert.equal(marker.prevHead, '1111111222233334444555566667777888899990');
+    const bakDir = path.join(tmpDir, marker.backupDirName);
+    assert.equal(await fs.readFile(path.join(bakDir, 'dist', 'client', 'index.html'), 'utf8'), '<html>old</html>');
+
+    // Simulate new server binding HTTP listener -> cleans up backup and pending marker
+    const cleanRes = cleanupCompletedSelfUpdateBackups(tmpDir);
+    assert.equal(cleanRes.cleaned, true);
+    assert.equal(cleanRes.backupDirName, marker.backupDirName);
+    assert.equal(
+      await fs
+        .access(bakDir)
+        .then(() => true)
+        .catch(() => false),
+      false
+    );
+    assert.equal(
+      await fs
+        .access(markerPath)
+        .then(() => true)
+        .catch(() => false),
+      false
+    );
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('R08-05, R08-06, R08-07 & R08-08: Long-running prompt idempotency, draft createSession idempotency, bootId stateVersion tracking, and cold-load barrier', async () => {
+  const { EventEmitter } = await import('node:events');
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-webui-r0805-'));
+  const origDateNow = Date.now;
+  let clockOffsetMs = 0;
+
+  try {
+    Date.now = () => origDateNow() + clockOffsetMs;
+
+    const acpEmitter = new EventEmitter();
+    let newCalls = 0;
+    let loadCalls = 0;
+    let promptCalls = 0;
+    let resolveColdLoad: (() => void) | null = null;
+    let resolveLongPrompt: (() => void) | null = null;
+    const callOrder: string[] = [];
+
+    const fakeAcp = Object.assign(acpEmitter, {
+      async request(method: string, params: Record<string, unknown>) {
+        callOrder.push(method);
+        if (method === 'session/list') {
+          return { sessions: [{ sessionId: 'sess-cold', cwd: tmpDir, title: 'Cold History' }] };
+        }
+        if (method === 'session/new') {
+          newCalls += 1;
+          return { sessionId: `sess-new-${newCalls}`, configOptions: [], modes: null };
+        }
+        if (method === 'session/load') {
+          loadCalls += 1;
+          if (params.sessionId === 'sess-cold') {
+            await new Promise<void>((r) => {
+              resolveColdLoad = r;
+            });
+          }
+          return { sessionId: params.sessionId, configOptions: [], modes: null };
+        }
+        if (method === 'session/prompt') {
+          promptCalls += 1;
+          if (params.sessionId === 'sess-new-1' && promptCalls === 1) {
+            await new Promise<void>((r) => {
+              resolveLongPrompt = r;
+            });
+          }
+          return {};
+        }
+        return {};
+      },
+      async notify() {},
+      getStatus: () => ({ connected: true, serverName: 'ACP', version: '1.5.22', stderrTail: [] }),
+    });
+
+    const fakeWorkspaces = {
+      listTrusted: () => [{ id: 'w1', name: 'w1', path: tmpDir, normalizedPath: normalizeWorkspacePath(tmpDir), exists: true, source: 'settings' }],
+      assertTrusted: () => ({ id: 'w1', name: 'w1', path: tmpDir, normalizedPath: normalizeWorkspacePath(tmpDir), exists: true, source: 'settings' }),
+    };
+
+    const mgr = new SessionManager(fakeAcp as unknown as AcpClient, fakeWorkspaces as unknown as WorkspaceService, {
+      initialMetaWaitMs: 0,
+    });
+
+    // R08-06: Draft createSession idempotency (concurrent + post-completion retry only calls session/new ONCE)
+    const [c1, c2] = await Promise.all([
+      mgr.createSession(tmpDir, undefined, 'draft_req_0001'),
+      mgr.createSession(tmpDir, undefined, 'draft_req_0001'),
+    ]);
+    const c3 = await mgr.createSession(tmpDir, undefined, 'draft_req_0001');
+    assert.equal(newCalls, 1);
+    assert.equal(c1.sessionId, 'sess-new-1');
+    assert.equal(c2.sessionId, 'sess-new-1');
+    assert.equal(c3.sessionId, 'sess-new-1');
+
+    // R08-05: Long-running active prompt stays protected past 15-min window until turn completes
+    const p1 = await mgr.acceptAndStartPrompt('sess-new-1', 'long task', [], [], tmpDir, undefined, 'long_turn_0001');
+    clockOffsetMs += 20 * 60 * 1000; // +20 min while turn is STILL running
+    const p2 = await mgr.acceptAndStartPrompt('sess-new-1', 'long task', [], [], tmpDir, undefined, 'long_turn_0001');
+    assert.equal(promptCalls, 1);
+    assert.equal(p2.message.id, p1.message.id);
+
+    (resolveLongPrompt as (() => void) | null)?.();
+    await p1.completion;
+
+    // Still deduplicated within 15 min AFTER completion, then expires cleanly after 16 min
+    clockOffsetMs += 10 * 60 * 1000;
+    const p3 = await mgr.acceptAndStartPrompt('sess-new-1', 'long task', [], [], tmpDir, undefined, 'long_turn_0001');
+    assert.equal(promptCalls, 1);
+    assert.equal(p3.message.id, p1.message.id);
+
+    clockOffsetMs += 16 * 60 * 1000;
+    const p4 = await mgr.acceptAndStartPrompt('sess-new-1', 'long task', [], [], tmpDir, undefined, 'long_turn_0001');
+    await p4.completion;
+    assert.equal(promptCalls, 2);
+    assert.notEqual(p4.message.id, p1.message.id);
+
+    // R08-08: Cold session load barrier prevents duplicate session/load when prompt & subscribe arrive mid-replay
+    callOrder.length = 0;
+    const coldLoadPromise = mgr.loadOrGetSession('sess-cold', tmpDir);
+    // Wait until session/load is actually in-flight
+    for (let i = 0; i < 40 && !resolveColdLoad; i++) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    assert.ok(resolveColdLoad, 'cold session/load should be pending');
+
+    const subMsgs: Array<Record<string, unknown>> = [];
+    const subWs = Object.assign(new EventEmitter(), {
+      OPEN: 1,
+      readyState: 1,
+      send(raw: string) {
+        subMsgs.push(JSON.parse(raw) as Record<string, unknown>);
+      },
+    }) as unknown as WebSocket;
+    mgr.registerSocket(subWs);
+
+    const subPromise = mgr.subscribe(subWs, 'sess-cold', false);
+    const promptDuringLoadPromise = mgr.acceptAndStartPrompt('sess-cold', 'after replay', [], [], tmpDir);
+
+    // Release the single in-flight session/load
+    (resolveColdLoad as (() => void))();
+    await coldLoadPromise;
+    await subPromise;
+    const promptAck = await promptDuringLoadPromise;
+    await promptAck.completion;
+
+    assert.equal(loadCalls, 1);
+    assert.deepEqual(
+      callOrder.filter((m) => m === 'session/load' || m === 'session/prompt'),
+      ['session/load', 'session/prompt']
+    );
+    assert.ok(subMsgs.some((m) => m.type === 'session_snapshot'));
+
+    // R08-07: bootId-scoped stateVersion tracker ignores stale same-boot reloaded ACKs but resets on server restart
+    const tracker = new SessionStateVersionTracker();
+    tracker.syncBootId('boot-1');
+    assert.equal(tracker.shouldApplyDelta('sess-1', 2), true);
+    // Late/retried reloaded ACK with older version in SAME bootId must NOT regress running state
+    assert.equal(tracker.shouldApplyPromptAck('sess-1', 1, 'boot-1'), false);
+    assert.equal(tracker.getVersion('sess-1'), 2);
+    // Server restarted with NEW bootId -> generation resets cleanly so version 1 applies
+    assert.equal(tracker.shouldApplyPromptAck('sess-1', 1, 'boot-2'), true);
+    assert.equal(tracker.getVersion('sess-1'), 1);
+  } finally {
+    Date.now = origDateNow;
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('R08-09 & R08-10: AttachmentStore pins active turn disk-path files with 507 budget guard; CliBridge cold/warm Credits share 15s error backoff', async () => {
+  const { EventEmitter } = await import('node:events');
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-webui-r0809-'));
+  const origDateNow = Date.now;
+  let clockOffsetMs = 0;
+
+  try {
+    Date.now = () => origDateNow() + clockOffsetMs;
+
+    // R08-09: Pin disk-path attachments during active turn & enforce 507 when pinned budget is full
+    const store = new AttachmentStore(path.join(tmpDir, 'uploads'), { maxItems: 3, maxBytes: 1000 });
+    const pinnedAtt = await store.saveBuffer(Buffer.alloc(300, 0x00), 'archive.bin', 'application/octet-stream');
+
+    const acpEmitter = new EventEmitter();
+    let resolveTurn: (() => void) | null = null;
+    const fakeAcp = Object.assign(acpEmitter, {
+      async request(method: string) {
+        if (method === 'session/new') return { sessionId: 'sess-pin', configOptions: [], modes: null };
+        if (method === 'session/prompt') {
+          await new Promise<void>((r) => {
+            resolveTurn = r;
+          });
+          return {};
+        }
+        return {};
+      },
+      async notify() {},
+      getStatus: () => ({ connected: true, serverName: 'ACP', version: '1.5.22', stderrTail: [] }),
+    });
+    const fakeWorkspaces = {
+      listTrusted: () => [{ id: 'w1', name: 'w1', path: tmpDir, normalizedPath: normalizeWorkspacePath(tmpDir), exists: true, source: 'settings' }],
+      assertTrusted: () => ({ id: 'w1', name: 'w1', path: tmpDir, normalizedPath: normalizeWorkspacePath(tmpDir), exists: true, source: 'settings' }),
+    };
+
+    const mgr = new SessionManager(fakeAcp as unknown as AcpClient, fakeWorkspaces as unknown as WorkspaceService, {
+      initialMetaWaitMs: 0,
+      attachments: store,
+    });
+    await mgr.createSession(tmpDir);
+
+    const turn = await mgr.acceptAndStartPrompt('sess-pin', 'analyze binary', [], [pinnedAtt.attachmentId], tmpDir);
+    assert.equal(store.isPinned(pinnedAtt.attachmentId), true);
+
+    // Flood store with 5 additional unpinned 300B files (exceeds both maxItems=3 and maxBytes=1000)
+    for (let i = 0; i < 5; i++) {
+      await store.saveBuffer(Buffer.alloc(300, i + 1), `flood-${i}.bin`, 'application/octet-stream');
+    }
+    // Pinned attachment MUST survive LRU eviction and remain readable on disk!
+    assert.ok(store.get(pinnedAtt.attachmentId));
+    assert.equal((await store.readBuffer(pinnedAtt.attachmentId))?.length, 300);
+
+    // Uploading 800B while 300B is pinned (300 + 800 > 1000) MUST fail with HTTP 507 before writing!
+    await assert.rejects(
+      () => store.saveBuffer(Buffer.alloc(800, 0xaa), 'too-large-for-remaining.bin', 'application/octet-stream'),
+      (err: unknown) => err instanceof AttachmentError && err.statusCode === 507
+    );
+
+    // Finish turn -> attachment unpinned -> 800B upload now succeeds!
+    (resolveTurn as (() => void) | null)?.();
+    await turn.completion;
+    assert.equal(store.isPinned(pinnedAtt.attachmentId), false);
+    const afterRelease = await store.saveBuffer(Buffer.alloc(800, 0xbb), 'now-fits.bin', 'application/octet-stream');
+    assert.equal(afterRelease.size, 800);
+    store.dispose();
+
+    // R08-10: Cold cache /usage success + /credits failure uses 15s error backoff (NOT 5-min normal TTL)
+    const cli = new CliBridge({
+      agyBin: 'agy',
+      agySettingsPath: '/nonexistent',
+      quotaCacheTtlMs: 300_000,
+      childEnv: process.env,
+    } as unknown as ServerConfig);
+
+    let usageCalls = 0;
+    let creditsCalls = 0;
+    (
+      cli as unknown as {
+        runInfoCommand: (cmd: string, force?: boolean) => Promise<{ command: string; status: string; response: string; data?: unknown; error?: string }>;
+      }
+    ).runInfoCommand = async (cmd: string) => {
+      if (cmd === 'usage') {
+        usageCalls += 1;
+        return {
+          command: 'usage',
+          status: 'SUCCESS',
+          response: 'ok',
+          data: {
+            groups: [{ name: 'Gemini', buckets: [{ id: 'gemini-5h', name: 'Gemini 5H', window: '5h', remaining_fraction: 0.9, reset_time: '' }] }],
+          },
+        };
+      }
+      if (cmd === 'credits') {
+        creditsCalls += 1;
+        if (creditsCalls === 1) {
+          return { command: 'credits', status: 'ERROR', response: '', error: 'temporary credits 503' };
+        }
+        return { command: 'credits', status: 'SUCCESS', response: 'ok', data: { remaining_credits: 420 } };
+      }
+      return { command: cmd, status: 'ERROR', response: '', error: 'unexpected' };
+    };
+
+    // Cold fetch: /usage succeeds, /credits fails transiently -> surfaces creditsError and backs off 15s
+    const u1 = await cli.getUsage(false, true);
+    assert.equal(usageCalls, 1);
+    assert.equal(creditsCalls, 1);
+    assert.equal(u1.credits, undefined);
+    assert.match(u1.creditsError || '', /temporary credits 503/);
+
+    // Within 15s error backoff -> does NOT hammer /credits
+    clockOffsetMs += 5_000;
+    const u2 = await cli.getUsage(true, true);
+    assert.equal(creditsCalls, 1);
+    assert.equal(u2.credits, undefined);
+    assert.match(u2.creditsError || '', /temporary credits 503/);
+
+    // After 16s -> error backoff expired -> retries /credits and recovers balance + clears creditsError!
+    clockOffsetMs += 11_000;
+    const u3 = await cli.getUsage(true, true);
+    assert.equal(usageCalls, 1); // /usage still within 60s cooldown
+    assert.equal(creditsCalls, 2);
+    assert.equal(u3.credits?.remaining, 420);
+    assert.equal(u3.creditsError, undefined);
+  } finally {
+    Date.now = origDateNow;
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('R09-02: AcpClient.stopForMaintenance awaits escalated tree kill and throws when child exit cannot be confirmed', async () => {
+  const { EventEmitter } = await import('node:events');
+
+  const makeStubChild = (pid: number, onKill: (callIdx: number, signal?: string) => void) => {
+    const emitter = new EventEmitter();
+    let killCount = 0;
+    const child = Object.assign(emitter, {
+      pid,
+      exitCode: null as number | null,
+      signalCode: null as NodeJS.Signals | null,
+      stdout: new EventEmitter(),
+      stderr: new EventEmitter(),
+      stdin: new EventEmitter(),
+      kill(signal?: string) {
+        killCount += 1;
+        onKill(killCount, signal);
+        return true;
+      },
+    });
+    return child;
+  };
+
+  // Case 1: Stubborn child never exits and PID stays alive -> awaits forceKillTree, escalates kill, and throws!
+  const client1 = new AcpClient({ agyBin: 'agy', processPerSession: false });
+  const events1: string[] = [];
+  const stubbornChild = makeStubChild(424242, (idx) => {
+    events1.push(`kill:${idx}`);
+  });
+  (client1 as unknown as { proc: unknown; connected: boolean }).proc = stubbornChild;
+  (client1 as unknown as { connected: boolean }).connected = true;
+
+  let pidChecked: number | null = null;
+  await assert.rejects(
+    () =>
+      client1.stopForMaintenance({
+        graceTimeoutMs: 25,
+        forceKillTimeoutMs: 40,
+        forceKillTree: async (pid) => {
+          events1.push(`taskkill-start:${pid}`);
+          await new Promise((r) => setTimeout(r, 20));
+          events1.push(`taskkill-done:${pid}`);
+        },
+        isPidAlive: (pid) => {
+          pidChecked = pid;
+          return true;
+        },
+      }),
+    /无法确认旧 agy acp 进程已完全退出/
+  );
+  assert.equal(pidChecked, 424242);
+  if (process.platform === 'win32') {
+    assert.deepEqual(events1, ['kill:1', 'taskkill-start:424242', 'taskkill-done:424242', 'kill:2']);
+  } else {
+    assert.deepEqual(events1, ['kill:1', 'kill:2']);
+  }
+
+  // Case 2: Child ignores graceful kill but exits during escalated kill -> resolves cleanly!
+  const client2 = new AcpClient({ agyBin: 'agy', processPerSession: false });
+  const events2: string[] = [];
+  const slowChild = makeStubChild(424243, (idx) => {
+    events2.push(`kill:${idx}`);
+    if (idx === 2) {
+      slowChild.exitCode = 1;
+      slowChild.emit('exit', 1, null);
+    }
+  });
+  (client2 as unknown as { proc: unknown; connected: boolean }).proc = slowChild;
+  (client2 as unknown as { connected: boolean }).connected = true;
+
+  await client2.stopForMaintenance({
+    graceTimeoutMs: 25,
+    forceKillTimeoutMs: 80,
+    forceKillTree: async (pid) => {
+      events2.push(`taskkill:${pid}`);
+    },
+    isPidAlive: () => false,
+  });
+  if (process.platform === 'win32') {
+    assert.deepEqual(events2, ['kill:1', 'taskkill:424243', 'kill:2']);
+  } else {
+    assert.deepEqual(events2, ['kill:1', 'kill:2']);
   }
 });

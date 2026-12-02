@@ -164,6 +164,58 @@ export class WorkspaceService {
     const realWsPath = await fs.realpath(ws.path).catch(() => ws.path);
     const maxLen = 180_000;
 
+    let singleTarget: { relPosix: string; targetIsDirectory: boolean } | null = null;
+    if (filePath && filePath.trim()) {
+      const cleaned = filePath.trim();
+      const absTarget = path.resolve(ws.path, cleaned);
+      const rel = path.relative(ws.path, absTarget);
+      if (isRelativePathOutsideRoot(rel)) {
+        throw new WorkspaceError('File path escapes workspace boundary', 403);
+      }
+      const relPosix = rel.replace(/\\/g, '/');
+
+      let targetIsDirectory = relPosix === '' || relPosix === '.';
+      if (!targetIsDirectory) {
+        if (isSensitiveFilePath(absTarget)) {
+          throw new WorkspaceError(`出于安全保护，禁止查看敏感文件差异：${path.basename(absTarget)}`, 403);
+        }
+        try {
+          const realTarget = await fs.realpath(absTarget);
+          if (isSensitiveFilePath(realTarget)) {
+            throw new WorkspaceError(`出于安全保护，禁止查看敏感文件差异：${path.basename(realTarget)}`, 403);
+          }
+          const relReal = path.relative(realWsPath, realTarget);
+          if (isRelativePathOutsideRoot(relReal)) {
+            throw new WorkspaceError('File path escapes workspace boundary', 403);
+          }
+          const st = await fs.stat(realTarget);
+          if (st.isDirectory()) {
+            targetIsDirectory = true;
+          }
+        } catch (err) {
+          if (err instanceof WorkspaceError) throw err;
+          // Deleted working-tree file or deleted directory; check enumerated entries below
+        }
+      }
+      singleTarget = { relPosix, targetIsDirectory };
+    }
+
+    // Confirm workspace is inside a Git repository before running repo-wide diff enumeration
+    try {
+      const { stdout } = await execFileAsync(
+        'git',
+        ['-C', ws.path, 'rev-parse', '--is-inside-work-tree'],
+        { timeout: 5_000, maxBuffer: 64 * 1024, windowsHide: true, encoding: 'utf8' }
+      );
+      if (stdout.trim() !== 'true') {
+        return { diff: '', stagedDiff: '' };
+      }
+    } catch {
+      return { diff: '', stagedDiff: '' };
+    }
+
+    const repoPrefix = await this.getGitRepoPrefix(ws.path);
+
     const runLiteralDiffForPaths = async (staged: boolean, safeRelPaths: string[]): Promise<string> => {
       if (safeRelPaths.length === 0) return '';
       const chunks: string[] = [];
@@ -174,121 +226,162 @@ export class WorkspaceService {
         const args = ['-c', 'core.quotepath=false', '-C', ws.path, 'diff', '--no-color', '--relative'];
         if (staged) args.push('--cached');
         args.push('--', ...batch.map((p) => `:(literal)${p.replace(/\\/g, '/')}`));
-        try {
-          const { stdout } = await execFileAsync('git', args, {
-            timeout: 10_000,
-            maxBuffer: 2 * 1024 * 1024,
-            windowsHide: true,
-            encoding: 'utf8',
-          });
-          if (!stdout) continue;
-          if (totalLen + stdout.length > maxLen) {
-            const remain = Math.max(0, maxLen - totalLen);
-            chunks.push(`${stdout.slice(0, remain)}\n\n... [diff truncated at ${maxLen} chars]`);
-            return chunks.join('');
-          }
-          chunks.push(stdout);
-          totalLen += stdout.length;
-        } catch {
-          // Non-fatal on unreadable/uninitialized repo
-        }
-      }
-      return chunks.join('');
-    };
-
-    const listChangedEntries = async (staged: boolean, literalSpec?: string): Promise<Array<{ status: string; paths: string[] }>> => {
-      const args = ['-c', 'core.quotepath=false', '-C', ws.path, 'diff', '--name-status', '-z', '--relative'];
-      if (staged) args.push('--cached');
-      args.push('--', literalSpec ?? '.');
-      try {
         const { stdout } = await execFileAsync('git', args, {
-          timeout: 8_000,
+          timeout: 10_000,
           maxBuffer: 2 * 1024 * 1024,
           windowsHide: true,
           encoding: 'utf8',
         });
-        return parseGitDiffNameStatusZ(stdout);
-      } catch {
-        return [];
+        if (!stdout) continue;
+        if (totalLen + stdout.length > maxLen) {
+          const remain = Math.max(0, maxLen - totalLen);
+          chunks.push(`${stdout.slice(0, remain)}\n\n... [diff truncated at ${maxLen} chars]`);
+          return chunks.join('');
+        }
+        chunks.push(stdout);
+        totalLen += stdout.length;
       }
+      return chunks.join('');
     };
 
-    if (filePath && filePath.trim()) {
-      const cleaned = filePath.trim();
-      const absTarget = path.resolve(ws.path, cleaned);
-      const rel = path.relative(ws.path, absTarget);
-      if (!rel || isRelativePathOutsideRoot(rel)) {
-        throw new WorkspaceError('File path escapes workspace boundary', 403);
-      }
-      if (isSensitiveFilePath(absTarget)) {
-        throw new WorkspaceError(`出于安全保护，禁止查看敏感文件差异：${path.basename(absTarget)}`, 403);
-      }
+    interface EvaluatedDiffEntry {
+      safe: boolean;
+      wsPaths: string[];
+      unsafeReason?: 'sensitive' | 'outside';
+      unsafeReasonPath?: string;
+    }
+
+    // Enumerate repo-wide changes (WITHOUT `--relative` or pathspec narrowing) so cross-subdirectory
+    // rename/copy sources (e.g. `git mv ../secret.env sub/safe.txt`) are ALWAYS inspected before diffing.
+    // Fail closed on timeout, maxBuffer overflow, or git error (R08-01).
+    const enumerateWorkspaceEntries = async (staged: boolean): Promise<EvaluatedDiffEntry[]> => {
+      const args = ['-c', 'core.quotepath=false', '-C', ws.path, 'diff', '--name-status', '-z'];
+      if (staged) args.push('--cached');
+      let stdout: string;
       try {
-        const realTarget = await fs.realpath(absTarget);
-        if (isSensitiveFilePath(realTarget)) {
-          throw new WorkspaceError(`出于安全保护，禁止查看敏感文件差异：${path.basename(realTarget)}`, 403);
-        }
-        const relReal = path.relative(realWsPath, realTarget);
-        if (!relReal || isRelativePathOutsideRoot(relReal)) {
-          throw new WorkspaceError('File path escapes workspace boundary', 403);
-        }
+        const res = await execFileAsync('git', args, {
+          timeout: 8_000,
+          maxBuffer: 4 * 1024 * 1024,
+          windowsHide: true,
+          encoding: 'utf8',
+        });
+        stdout = res.stdout;
       } catch (err) {
-        if (err instanceof WorkspaceError) throw err;
-        // File may have been deleted from working tree (valid for `git diff`); lexical check already ran
+        const reason = err instanceof Error ? err.message : String(err);
+        throw new WorkspaceError(`读取 Git 变更列表失败（已拒绝输出未校验差异）：${reason}`, 500);
       }
 
-      const relPosix = rel.replace(/\\/g, '/');
-      // Inspect full workspace changed entries (without narrowing pathspec) so Git rename/copy
-      // detection still exposes sensitive/out-of-scope source paths like `git mv .env renamed.txt`.
-      const [unstagedEntries, stagedEntries] = await Promise.all([
-        listChangedEntries(false),
-        listChangedEntries(true),
-      ]);
-      for (const entry of [...unstagedEntries, ...stagedEntries]) {
-        const involvesTarget = entry.paths.some((p) => p.replace(/\\/g, '/') === relPosix);
-        if (!involvesTarget) continue;
-        for (const p of entry.paths) {
-          if (!(await this.isSafeWorkspaceGitPath(ws.path, realWsPath, p))) {
-            throw new WorkspaceError(`出于安全保护，禁止查看敏感文件差异：${path.basename(p)}`, 403);
+      const rawEntries = parseGitDiffNameStatusZ(stdout);
+      const evaluated: EvaluatedDiffEntry[] = [];
+      for (const entry of rawEntries) {
+        if (entry.paths.length === 0) continue;
+        const mapped = entry.paths.map((repoRel) => ({
+          repoRel,
+          wsRel: stripGitRepoPrefix(repoRel, repoPrefix),
+        }));
+        const wsPaths = mapped
+          .map((m) => m.wsRel)
+          .filter((p): p is string => Boolean(p));
+        // Ignore changes completely outside this trusted subdirectory
+        if (wsPaths.length === 0) continue;
+
+        let safe = true;
+        let unsafeReason: 'sensitive' | 'outside' | undefined;
+        let unsafeReasonPath: string | undefined;
+        for (const m of mapped) {
+          if (!m.wsRel) {
+            // One side of a rename/copy came from outside the trusted workspace subdirectory
+            safe = false;
+            unsafeReason = isSensitiveFilePath(m.repoRel) ? 'sensitive' : 'outside';
+            unsafeReasonPath = m.repoRel;
+            break;
+          }
+          if (!(await this.isSafeWorkspaceGitPath(ws.path, realWsPath, m.wsRel))) {
+            safe = false;
+            unsafeReason = 'sensitive';
+            unsafeReasonPath = m.wsRel;
+            break;
           }
         }
+        evaluated.push({ safe, wsPaths, unsafeReason, unsafeReasonPath });
+      }
+      return evaluated;
+    };
+
+    const [unstagedEntries, stagedEntries] = await Promise.all([
+      enumerateWorkspaceEntries(false),
+      enumerateWorkspaceEntries(true),
+    ]);
+
+    if (singleTarget) {
+      const { relPosix, targetIsDirectory } = singleTarget;
+
+      const dirPrefix = targetIsDirectory && relPosix && relPosix !== '.' ? `${relPosix}/` : '';
+      const hasDescendantEntries =
+        !targetIsDirectory &&
+        [...unstagedEntries, ...stagedEntries].some((e) =>
+          e.wsPaths.some((p) => p.startsWith(`${relPosix}/`))
+        );
+
+      // Directory targets (existing or deleted) reuse the per-file safe enumeration instead of
+      // passing a directory pathspec directly to `git diff` (prevents matching sensitive children).
+      if (targetIsDirectory || hasDescendantEntries) {
+        const prefix = dirPrefix || (relPosix && relPosix !== '.' ? `${relPosix}/` : '');
+        const collectScopedSafe = (entries: EvaluatedDiffEntry[]): string[] => {
+          const safeSet = new Set<string>();
+          for (const entry of entries) {
+            if (!entry.safe) continue;
+            if (prefix && !entry.wsPaths.some((p) => p.startsWith(prefix))) continue;
+            for (const p of entry.wsPaths) {
+              if (!prefix || p.startsWith(prefix)) safeSet.add(p);
+            }
+          }
+          return Array.from(safeSet);
+        };
+        const [diff, stagedDiff] = await Promise.all([
+          runLiteralDiffForPaths(false, collectScopedSafe(unstagedEntries)),
+          runLiteralDiffForPaths(true, collectScopedSafe(stagedEntries)),
+        ]);
+        return { diff, stagedDiff };
       }
 
+      // Single-file target: bind strictly to exact enumerated entries on each side
+      const collectExactFilePaths = (entries: EvaluatedDiffEntry[]): string[] => {
+        const matched = entries.filter((e) => e.wsPaths.includes(relPosix));
+        for (const entry of matched) {
+          if (!entry.safe) {
+            const label = entry.unsafeReasonPath ? path.basename(entry.unsafeReasonPath) : path.basename(relPosix);
+            const reasonMsg =
+              entry.unsafeReason === 'outside'
+                ? `出于安全保护，禁止查看越界来源文件差异：${label}`
+                : `出于安全保护，禁止查看敏感文件差异：${label}`;
+            throw new WorkspaceError(reasonMsg, 403);
+          }
+        }
+        return matched.length > 0 ? [relPosix] : [];
+      };
+
+      const unstagedSingle = collectExactFilePaths(unstagedEntries);
+      const stagedSingle = collectExactFilePaths(stagedEntries);
       const [diff, stagedDiff] = await Promise.all([
-        runLiteralDiffForPaths(false, [relPosix]),
-        runLiteralDiffForPaths(true, [relPosix]),
+        runLiteralDiffForPaths(false, unstagedSingle),
+        runLiteralDiffForPaths(true, stagedSingle),
       ]);
       return { diff, stagedDiff };
     }
 
-    const collectSafePaths = async (staged: boolean): Promise<string[]> => {
-      const entries = await listChangedEntries(staged);
+    const collectAllSafe = (entries: EvaluatedDiffEntry[]): string[] => {
       const safeSet = new Set<string>();
       for (const entry of entries) {
-        if (entry.paths.length === 0) continue;
-        let allSafe = true;
-        for (const p of entry.paths) {
-          if (!(await this.isSafeWorkspaceGitPath(ws.path, realWsPath, p))) {
-            allSafe = false;
-            break;
-          }
-        }
-        if (allSafe) {
-          for (const p of entry.paths) {
-            safeSet.add(p.replace(/\\/g, '/'));
-          }
-        }
+        if (!entry.safe) continue;
+        for (const p of entry.wsPaths) safeSet.add(p);
       }
       return Array.from(safeSet);
     };
 
-    const [unstagedPaths, stagedPaths] = await Promise.all([
-      collectSafePaths(false),
-      collectSafePaths(true),
-    ]);
     const [diff, stagedDiff] = await Promise.all([
-      runLiteralDiffForPaths(false, unstagedPaths),
-      runLiteralDiffForPaths(true, stagedPaths),
+      runLiteralDiffForPaths(false, collectAllSafe(unstagedEntries)),
+      runLiteralDiffForPaths(true, collectAllSafe(stagedEntries)),
     ]);
     return { diff, stagedDiff };
   }

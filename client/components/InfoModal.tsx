@@ -827,6 +827,11 @@ export function InfoModal({
                   </span>
                 </div>
               )}
+              {usage?.creditsError && (
+                <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-2.5 text-xs text-amber-800 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-200">
+                  AI Credits 查询失败（15 秒后可自动重试）：{usage.creditsError}
+                </div>
+              )}
             </div>
           ) : tab === 'updates' ? (
             <div className="space-y-4">

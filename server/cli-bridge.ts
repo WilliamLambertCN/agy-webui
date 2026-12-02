@@ -45,6 +45,7 @@ export class CliBridge {
   private cachedUsage: { value: UsageSummary; expiresAt: number } | null = null;
   private cachedCredits: {
     value: { remaining: number; upgradeUri?: string } | undefined;
+    error?: string;
     fetchedAt: number;
     expiresAt: number;
     isError?: boolean;
@@ -52,7 +53,10 @@ export class CliBridge {
   private lastUsageAttemptAt = 0;
   private inFlightUsage: Promise<UsageSummary> | null = null;
   private inFlightUsageIncludesCredits = false;
-  private inFlightCredits: Promise<{ remaining: number; upgradeUri?: string } | undefined> | null = null;
+  private inFlightCredits: Promise<{
+    value: { remaining: number; upgradeUri?: string } | undefined;
+    error?: string;
+  }> | null = null;
   private readonly infoCache = new Map<string, { value: CliCommandResult; fetchedAt: number; expiresAt: number }>();
   private readonly inFlightInfo = new Map<string, Promise<CliCommandResult>>();
   private cachedModelOptions: AcpConfigOptionChoice[] | null = null;
@@ -499,19 +503,23 @@ export class CliBridge {
   /**
    * Fetches AI Credits independently of passive `/usage` refreshes using its own TTL and 60s
    * manual cooldown so passive turn-end quota refreshes never short-circuit explicit Credits queries (R01-13).
+   * Shared by both cold and warm cache paths so transient `/credits` failures always use 15s backoff
+   * instead of being cached for the full normal TTL as an empty balance (R08-10).
    */
-  private async ensureCredits(forceRefresh: boolean): Promise<{ remaining: number; upgradeUri?: string } | undefined> {
+  private async ensureCredits(
+    forceRefresh: boolean
+  ): Promise<{ value: { remaining: number; upgradeUri?: string } | undefined; error?: string }> {
     const now = Date.now();
     if (this.cachedCredits) {
       if (!forceRefresh && now < this.cachedCredits.expiresAt) {
-        return this.cachedCredits.value;
+        return { value: this.cachedCredits.value, error: this.cachedCredits.error };
       }
       if (this.cachedCredits.isError && now < this.cachedCredits.expiresAt) {
-        return this.cachedCredits.value;
+        return { value: this.cachedCredits.value, error: this.cachedCredits.error };
       }
       const ageMs = now - this.cachedCredits.fetchedAt;
       if (forceRefresh && !this.cachedCredits.isError && ageMs >= 0 && ageMs < QUOTA_MANUAL_COOLDOWN_MS) {
-        return this.cachedCredits.value;
+        return { value: this.cachedCredits.value, error: this.cachedCredits.error };
       }
     }
     if (this.inFlightCredits) return this.inFlightCredits;
@@ -524,31 +532,36 @@ export class CliBridge {
           // Cache even `undefined` for accounts without Credits so subsequent calls respect TTL & 60s cooldown (R14-04)
           this.cachedCredits = {
             value: parsed,
+            error: undefined,
             fetchedAt: ts,
             expiresAt: ts + this.config.quotaCacheTtlMs,
             isError: false,
           };
-          return parsed;
+          return { value: parsed };
         }
+        const errMsg = res.error || 'Failed to read /credits';
         const preserved = this.cachedCredits?.value;
         this.cachedCredits = {
           value: preserved,
+          error: errMsg,
           fetchedAt: ts,
           expiresAt: ts + 15_000,
           isError: true,
         };
-        return preserved;
+        return { value: preserved, error: errMsg };
       })
-      .catch(() => {
+      .catch((err) => {
         const ts = Date.now();
+        const errMsg = err instanceof Error ? err.message : String(err);
         const preserved = this.cachedCredits?.value;
         this.cachedCredits = {
           value: preserved,
+          error: errMsg,
           fetchedAt: ts,
           expiresAt: ts + 15_000,
           isError: true,
         };
-        return preserved;
+        return { value: preserved, error: errMsg };
       })
       .finally(() => {
         if (this.inFlightCredits === task) {
@@ -560,13 +573,33 @@ export class CliBridge {
     return task;
   }
 
-  private mergeCreditsIntoCache(summary: UsageSummary, credits: { remaining: number; upgradeUri?: string } | undefined): UsageSummary {
-    if (!credits) return summary;
-    const merged: UsageSummary = { ...summary, credits };
+  private mergeCreditsIntoCache(
+    summary: UsageSummary,
+    creditsResult: { value: { remaining: number; upgradeUri?: string } | undefined; error?: string }
+  ): UsageSummary {
+    const nextCredits = creditsResult.value ?? summary.credits;
+    const merged: UsageSummary = { ...summary };
+    if (nextCredits) {
+      merged.credits = nextCredits;
+    }
+    if (creditsResult.error) {
+      merged.creditsError = creditsResult.error;
+    } else {
+      delete merged.creditsError;
+    }
     if (this.cachedUsage && !this.cachedUsage.value.error) {
+      const updatedCached: UsageSummary = { ...this.cachedUsage.value };
+      if (nextCredits) {
+        updatedCached.credits = nextCredits;
+      }
+      if (creditsResult.error) {
+        updatedCached.creditsError = creditsResult.error;
+      } else {
+        delete updatedCached.creditsError;
+      }
       this.cachedUsage = {
         ...this.cachedUsage,
-        value: { ...this.cachedUsage.value, credits },
+        value: updatedCached,
       };
     }
     return merged;
@@ -586,8 +619,8 @@ export class CliBridge {
         if (!includeCredits) {
           return this.cachedUsage.value;
         }
-        const credits = await this.ensureCredits(forceRefresh);
-        return this.mergeCreditsIntoCache(this.cachedUsage.value, credits);
+        const creditsResult = await this.ensureCredits(forceRefresh);
+        return this.mergeCreditsIntoCache(this.cachedUsage.value, creditsResult);
       }
     }
 
@@ -595,18 +628,19 @@ export class CliBridge {
       if (!includeCredits || this.inFlightUsageIncludesCredits) {
         return this.inFlightUsage;
       }
-      const [baseSummary, credits] = await Promise.all([
+      const [baseSummary, creditsResult] = await Promise.all([
         this.inFlightUsage,
         this.ensureCredits(forceRefresh),
       ]);
-      return this.mergeCreditsIntoCache(baseSummary, credits);
+      return this.mergeCreditsIntoCache(baseSummary, creditsResult);
     }
 
     const prevValid = this.cachedUsage && !this.cachedUsage.value.error ? this.cachedUsage.value : null;
+    const prevCreditsEntry = this.cachedCredits;
     this.lastUsageAttemptAt = now;
     this.inFlightUsageIncludesCredits = includeCredits;
 
-    const task = this.fetchUsageAndCredits(includeCredits)
+    const task = this.fetchUsageAndCredits(includeCredits, forceRefresh)
       .then((summary) => {
         if (summary.error) {
           // Preserve last known valid quota buckets when a refresh fails, and use a short 15s negative cache
@@ -623,17 +657,41 @@ export class CliBridge {
           };
           return merged;
         }
-        if (includeCredits) {
+        // Real executions update `this.cachedCredits` inside `ensureCredits`; this fallback only handles
+        // test doubles that override `fetchUsageAndCredits` directly without calling `ensureCredits`.
+        if (
+          includeCredits &&
+          this.cachedCredits === prevCreditsEntry &&
+          (!prevCreditsEntry ||
+            summary.credits !== prevCreditsEntry.value ||
+            summary.creditsError !== prevCreditsEntry.error)
+        ) {
           const ts = Date.now();
+          const hasCreditsErr = Boolean(summary.creditsError);
           this.cachedCredits = {
             value: summary.credits,
+            error: summary.creditsError,
             fetchedAt: ts,
-            expiresAt: ts + this.config.quotaCacheTtlMs,
+            expiresAt: ts + (hasCreditsErr ? 15_000 : this.config.quotaCacheTtlMs),
+            isError: hasCreditsErr,
           };
         }
         const attachedCredits = summary.credits ?? this.cachedCredits?.value ?? prevValid?.credits;
-        const mergedSuccess: UsageSummary =
-          !summary.credits && attachedCredits ? { ...summary, credits: attachedCredits } : summary;
+        const activeCreditsError =
+          includeCredits
+            ? summary.creditsError ?? (this.cachedCredits?.isError ? this.cachedCredits.error : undefined)
+            : this.cachedCredits?.isError && Date.now() < this.cachedCredits.expiresAt
+              ? this.cachedCredits.error
+              : undefined;
+        const mergedSuccess: UsageSummary = { ...summary };
+        if (!mergedSuccess.credits && attachedCredits) {
+          mergedSuccess.credits = attachedCredits;
+        }
+        if (activeCreditsError) {
+          mergedSuccess.creditsError = activeCreditsError;
+        } else {
+          delete mergedSuccess.creditsError;
+        }
         this.cachedUsage = {
           value: mergedSuccess,
           expiresAt: Date.now() + this.config.quotaCacheTtlMs,
@@ -651,10 +709,10 @@ export class CliBridge {
     return task;
   }
 
-  private async fetchUsageAndCredits(includeCredits = true): Promise<UsageSummary> {
+  private async fetchUsageAndCredits(includeCredits = true, forceRefresh = false): Promise<UsageSummary> {
     const [usageRes, creditsRes] = await Promise.allSettled([
       this.runInfoCommand('usage', true, true),
-      includeCredits ? this.runInfoCommand('credits', true, true) : Promise.resolve(null),
+      includeCredits ? this.ensureCredits(forceRefresh) : Promise.resolve(null),
     ]);
 
     const fetchedAt = new Date().toISOString();
@@ -716,13 +774,12 @@ export class CliBridge {
       summary.error = errMsg;
     }
 
-    if (creditsRes.status === 'fulfilled' && creditsRes.value && creditsRes.value.status === 'SUCCESS') {
-      const cdata = creditsRes.value.data as { remaining_credits?: number; upgrade_uri?: string } | undefined;
-      if (cdata && typeof cdata.remaining_credits === 'number') {
-        summary.credits = {
-          remaining: cdata.remaining_credits,
-          upgradeUri: cdata.upgrade_uri,
-        };
+    if (creditsRes.status === 'fulfilled' && creditsRes.value) {
+      if (creditsRes.value.value) {
+        summary.credits = creditsRes.value.value;
+      }
+      if (creditsRes.value.error) {
+        summary.creditsError = creditsRes.value.error;
       }
     }
 

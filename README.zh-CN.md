@@ -75,7 +75,7 @@ flowchart LR
 - **实时流式与权限审批**：流式展示思考过程（可折叠）、Markdown/代码、工具调用与 Diff；触发 `ask` 规则时网页端实时弹出 **Allow / Reject** 审批卡片并支持提醒音/浏览器通知。
 - **完整指令支持**：
   - `/` 自动补全 ACP 原生指令（`/plan`、`/compact`、`/goal`、`/boost`、`/swarm` 及 Skills 等）与 WebUI 桥接指令（`/resume`、`/usage`、`/credits`、`/config`、`/permissions`、`/skills`、`/agents`、`/plugin`、`/hooks`、`/changelog`、`/update`、`/help`）；
-  - 点击侧边栏左上角版本号（或 `/update`）即可手动检查 WebUI 远端提交与官方 Antigravity CLI GitHub Releases 新版本及更新说明；仅当检测到新版本且由你确认点击后才执行更新（CLI 更新自动暂停/恢复 `agy acp` 释放文件锁；WebUI 一键自更新默认关闭，开启 `ENABLE_SELF_UPDATE=true` 后支持构建失败自动回滚与 `bootId` 重启就绪探活）；
+  - 点击侧边栏左上角版本号（或 `/update`）即可手动检查 WebUI 远端提交与官方 Antigravity CLI GitHub Releases 新版本及更新说明；仅当检测到新版本且由你确认点击后才执行更新（CLI 更新自动确认 `agy acp` 退出并排空只读 CLI 查询后才替换二进制；WebUI 一键自更新默认关闭，开启 `ENABLE_SELF_UPDATE=true` 后在隔离 `git worktree` 中构建并实机执行 `--self-check` 启动自检，切换后保留旧版备份直至新进程成功监听端口，配合 `bootId` 探活与 `spawn` 模式启动失败自动回滚）；
   - `@` 快速检索当前工作空间文件并插入路径引用；点击会话或文档中的 `file://` 与 Markdown 相对文件链接打开侧滑预览抽屉，支持抽屉内多级返回/前进（`Alt+←`/`Alt+→`）、相对路径复制、滚动与视图模式恢复及返回闪烁定位；
   - 支持图片与文件附件上传（图片直传视觉模型、中小文本通过 ACP `embeddedContext` 注入、PDF/大文件保存至独立临时目录零污染 Git 工作区；历史附件默认懒加载、预选与历史图片均支持点击灯箱查看原图）、运行中插话纠偏（Steering）和一键中断（Cancel）。
 - **大会话自适应分页与工具懒加载**：首屏按内容长度动态截取最近 2–10 条消息（凑满至少一屏），上滑无感锚定加载更多；折叠态工具调用详情（`rawInput`/`rawOutput`/Diff）默认剥离并在点击展开时按需拉取，大幅压缩移动端流量与首屏渲染开销；实时展示 `agy` 版本号、上下文窗口占用（tokens / 1M 进度条）、**Gemini & 3P 模型 5H / 7D 额度与刷新倒计时**（切标签/重连自动同步缓存额度）、AI Credits 余额、以及当前工作区的 Git 分支与变更 Diff 审查抽屉。
@@ -155,7 +155,7 @@ npm run start:lan  # 等价于 node dist/server/server/index.js --host 0.0.0.0
 | `QUOTA_CACHE_TTL_SEC` | `300` | 5H/7D 额度缓存 TTL（秒，默认 300s / 最小 60s；支持手动刷新及对话回合结束缓存过期后按需刷新，无后台定时轮询） |
 | `AGY_PROXY` | 自动检测 | 为 `agy` 子进程及更新检查指定代理（如 `http://127.0.0.1:7890`）；Windows 未设置 `HTTP_PROXY`/`HTTPS_PROXY` 时会自动读取系统代理，设为 `direct` 可强制直连 |
 | `ENABLE_SELF_UPDATE` | `false` | 是否启用网页端一键自更新 WebUI（`POST /api/updates/webui`）；要求项目 Git 已追踪工作区干净、可 `--ff-only` 快进且当前无运行中会话 |
-| `SELF_UPDATE_RESTART_MODE` | `exit` | WebUI 自更新完成后的重启策略（`exit` / `spawn`）；`exit` 以退出码 `0` 退出，要求外部守护进程使用**无条件重启**策略（如循环守护脚本 / `pm2` / `systemd` `Restart=always` / Docker `--restart=always`，切勿用 `on-failure`）；`spawn` 由分离辅助进程等待旧进程退出后自动拉起 |
+| `SELF_UPDATE_RESTART_MODE` | `exit` | WebUI 自更新完成后的重启策略（`exit` / `spawn`）；`exit` 以退出码 `0` 退出，要求外部守护进程使用**无条件重启**策略（如循环守护脚本 / `pm2` / `systemd` `Restart=always` / Docker `--restart=always`，切勿用 `on-failure`）；`spawn` 由分离辅助进程等待旧进程退出后拉起，并在 15s 未就绪时自动回滚恢复旧版 |
 
 ---
 

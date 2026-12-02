@@ -79,7 +79,7 @@ flowchart LR
   - `/` autocomplete for native ACP commands (`/plan`, `/compact`, `/goal`, `/boost`, `/swarm`, Skills) and WebUI bridged commands (`/resume`, `/usage`, `/credits`, `/config`, `/permissions`, `/skills`, `/agents`, `/plugin`, `/hooks`, `/changelog`, `/update`, `/help`);
   - `@` workspace file search, plus slide-over preview drawer for `file://` and relative Markdown links (multi-level back/forward history with `Alt+←`/`Alt+→`, relative path copy, scroll/view restoration, and return-link flash highlight);
   - Image & file uploads (vision images, `embeddedContext` for text files, isolated OS temp storage for PDFs/binaries with zero Git workspace pollution, lazy history loading, and lightbox zoom), live mid-turn steering, and one-click cancellation.
-- **Updates Center**: Click the sidebar version badge (or run `/update`) to manually check WebUI Git updates and official `google-antigravity/antigravity-cli` GitHub Releases with collapsible Markdown Release Notes. Updates only run after confirmation (CLI updates automatically pause/resume `agy acp` to release Windows file locks; opt-in `ENABLE_SELF_UPDATE=true` WebUI updates include automatic `dist/` backup rollback and `bootId` restart readiness probing).
+- **Updates Center**: Click the sidebar version badge (or run `/update`) to manually check WebUI Git updates and official `google-antigravity/antigravity-cli` GitHub Releases with collapsible Markdown Release Notes. Updates only run after confirmation (CLI updates verify `agy acp` exit and drain CLI queries before replacing binaries; opt-in `ENABLE_SELF_UPDATE=true` WebUI updates build in an isolated `git worktree` with `--self-check` runtime boot probing, preserve backups until the new server binds its port, and support `bootId` readiness tracking + automatic rollback on failed `spawn` restarts).
 - **Large-Session Performance & Quota Visibility**: Adaptive viewport pagination, lazy tool-detail fetching, context-window meter (`tokens / 1M`), **Gemini & 3P 5H / 7D model quotas + reset countdown**, AI Credits balance, Git Diff drawer, and resilient mobile PWA reconnect recovery.
 
 ---
@@ -156,7 +156,7 @@ Copy [`.env.example`](.env.example) to `.env` and adjust as needed:
 | `QUOTA_CACHE_TTL_SEC` | `300` | 5H/7D quota cache TTL in seconds (min `60`; manual or stale turn-end refresh only, zero background polling) |
 | `AGY_PROXY` | Auto-detect | Proxy URL for `agy` subprocesses & GitHub release checks (e.g. `http://127.0.0.1:7890`); auto-detects Windows WinINET system proxy when unset; set `direct` to bypass |
 | `ENABLE_SELF_UPDATE` | `false` | Enables one-click WebUI self-update (`POST /api/updates/webui`); requires clean tracked Git tree, fast-forwardable upstream, and no active sessions |
-| `SELF_UPDATE_RESTART_MODE` | `exit` | Post-update restart strategy (`exit` / `spawn`); `exit` exits with code `0` for **unconditional** supervisors (`pm2`, `systemd` `Restart=always`, Docker `--restart=always`, or daemon loop scripts—never `on-failure`); `spawn` launches a detached helper |
+| `SELF_UPDATE_RESTART_MODE` | `exit` | Post-update restart strategy (`exit` / `spawn`); `exit` exits with code `0` for **unconditional** supervisors (`pm2`, `systemd` `Restart=always`, Docker `--restart=always`, or daemon loop scripts—never `on-failure`); `spawn` launches a detached helper with 15s readiness probing and auto-rollback on boot failure |
 
 ---
 

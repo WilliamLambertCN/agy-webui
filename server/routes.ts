@@ -106,12 +106,24 @@ export function createApiRouter(deps: RouteDeps): Router {
       });
       return;
     }
+    let revokeError: string | undefined;
     if (result.authenticated) {
       console.log(`[auth] ${new Date().toISOString()} logout ${auth.formatClientLogMeta(req)}`);
-      auth.revokeAllSessions();
+      const revokeRes = auth.revokeAllSessions();
+      if (!revokeRes.persisted) {
+        revokeError = revokeRes.error || 'Failed to persist session revocation epoch';
+      }
       disconnectAllSockets?.();
     }
     auth.clearSessionCookie(res, req);
+    if (revokeError) {
+      res.status(500).json({
+        ok: false,
+        persisted: false,
+        error: `已退出当前连接，但持久化会话撤销纪元失败，请检查项目目录写权限或更换 AUTH_TOKEN：${revokeError}`,
+      });
+      return;
+    }
     res.json({ ok: true });
   });
 
@@ -215,14 +227,22 @@ export function createApiRouter(deps: RouteDeps): Router {
   router.post('/sessions', async (req: Request, res: Response) => {
     try {
       if (rejectIfUpdating(res)) return;
-      const cwd = typeof req.body?.cwd === 'string' ? req.body.cwd : '';
+      const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+      const cwd = typeof body.cwd === 'string' ? body.cwd : '';
+      const clientRequestId = parseClientMessageId(body.clientRequestId);
+      if (clientRequestId === null) {
+        res.status(400).json({
+          error: 'session clientRequestId must be an 8-64 char alphanumeric/dash/underscore string',
+        });
+        return;
+      }
       const initialPrefs = {
-        model: typeof req.body?.model === 'string' ? req.body.model : undefined,
-        thoughtLevel: typeof req.body?.thoughtLevel === 'string' ? req.body.thoughtLevel : undefined,
-        mode: typeof req.body?.mode === 'string' ? req.body.mode : undefined,
+        model: typeof body.model === 'string' ? body.model : undefined,
+        thoughtLevel: typeof body.thoughtLevel === 'string' ? body.thoughtLevel : undefined,
+        mode: typeof body.mode === 'string' ? body.mode : undefined,
       };
-      const snapshot = await sessions.createSession(cwd, initialPrefs);
-      res.status(201).json(snapshot);
+      const snapshot = await sessions.createSession(cwd, initialPrefs, clientRequestId);
+      res.status(201).json({ ...snapshot, bootId });
     } catch (err) {
       handleRouteError(res, err);
     }
@@ -257,7 +277,7 @@ export function createApiRouter(deps: RouteDeps): Router {
       console.log(
         `[session] ${new Date().toISOString()} load id=${req.params.id.slice(0, 8)} messages=${snapshot.messages.length}/${snapshot.totalMessages ?? snapshot.messages.length} loadMs=${loadMs}`
       );
-      res.json(snapshot);
+      res.json({ ...snapshot, bootId });
     } catch (err) {
       handleRouteError(res, err);
     }
@@ -336,7 +356,7 @@ export function createApiRouter(deps: RouteDeps): Router {
         clientMessageId
       );
       void completion.catch(() => {});
-      res.status(202).json({ ok: true, message, reloaded, stateVersion });
+      res.status(202).json({ ok: true, message, reloaded, stateVersion, bootId });
     } catch (err) {
       handleRouteError(res, err);
     }
