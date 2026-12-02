@@ -144,13 +144,14 @@ export const api = {
       attachmentIds?: string[];
       cwd?: string;
       preferredConfig?: { model?: string; thoughtLevel?: string };
+      clientMessageId?: string;
     },
     timeoutMs = 45_000
-  ): Promise<{ ok: true; message: ChatMessage; reloaded?: boolean }> => {
+  ): Promise<{ ok: true; message: ChatMessage; reloaded?: boolean; stateVersion?: number }> => {
     const controller = new AbortController();
     const timer = window.setTimeout(() => controller.abort(), timeoutMs);
     try {
-      return await fetchJson<{ ok: true; message: ChatMessage; reloaded?: boolean }>(
+      return await fetchJson<{ ok: true; message: ChatMessage; reloaded?: boolean; stateVersion?: number }>(
         `/api/sessions/${encodeURIComponent(sessionId)}/prompt`,
         {
           method: 'POST',

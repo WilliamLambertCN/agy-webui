@@ -6,7 +6,7 @@
     <strong>English</strong> · <a href="./README.zh-CN.md">简体中文</a>
   </p>
   <p>
-    <img src="https://img.shields.io/badge/Node.js-%3E%3D20-339933?style=flat-square&logo=node.js&logoColor=white" alt="Node.js >= 20" />
+    <img src="https://img.shields.io/badge/Node.js-20.19%2B%20%7C%2022.13%2B%20%7C%2024%2B-339933?style=flat-square&logo=node.js&logoColor=white" alt="Node.js 20.19+ / 22.13+ / 24+" />
     <img src="https://img.shields.io/badge/Protocol-Official%20ACP-4f46e5?style=flat-square" alt="Official ACP Protocol" />
     <img src="https://img.shields.io/badge/License-MIT-0ea5e9?style=flat-square" alt="MIT License" />
   </p>
@@ -88,7 +88,7 @@ flowchart LR
 
 ### Prerequisites
 
-1. **Node.js >= 20**
+1. **Node.js `20.19+` / `22.13+` / `24+`** (`^20.19.0 || ^22.13.0 || >=24.0.0`)
 2. Installed and authenticated **Antigravity CLI** (`agy --version` succeeds and `agy` is logged in)
 3. At least one trusted directory configured under `trustedWorkspaces` in `~/.gemini/antigravity-cli/settings.json` (falls back to the project root, or add directories via `EXTRA_WORKSPACES`)
 

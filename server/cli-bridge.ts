@@ -43,17 +43,93 @@ export class CliBridge {
   private readonly config: ServerConfig;
   private cachedVersion: string | null = null;
   private cachedUsage: { value: UsageSummary; expiresAt: number } | null = null;
+  private cachedCredits: {
+    value: { remaining: number; upgradeUri?: string } | undefined;
+    fetchedAt: number;
+    expiresAt: number;
+    isError?: boolean;
+  } | null = null;
   private lastUsageAttemptAt = 0;
   private inFlightUsage: Promise<UsageSummary> | null = null;
+  private inFlightUsageIncludesCredits = false;
+  private inFlightCredits: Promise<{ remaining: number; upgradeUri?: string } | undefined> | null = null;
   private readonly infoCache = new Map<string, { value: CliCommandResult; fetchedAt: number; expiresAt: number }>();
   private readonly inFlightInfo = new Map<string, Promise<CliCommandResult>>();
   private cachedModelOptions: AcpConfigOptionChoice[] | null = null;
   private inFlightModels: Promise<AcpConfigOptionChoice[]> | null = null;
   private cachedConversationSizes: { value: Map<string, string>; expiresAt: number } | null = null;
   private inFlightConversationSizes: Promise<Map<string, string>> | null = null;
+  private maintenanceBlocked = false;
+  private readonly activeChildPromises = new Set<Promise<void>>();
 
   constructor(config: ServerConfig) {
     this.config = config;
+  }
+
+  setMaintenanceBlocked(blocked: boolean): void {
+    this.maintenanceBlocked = blocked;
+  }
+
+  hasActiveChildProcesses(): boolean {
+    return (
+      this.activeChildPromises.size > 0 ||
+      this.inFlightModels !== null ||
+      this.inFlightConversationSizes !== null ||
+      this.inFlightInfo.size > 0
+    );
+  }
+
+  /**
+   * Waits up to `timeoutMs` for all in-flight CLI subprocess queries to exit before `agy update`
+   * runs, preventing Windows binary file-lock conflicts (R01-12).
+   */
+  async waitForIdle(timeoutMs = 15_000): Promise<boolean> {
+    const deadline = Date.now() + timeoutMs;
+    while (this.hasActiveChildProcesses()) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) return false;
+      const pending: Array<Promise<unknown>> = [
+        ...this.activeChildPromises,
+        ...this.inFlightInfo.values(),
+      ];
+      if (this.inFlightModels) pending.push(this.inFlightModels);
+      if (this.inFlightConversationSizes) pending.push(this.inFlightConversationSizes);
+      if (pending.length === 0) return true;
+      let timer: NodeJS.Timeout | undefined;
+      const settledInTime = await Promise.race([
+        Promise.allSettled(pending).then(() => true),
+        new Promise<boolean>((resolve) => {
+          timer = setTimeout(() => resolve(false), remaining);
+        }),
+      ]);
+      if (timer) clearTimeout(timer);
+      if (!settledInTime) return false;
+    }
+    return true;
+  }
+
+  private execAgy(
+    args: string[],
+    options: { timeout: number; maxBuffer?: number }
+  ): Promise<{ stdout: string; stderr: string }> {
+    if (this.maintenanceBlocked) {
+      return Promise.reject(new Error('正在更新 Antigravity CLI，已暂停 CLI 查询'));
+    }
+    const task = execFileAsync(this.config.agyBin, args, {
+      ...options,
+      windowsHide: true,
+      encoding: 'utf8',
+      env: this.config.childEnv,
+    });
+    const tracker = task.then(
+      () => undefined,
+      () => undefined
+    );
+    this.activeChildPromises.add(tracker);
+    void tracker.finally(() => {
+      this.activeChildPromises.delete(tracker);
+    });
+    return task;
   }
 
   clearVersionCache(): void {
@@ -63,12 +139,7 @@ export class CliBridge {
   async getVersion(forceRefresh = false): Promise<string> {
     if (!forceRefresh && this.cachedVersion) return this.cachedVersion;
     try {
-      const { stdout } = await execFileAsync(this.config.agyBin, ['--version'], {
-        timeout: 10_000,
-        windowsHide: true,
-        encoding: 'utf8',
-        env: this.config.childEnv,
-      });
+      const { stdout } = await this.execAgy(['--version'], { timeout: 10_000 });
       const ver = stdout.trim();
       if (ver) this.cachedVersion = ver;
       return ver || 'unknown';
@@ -81,12 +152,9 @@ export class CliBridge {
     if (this.cachedModelOptions) return this.cachedModelOptions;
     if (this.inFlightModels) return this.inFlightModels;
 
-    this.inFlightModels = execFileAsync(this.config.agyBin, ['models'], {
+    this.inFlightModels = this.execAgy(['models'], {
       timeout: 15_000,
       maxBuffer: 1024 * 1024,
-      windowsHide: true,
-      encoding: 'utf8',
-      env: this.config.childEnv,
     })
       .then(({ stdout }) => {
         const parsed = parseAgyModelsOutput(stdout);
@@ -102,12 +170,9 @@ export class CliBridge {
   }
 
   private fetchConversationSizesRaw(): Promise<string> {
-    return execFileAsync(this.config.agyBin, ['conversations', 'list', '--limit', '0'], {
+    return this.execAgy(['conversations', 'list', '--limit', '0'], {
       timeout: 8_000,
       maxBuffer: 2 * 1024 * 1024,
-      windowsHide: true,
-      encoding: 'utf8',
-      env: this.config.childEnv,
     }).then(({ stdout }) => stdout);
   }
 
@@ -164,7 +229,6 @@ export class CliBridge {
           task,
           new Promise<Map<string, string>>((resolve) => {
             timer = setTimeout(() => resolve(fallback), maxWaitMs);
-            timer.unref?.();
           }),
         ]);
       } finally {
@@ -314,12 +378,9 @@ export class CliBridge {
   }
 
   private async runFastSubcommand(command: string, args: string[], maxChars = 80_000): Promise<CliCommandResult> {
-    const { stdout } = await execFileAsync(this.config.agyBin, args, {
+    const { stdout } = await this.execAgy(args, {
       timeout: 15_000,
       maxBuffer: 4 * 1024 * 1024,
-      windowsHide: true,
-      encoding: 'utf8',
-      env: this.config.childEnv,
     });
     const trimmed = stdout.trim();
     const response =
@@ -348,17 +409,10 @@ export class CliBridge {
     let stdout: string;
     let stderr: string;
     try {
-      const res = await execFileAsync(
-        this.config.agyBin,
-        ['-p', `/${canonical}`, '--output-format', 'json'],
-        {
-          timeout: 30_000,
-          maxBuffer: 4 * 1024 * 1024,
-          windowsHide: true,
-          encoding: 'utf8',
-          env: this.config.childEnv,
-        }
-      );
+      const res = await this.execAgy(['-p', `/${canonical}`, '--output-format', 'json'], {
+        timeout: 30_000,
+        maxBuffer: 4 * 1024 * 1024,
+      });
       stdout = res.stdout;
       stderr = res.stderr;
     } catch (err) {
@@ -428,6 +482,96 @@ export class CliBridge {
     return this.getUsage(false, false);
   }
 
+  private extractCreditsFromResult(
+    res: CliCommandResult | null | undefined
+  ): { remaining: number; upgradeUri?: string } | undefined {
+    if (!res || res.status !== 'SUCCESS') return undefined;
+    const cdata = res.data as { remaining_credits?: number; upgrade_uri?: string } | undefined;
+    if (cdata && typeof cdata.remaining_credits === 'number') {
+      return {
+        remaining: cdata.remaining_credits,
+        upgradeUri: cdata.upgrade_uri,
+      };
+    }
+    return undefined;
+  }
+
+  /**
+   * Fetches AI Credits independently of passive `/usage` refreshes using its own TTL and 60s
+   * manual cooldown so passive turn-end quota refreshes never short-circuit explicit Credits queries (R01-13).
+   */
+  private async ensureCredits(forceRefresh: boolean): Promise<{ remaining: number; upgradeUri?: string } | undefined> {
+    const now = Date.now();
+    if (this.cachedCredits) {
+      if (!forceRefresh && now < this.cachedCredits.expiresAt) {
+        return this.cachedCredits.value;
+      }
+      if (this.cachedCredits.isError && now < this.cachedCredits.expiresAt) {
+        return this.cachedCredits.value;
+      }
+      const ageMs = now - this.cachedCredits.fetchedAt;
+      if (forceRefresh && !this.cachedCredits.isError && ageMs >= 0 && ageMs < QUOTA_MANUAL_COOLDOWN_MS) {
+        return this.cachedCredits.value;
+      }
+    }
+    if (this.inFlightCredits) return this.inFlightCredits;
+
+    const task = this.runInfoCommand('credits', true, true)
+      .then((res) => {
+        const ts = Date.now();
+        if (res.status === 'SUCCESS') {
+          const parsed = this.extractCreditsFromResult(res);
+          // Cache even `undefined` for accounts without Credits so subsequent calls respect TTL & 60s cooldown (R14-04)
+          this.cachedCredits = {
+            value: parsed,
+            fetchedAt: ts,
+            expiresAt: ts + this.config.quotaCacheTtlMs,
+            isError: false,
+          };
+          return parsed;
+        }
+        const preserved = this.cachedCredits?.value;
+        this.cachedCredits = {
+          value: preserved,
+          fetchedAt: ts,
+          expiresAt: ts + 15_000,
+          isError: true,
+        };
+        return preserved;
+      })
+      .catch(() => {
+        const ts = Date.now();
+        const preserved = this.cachedCredits?.value;
+        this.cachedCredits = {
+          value: preserved,
+          fetchedAt: ts,
+          expiresAt: ts + 15_000,
+          isError: true,
+        };
+        return preserved;
+      })
+      .finally(() => {
+        if (this.inFlightCredits === task) {
+          this.inFlightCredits = null;
+        }
+      });
+
+    this.inFlightCredits = task;
+    return task;
+  }
+
+  private mergeCreditsIntoCache(summary: UsageSummary, credits: { remaining: number; upgradeUri?: string } | undefined): UsageSummary {
+    if (!credits) return summary;
+    const merged: UsageSummary = { ...summary, credits };
+    if (this.cachedUsage && !this.cachedUsage.value.error) {
+      this.cachedUsage = {
+        ...this.cachedUsage,
+        value: { ...this.cachedUsage.value, credits },
+      };
+    }
+    return merged;
+  }
+
   async getUsage(forceRefresh = false, includeCredits = true): Promise<UsageSummary> {
     const now = Date.now();
     // Enforce a minimum 60s cooldown on valid cached quota even for manual refreshes
@@ -435,19 +579,34 @@ export class CliBridge {
     if (this.cachedUsage) {
       const isValid = !this.cachedUsage.value.error;
       const ageMs = now - new Date(this.cachedUsage.value.fetchedAt).getTime();
-      if (!forceRefresh && now < this.cachedUsage.expiresAt) {
-        return this.cachedUsage.value;
-      }
-      if (forceRefresh && isValid && Number.isFinite(ageMs) && ageMs >= 0 && ageMs < QUOTA_MANUAL_COOLDOWN_MS) {
-        return this.cachedUsage.value;
+      const canReuseQuota =
+        (!forceRefresh && now < this.cachedUsage.expiresAt) ||
+        (forceRefresh && isValid && Number.isFinite(ageMs) && ageMs >= 0 && ageMs < QUOTA_MANUAL_COOLDOWN_MS);
+      if (canReuseQuota) {
+        if (!includeCredits) {
+          return this.cachedUsage.value;
+        }
+        const credits = await this.ensureCredits(forceRefresh);
+        return this.mergeCreditsIntoCache(this.cachedUsage.value, credits);
       }
     }
-    if (this.inFlightUsage) return this.inFlightUsage;
+
+    if (this.inFlightUsage) {
+      if (!includeCredits || this.inFlightUsageIncludesCredits) {
+        return this.inFlightUsage;
+      }
+      const [baseSummary, credits] = await Promise.all([
+        this.inFlightUsage,
+        this.ensureCredits(forceRefresh),
+      ]);
+      return this.mergeCreditsIntoCache(baseSummary, credits);
+    }
 
     const prevValid = this.cachedUsage && !this.cachedUsage.value.error ? this.cachedUsage.value : null;
     this.lastUsageAttemptAt = now;
+    this.inFlightUsageIncludesCredits = includeCredits;
 
-    this.inFlightUsage = this.fetchUsageAndCredits(includeCredits)
+    const task = this.fetchUsageAndCredits(includeCredits)
       .then((summary) => {
         if (summary.error) {
           // Preserve last known valid quota buckets when a refresh fails, and use a short 15s negative cache
@@ -464,10 +623,17 @@ export class CliBridge {
           };
           return merged;
         }
+        if (includeCredits) {
+          const ts = Date.now();
+          this.cachedCredits = {
+            value: summary.credits,
+            fetchedAt: ts,
+            expiresAt: ts + this.config.quotaCacheTtlMs,
+          };
+        }
+        const attachedCredits = summary.credits ?? this.cachedCredits?.value ?? prevValid?.credits;
         const mergedSuccess: UsageSummary =
-          !includeCredits && !summary.credits && prevValid?.credits
-            ? { ...summary, credits: prevValid.credits }
-            : summary;
+          !summary.credits && attachedCredits ? { ...summary, credits: attachedCredits } : summary;
         this.cachedUsage = {
           value: mergedSuccess,
           expiresAt: Date.now() + this.config.quotaCacheTtlMs,
@@ -475,10 +641,14 @@ export class CliBridge {
         return mergedSuccess;
       })
       .finally(() => {
-        this.inFlightUsage = null;
+        if (this.inFlightUsage === task) {
+          this.inFlightUsage = null;
+          this.inFlightUsageIncludesCredits = false;
+        }
       });
 
-    return this.inFlightUsage;
+    this.inFlightUsage = task;
+    return task;
   }
 
   private async fetchUsageAndCredits(includeCredits = true): Promise<UsageSummary> {

@@ -15,7 +15,7 @@ import { readAgySettingsFile, readWebuiVersion, type ServerConfig } from './conf
 import { DEFAULT_SESSION_PAGE_LIMIT, type SessionManager, type SessionMessageLimit } from './session-manager.js';
 import { UpdateError, type UpdateService } from './update-service.js';
 import { WorkspaceError, type WorkspaceService } from './workspace-service.js';
-import { parseAttachmentIds, parseImages, parsePreferredConfig } from './ws-guard.js';
+import { parseAttachmentIds, parseClientMessageId, parseImages, parsePreferredConfig } from './ws-guard.js';
 
 export interface RouteDeps {
   config: ServerConfig;
@@ -319,16 +319,24 @@ export function createApiRouter(deps: RouteDeps): Router {
         res.status(400).json({ error: 'prompt preferredConfig must be an object' });
         return;
       }
-      const { message, reloaded, completion } = await sessions.acceptAndStartPrompt(
+      const clientMessageId = parseClientMessageId(body.clientMessageId);
+      if (clientMessageId === null) {
+        res.status(400).json({
+          error: 'prompt clientMessageId must be an 8-64 char alphanumeric/dash/underscore string',
+        });
+        return;
+      }
+      const { message, reloaded, stateVersion, completion } = await sessions.acceptAndStartPrompt(
         req.params.id,
         text,
         images,
         attachmentIds,
         cwd,
-        preferredConfig
+        preferredConfig,
+        clientMessageId
       );
       void completion.catch(() => {});
-      res.status(202).json({ ok: true, message, reloaded });
+      res.status(202).json({ ok: true, message, reloaded, stateVersion });
     } catch (err) {
       handleRouteError(res, err);
     }

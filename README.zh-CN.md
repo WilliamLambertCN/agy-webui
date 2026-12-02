@@ -6,7 +6,7 @@
     <a href="./README.md">English</a> · <strong>简体中文</strong>
   </p>
   <p>
-    <img src="https://img.shields.io/badge/Node.js-%3E%3D20-339933?style=flat-square&logo=node.js&logoColor=white" alt="Node.js >= 20" />
+    <img src="https://img.shields.io/badge/Node.js-20.19%2B%20%7C%2022.13%2B%20%7C%2024%2B-339933?style=flat-square&logo=node.js&logoColor=white" alt="Node.js 20.19+ / 22.13+ / 24+" />
     <img src="https://img.shields.io/badge/Protocol-Official%20ACP-4f46e5?style=flat-square" alt="Official ACP Protocol" />
     <img src="https://img.shields.io/badge/License-MIT-0ea5e9?style=flat-square" alt="MIT License" />
   </p>
@@ -87,7 +87,7 @@ flowchart LR
 
 ### 环境要求
 
-1. **Node.js >= 20**；
+1. **Node.js `20.19+` / `22.13+` / `24+`**（`^20.19.0 || ^22.13.0 || >=24.0.0`）；
 2. 已安装并登录 **Antigravity CLI**（终端运行 `agy --version` 正常，且已通过 `agy` 完成账号登录）；
 3. 已在 `~/.gemini/antigravity-cli/settings.json` 的 `trustedWorkspaces` 中配置至少一个工作目录（未配置时默认回退到项目根目录，也可通过 `EXTRA_WORKSPACES` 追加）。
 

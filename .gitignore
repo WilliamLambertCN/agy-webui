@@ -3,6 +3,8 @@ dist/
 .env
 .env.local
 .agy-webui.token
+.agy-webui.epoch
+.agy-update-*
 *.log
 .DS_Store
 Thumbs.db

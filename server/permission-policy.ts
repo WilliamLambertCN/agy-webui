@@ -582,15 +582,26 @@ export function evaluateCliPermission(
     return { action: 'ask', reason: 'Unclassified tool call requires manual approval' };
   }
 
-  // 1. Evaluate DENY rules first (fail-closed if any deny rule fails to parse)
+  // 1. Evaluate ALL DENY rules first so an earlier unparseable rule can never shadow a later explicit deny.
+  let denyParseError: { rule: string; reason: string } | null = null;
   for (const raw of rules.deny) {
     const parsed = parseCliPermissionRule(raw);
     if (parsed.parseError) {
-      return { action: 'ask', matchedRule: raw, reason: parsed.parseError };
+      if (!denyParseError) {
+        denyParseError = { rule: raw, reason: parsed.parseError };
+      }
+      continue;
     }
     if (doesRuleMatchTool(parsed, tool, lexicalCwd, realCwd, platform, homeDir, false)) {
       return { action: 'deny', matchedRule: raw, reason: `Matched deny rule: ${raw}` };
     }
+  }
+  if (denyParseError) {
+    return {
+      action: 'ask',
+      matchedRule: denyParseError.rule,
+      reason: `Unparseable deny rule disables auto-allow (${denyParseError.reason})`,
+    };
   }
 
   // Fail closed when target path or command working directory involves an unresolvable symlink / cycle
@@ -609,15 +620,26 @@ export function evaluateCliPermission(
     return { action: 'ask', reason: `Command working directory escapes workspace: ${tool.commandCwd}` };
   }
 
-  // 2. Evaluate ASK rules second (fail-closed if any ask rule fails to parse)
+  // 2. Evaluate ASK rules second (scan all valid ask rules before falling back on parse errors)
+  let askParseError: { rule: string; reason: string } | null = null;
   for (const raw of rules.ask) {
     const parsed = parseCliPermissionRule(raw);
     if (parsed.parseError) {
-      return { action: 'ask', matchedRule: raw, reason: parsed.parseError };
+      if (!askParseError) {
+        askParseError = { rule: raw, reason: parsed.parseError };
+      }
+      continue;
     }
     if (doesRuleMatchTool(parsed, tool, lexicalCwd, realCwd, platform, homeDir, false)) {
       return { action: 'ask', matchedRule: raw, reason: `Matched ask rule: ${raw}` };
     }
+  }
+  if (askParseError) {
+    return {
+      action: 'ask',
+      matchedRule: askParseError.rule,
+      reason: `Unparseable ask rule disables auto-allow (${askParseError.reason})`,
+    };
   }
 
   // 3. Evaluate ALLOW rules last (only valid rules may auto-allow; multi-path tools require all paths allowed)

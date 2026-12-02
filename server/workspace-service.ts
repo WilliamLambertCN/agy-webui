@@ -75,15 +75,77 @@ export class WorkspaceService {
     return this.listTrusted().some((w) => w.normalizedPath === targetNorm);
   }
 
-  async getGitStatus(rawWorkspacePath: string): Promise<GitStatusSummary> {
-    const ws = this.assertTrusted(rawWorkspacePath);
+  private async getGitRepoPrefix(wsPath: string): Promise<string> {
     try {
       const { stdout } = await execFileAsync(
         'git',
-        ['-c', 'core.quotepath=false', '-C', ws.path, 'status', '--porcelain=v1', '-b'],
-        { timeout: 8_000, maxBuffer: 2 * 1024 * 1024, windowsHide: true, encoding: 'utf8' }
+        ['-c', 'core.quotepath=false', '-C', wsPath, 'rev-parse', '--show-prefix'],
+        { timeout: 5_000, maxBuffer: 256 * 1024, windowsHide: true, encoding: 'utf8' }
       );
-      return parseGitStatusPorcelain(stdout);
+      return stdout.trim().replace(/\\/g, '/');
+    } catch {
+      return '';
+    }
+  }
+
+  private async isSafeWorkspaceGitPath(
+    wsPath: string,
+    realWsPath: string,
+    relPath: string
+  ): Promise<boolean> {
+    const cleaned = relPath.trim();
+    if (!cleaned || isRelativePathOutsideRoot(cleaned)) return false;
+    const absTarget = path.resolve(wsPath, cleaned);
+    const relFromWs = path.relative(wsPath, absTarget);
+    if (!relFromWs || isRelativePathOutsideRoot(relFromWs)) return false;
+    if (isSensitiveFilePath(absTarget)) return false;
+    try {
+      const realTarget = await fs.realpath(absTarget);
+      if (isSensitiveFilePath(realTarget)) return false;
+      const relReal = path.relative(realWsPath, realTarget);
+      if (!relReal || isRelativePathOutsideRoot(relReal)) return false;
+    } catch {
+      // File may be deleted in working tree (valid for git status/diff); lexical check already passed
+    }
+    return true;
+  }
+
+  async getGitStatus(rawWorkspacePath: string): Promise<GitStatusSummary> {
+    const ws = this.assertTrusted(rawWorkspacePath);
+    try {
+      const [prefix, statusRes, realWsPath] = await Promise.all([
+        this.getGitRepoPrefix(ws.path),
+        execFileAsync(
+          'git',
+          ['-c', 'core.quotepath=false', '-C', ws.path, 'status', '--porcelain=v1', '-z', '-b', '--', '.'],
+          { timeout: 8_000, maxBuffer: 2 * 1024 * 1024, windowsHide: true, encoding: 'utf8' }
+        ),
+        fs.realpath(ws.path).catch(() => ws.path),
+      ]);
+      const parsed = parseGitStatusPorcelainZ(statusRes.stdout, prefix);
+      const safeFiles: Array<{ status: string; path: string }> = [];
+      for (const entry of parsed.entries) {
+        if (entry.paths.length === 0) continue;
+        let allSafe = true;
+        for (const p of entry.paths) {
+          if (!(await this.isSafeWorkspaceGitPath(ws.path, realWsPath, p))) {
+            allSafe = false;
+            break;
+          }
+        }
+        if (allSafe) {
+          safeFiles.push({ status: entry.status, path: entry.displayPath });
+        }
+      }
+      return {
+        isRepo: true,
+        branch: parsed.branch,
+        dirty: safeFiles.length > 0,
+        ahead: parsed.ahead,
+        behind: parsed.behind,
+        changedCount: safeFiles.length,
+        files: safeFiles.slice(0, 200),
+      };
     } catch {
       return {
         isRepo: false,
@@ -99,12 +161,63 @@ export class WorkspaceService {
 
   async getGitDiff(rawWorkspacePath: string, filePath?: string): Promise<{ diff: string; stagedDiff: string }> {
     const ws = this.assertTrusted(rawWorkspacePath);
-    const extraArgs: string[] = [];
+    const realWsPath = await fs.realpath(ws.path).catch(() => ws.path);
+    const maxLen = 180_000;
+
+    const runLiteralDiffForPaths = async (staged: boolean, safeRelPaths: string[]): Promise<string> => {
+      if (safeRelPaths.length === 0) return '';
+      const chunks: string[] = [];
+      let totalLen = 0;
+      const batchSize = 150;
+      for (let i = 0; i < safeRelPaths.length; i += batchSize) {
+        const batch = safeRelPaths.slice(i, i + batchSize);
+        const args = ['-c', 'core.quotepath=false', '-C', ws.path, 'diff', '--no-color', '--relative'];
+        if (staged) args.push('--cached');
+        args.push('--', ...batch.map((p) => `:(literal)${p.replace(/\\/g, '/')}`));
+        try {
+          const { stdout } = await execFileAsync('git', args, {
+            timeout: 10_000,
+            maxBuffer: 2 * 1024 * 1024,
+            windowsHide: true,
+            encoding: 'utf8',
+          });
+          if (!stdout) continue;
+          if (totalLen + stdout.length > maxLen) {
+            const remain = Math.max(0, maxLen - totalLen);
+            chunks.push(`${stdout.slice(0, remain)}\n\n... [diff truncated at ${maxLen} chars]`);
+            return chunks.join('');
+          }
+          chunks.push(stdout);
+          totalLen += stdout.length;
+        } catch {
+          // Non-fatal on unreadable/uninitialized repo
+        }
+      }
+      return chunks.join('');
+    };
+
+    const listChangedEntries = async (staged: boolean, literalSpec?: string): Promise<Array<{ status: string; paths: string[] }>> => {
+      const args = ['-c', 'core.quotepath=false', '-C', ws.path, 'diff', '--name-status', '-z', '--relative'];
+      if (staged) args.push('--cached');
+      args.push('--', literalSpec ?? '.');
+      try {
+        const { stdout } = await execFileAsync('git', args, {
+          timeout: 8_000,
+          maxBuffer: 2 * 1024 * 1024,
+          windowsHide: true,
+          encoding: 'utf8',
+        });
+        return parseGitDiffNameStatusZ(stdout);
+      } catch {
+        return [];
+      }
+    };
+
     if (filePath && filePath.trim()) {
       const cleaned = filePath.trim();
       const absTarget = path.resolve(ws.path, cleaned);
       const rel = path.relative(ws.path, absTarget);
-      if (isRelativePathOutsideRoot(rel)) {
+      if (!rel || isRelativePathOutsideRoot(rel)) {
         throw new WorkspaceError('File path escapes workspace boundary', 403);
       }
       if (isSensitiveFilePath(absTarget)) {
@@ -115,35 +228,68 @@ export class WorkspaceService {
         if (isSensitiveFilePath(realTarget)) {
           throw new WorkspaceError(`出于安全保护，禁止查看敏感文件差异：${path.basename(realTarget)}`, 403);
         }
+        const relReal = path.relative(realWsPath, realTarget);
+        if (!relReal || isRelativePathOutsideRoot(relReal)) {
+          throw new WorkspaceError('File path escapes workspace boundary', 403);
+        }
       } catch (err) {
         if (err instanceof WorkspaceError) throw err;
         // File may have been deleted from working tree (valid for `git diff`); lexical check already ran
       }
-      extraArgs.push('--', rel);
+
+      const relPosix = rel.replace(/\\/g, '/');
+      // Inspect full workspace changed entries (without narrowing pathspec) so Git rename/copy
+      // detection still exposes sensitive/out-of-scope source paths like `git mv .env renamed.txt`.
+      const [unstagedEntries, stagedEntries] = await Promise.all([
+        listChangedEntries(false),
+        listChangedEntries(true),
+      ]);
+      for (const entry of [...unstagedEntries, ...stagedEntries]) {
+        const involvesTarget = entry.paths.some((p) => p.replace(/\\/g, '/') === relPosix);
+        if (!involvesTarget) continue;
+        for (const p of entry.paths) {
+          if (!(await this.isSafeWorkspaceGitPath(ws.path, realWsPath, p))) {
+            throw new WorkspaceError(`出于安全保护，禁止查看敏感文件差异：${path.basename(p)}`, 403);
+          }
+        }
+      }
+
+      const [diff, stagedDiff] = await Promise.all([
+        runLiteralDiffForPaths(false, [relPosix]),
+        runLiteralDiffForPaths(true, [relPosix]),
+      ]);
+      return { diff, stagedDiff };
     }
 
-    const runDiff = async (staged: boolean): Promise<string> => {
-      const args = ['-c', 'core.quotepath=false', '-C', ws.path, 'diff', '--no-color'];
-      if (staged) args.push('--cached');
-      args.push(...extraArgs);
-      try {
-        const { stdout } = await execFileAsync('git', args, {
-          timeout: 10_000,
-          maxBuffer: 2 * 1024 * 1024,
-          windowsHide: true,
-          encoding: 'utf8',
-        });
-        const maxLen = 180_000;
-        if (stdout.length > maxLen) {
-          return `${stdout.slice(0, maxLen)}\n\n... [diff truncated at ${maxLen} chars]`;
+    const collectSafePaths = async (staged: boolean): Promise<string[]> => {
+      const entries = await listChangedEntries(staged);
+      const safeSet = new Set<string>();
+      for (const entry of entries) {
+        if (entry.paths.length === 0) continue;
+        let allSafe = true;
+        for (const p of entry.paths) {
+          if (!(await this.isSafeWorkspaceGitPath(ws.path, realWsPath, p))) {
+            allSafe = false;
+            break;
+          }
         }
-        return stdout;
-      } catch {
-        return '';
+        if (allSafe) {
+          for (const p of entry.paths) {
+            safeSet.add(p.replace(/\\/g, '/'));
+          }
+        }
       }
+      return Array.from(safeSet);
     };
 
-    const [diff, stagedDiff] = await Promise.all([runDiff(false), runDiff(true)]);
+    const [unstagedPaths, stagedPaths] = await Promise.all([
+      collectSafePaths(false),
+      collectSafePaths(true),
+    ]);
+    const [diff, stagedDiff] = await Promise.all([
+      runLiteralDiffForPaths(false, unstagedPaths),
+      runLiteralDiffForPaths(true, stagedPaths),
+    ]);
     return { diff, stagedDiff };
   }
 
@@ -400,6 +546,7 @@ export class WorkspaceService {
 const SENSITIVE_EXACT_NAMES = new Set([
   'local.properties',
   '.agy-webui.token',
+  '.agy-webui.epoch',
   '.npmrc',
   '.pypirc',
   '.netrc',
@@ -486,4 +633,90 @@ export function parseGitStatusPorcelain(stdout: string): GitStatusSummary {
     changedCount: files.length,
     files: files.slice(0, 200),
   };
+}
+
+function stripGitRepoPrefix(rawPath: string, repoPrefix: string): string | null {
+  const norm = rawPath.replace(/\\/g, '/');
+  if (!norm) return null;
+  if (!repoPrefix) return norm;
+  const cleanPrefix = repoPrefix.endsWith('/') ? repoPrefix : `${repoPrefix}/`;
+  if (!norm.startsWith(cleanPrefix)) return null;
+  const stripped = norm.slice(cleanPrefix.length);
+  return stripped || null;
+}
+
+export function parseGitStatusPorcelainZ(
+  stdout: string,
+  repoPrefix = ''
+): {
+  branch: string;
+  ahead: number;
+  behind: number;
+  entries: Array<{ status: string; displayPath: string; paths: string[] }>;
+} {
+  const tokens = stdout.split('\0');
+  let branch = '';
+  let ahead = 0;
+  let behind = 0;
+  const entries: Array<{ status: string; displayPath: string; paths: string[] }> = [];
+
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i];
+    if (!token) continue;
+    if (token.startsWith('## ')) {
+      const header = token.slice(3).trim();
+      const aheadMatch = header.match(/ahead (\d+)/);
+      const behindMatch = header.match(/behind (\d+)/);
+      if (aheadMatch) ahead = Number(aheadMatch[1]);
+      if (behindMatch) behind = Number(behindMatch[1]);
+      const branchPart = header.split('...')[0].replace(/^No commits yet on /, '').trim();
+      branch = branchPart.split(' ')[0] || 'HEAD';
+      continue;
+    }
+    if (token.length < 4) continue;
+    const rawStatus = token.slice(0, 2);
+    const status = rawStatus.trim() || '?';
+    const rawPrimary = token.slice(3);
+    const isRenameOrCopy = rawStatus[0] === 'R' || rawStatus[0] === 'C' || rawStatus[1] === 'R' || rawStatus[1] === 'C';
+    const rawSecondary = isRenameOrCopy && i + 1 < tokens.length ? tokens[++i] : '';
+
+    const primaryRel = stripGitRepoPrefix(rawPrimary, repoPrefix);
+    if (!primaryRel) continue;
+
+    if (isRenameOrCopy && rawSecondary) {
+      const secondaryRel = stripGitRepoPrefix(rawSecondary, repoPrefix);
+      if (!secondaryRel) {
+        // Rename source came from outside the trusted subdirectory; exclude to prevent cross-boundary leakage
+        continue;
+      }
+      entries.push({ status, displayPath: primaryRel, paths: [secondaryRel, primaryRel] });
+    } else {
+      entries.push({ status, displayPath: primaryRel, paths: [primaryRel] });
+    }
+  }
+
+  return { branch, ahead, behind, entries };
+}
+
+export function parseGitDiffNameStatusZ(stdout: string): Array<{ status: string; paths: string[] }> {
+  const tokens = stdout.split('\0');
+  const entries: Array<{ status: string; paths: string[] }> = [];
+  for (let i = 0; i < tokens.length; ) {
+    const statusToken = tokens[i++];
+    if (!statusToken) continue;
+    const code = statusToken[0];
+    if (code === 'R' || code === 'C') {
+      const oldPath = tokens[i++] || '';
+      const newPath = tokens[i++] || '';
+      if (oldPath || newPath) {
+        entries.push({ status: statusToken, paths: [oldPath, newPath].filter(Boolean) });
+      }
+    } else {
+      const filePath = tokens[i++] || '';
+      if (filePath) {
+        entries.push({ status: statusToken, paths: [filePath] });
+      }
+    }
+  }
+  return entries;
 }

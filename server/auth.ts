@@ -1,6 +1,8 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import type { IncomingMessage } from 'node:http';
 import net from 'node:net';
+import path from 'node:path';
 import type { NextFunction, Request, Response } from 'express';
 
 const COOKIE_NAME = 'agy_webui_session';
@@ -15,6 +17,8 @@ export type TrustProxyMode = 'off' | 'loopback' | 'cloudflare';
 export interface AuthServiceOptions {
   globalMaxFailures?: number;
   globalWindowMs?: number;
+  /** Optional path to persist monotonic sessionEpoch so revoked cookies stay invalid across restarts. */
+  epochFile?: string;
 }
 
 export interface AuthRequestResult {
@@ -43,6 +47,7 @@ export class AuthService {
   private readonly trustProxy: TrustProxyMode;
   private readonly globalMaxFailures: number;
   private readonly globalWindowMs: number;
+  private readonly epochFile?: string;
   private readonly loginAttempts = new Map<string, RateRecord>();
   private globalAuthFailures: RateRecord = { count: 0, resetAt: 0 };
   private sessionEpoch = 1;
@@ -51,6 +56,7 @@ export class AuthService {
     this.tokenDigest = crypto.createHash('sha256').update(authToken, 'utf8').digest();
     this.signingKey = crypto.createHash('sha256').update(`agy-webui-cookie-v1:${authToken}`, 'utf8').digest();
     this.trustProxy = trustProxy;
+    this.epochFile = options.epochFile?.trim() || undefined;
     this.globalMaxFailures =
       typeof options.globalMaxFailures === 'number' && Number.isFinite(options.globalMaxFailures) && options.globalMaxFailures >= 15
         ? Math.floor(options.globalMaxFailures)
@@ -59,6 +65,9 @@ export class AuthService {
       typeof options.globalWindowMs === 'number' && Number.isFinite(options.globalWindowMs) && options.globalWindowMs >= 10_000
         ? Math.floor(options.globalWindowMs)
         : DEFAULT_GLOBAL_AUTH_WINDOW_MS;
+    if (this.epochFile) {
+      this.sessionEpoch = readPersistedSessionEpoch(this.epochFile);
+    }
   }
 
   getClientIp(req: IncomingMessage | undefined): string {
@@ -77,6 +86,9 @@ export class AuthService {
 
   revokeAllSessions(): void {
     this.sessionEpoch += 1;
+    if (this.epochFile) {
+      writePersistedSessionEpoch(this.epochFile, this.sessionEpoch);
+    }
   }
 
   createSessionCookieValue(nowMs: number = Date.now()): string {
@@ -236,6 +248,36 @@ export class AuthService {
     }
     res.status(401).json({ error: 'Authentication required' });
   };
+}
+
+function readPersistedSessionEpoch(epochFile: string): number {
+  try {
+    if (!fs.existsSync(epochFile)) return 1;
+    const parsed = Number(fs.readFileSync(epochFile, 'utf8').trim());
+    return Number.isSafeInteger(parsed) && parsed >= 1 ? parsed : 1;
+  } catch {
+    return 1;
+  }
+}
+
+function writePersistedSessionEpoch(epochFile: string, epoch: number): void {
+  const dir = path.dirname(epochFile);
+  const tmpFile = path.join(dir, `.${path.basename(epochFile)}.${crypto.randomBytes(4).toString('hex')}.tmp`);
+  try {
+    fs.writeFileSync(tmpFile, `${epoch}\n`, { encoding: 'utf8', mode: 0o600 });
+    fs.renameSync(tmpFile, epochFile);
+  } catch {
+    try {
+      fs.rmSync(tmpFile, { force: true });
+    } catch {
+      // ignore cleanup error
+    }
+    try {
+      fs.writeFileSync(epochFile, `${epoch}\n`, { encoding: 'utf8', mode: 0o600 });
+    } catch (err) {
+      console.error('[auth] Failed to persist session epoch:', err instanceof Error ? err.message : String(err));
+    }
+  }
 }
 
 function getDirectPeerIp(req: IncomingMessage): string {

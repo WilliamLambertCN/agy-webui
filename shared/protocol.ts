@@ -273,6 +273,7 @@ export interface SessionSnapshot {
   cwd: string;
   title: string;
   isRunning: boolean;
+  stateVersion?: number;
   usage: ContextUsage | null;
   configOptions: AcpConfigOption[];
   modes: AcpModesState | null;
@@ -301,7 +302,14 @@ export type ClientWsMessage =
       preferredConfig?: { model?: string; thoughtLevel?: string };
     }
   | { type: 'unsubscribe'; sessionId: string }
-  | { type: 'prompt'; sessionId: string; text: string; images?: ImageAttachment[]; attachmentIds?: string[] }
+  | {
+      type: 'prompt';
+      sessionId: string;
+      text: string;
+      images?: ImageAttachment[];
+      attachmentIds?: string[];
+      clientMessageId?: string;
+    }
   | { type: 'cancel'; sessionId: string }
   | { type: 'set_config'; sessionId: string; configId: string; value: string }
   | { type: 'set_mode'; sessionId: string; modeId: string }
@@ -341,7 +349,7 @@ export type SessionDeltaPatch =
   | { kind: 'tool_upsert'; messageId: string; tool: ToolCallItem }
   | { kind: 'plan_update'; messageId: string; entries: PlanEntry[] }
   | { kind: 'usage_update'; usage: ContextUsage }
-  | { kind: 'running_state'; isRunning: boolean; lastError?: string | null }
+  | { kind: 'running_state'; isRunning: boolean; lastError?: string | null; stateVersion?: number }
   | { kind: 'metadata_update'; title?: string; configOptions?: AcpConfigOption[]; modes?: AcpModesState; availableCommands?: AcpSlashCommand[] };
 
 export interface CliCommandResult {

@@ -23,6 +23,7 @@ const webuiVersion = readWebuiVersion(config.projectRoot);
 const auth = new AuthService(config.authToken, config.trustProxy, {
   globalMaxFailures: config.authGlobalMaxFailures,
   globalWindowMs: config.authGlobalWindowMs,
+  epochFile: path.join(path.dirname(config.authTokenFile), '.agy-webui.epoch'),
 });
 const workspaces = new WorkspaceService(config);
 const attachments = new AttachmentStore();
@@ -286,7 +287,9 @@ wss.on('connection', (ws: WebSocket, req: http.IncomingMessage) => {
             throw new Error('正在执行系统更新，请稍候完成后再发送消息');
           }
           // Fire-and-forget async turn so WS remains responsive for cancel/steering/permission responses
-          void sessions.sendPrompt(msg.sessionId, msg.text, msg.images || [], msg.attachmentIds || []).catch((err) => {
+          void sessions
+            .sendPrompt(msg.sessionId, msg.text, msg.images || [], msg.attachmentIds || [], undefined, undefined, msg.clientMessageId)
+            .catch((err) => {
             sendWs(ws, {
               type: 'error',
               sessionId: msg.sessionId,

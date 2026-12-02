@@ -1,3 +1,5 @@
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import fs from 'node:fs/promises';
@@ -79,6 +81,7 @@ function makeEmptyManagedState(overrides: Partial<ManagedSessionState> = {}): Ma
     cwd: 'D:\\demo',
     title: 'New',
     isRunning: true,
+    stateVersion: 0,
     activePromptCount: 1,
     isReplaying: false,
     silentRehydrate: false,
@@ -3792,8 +3795,11 @@ test('UpdateService: async 202 update jobs, bootId/frozen version, maintenance 5
     await fs.writeFile(path.join(tmpDir, 'package.json'), JSON.stringify({ name: 'agy-webui', version: '0.1.0' }), 'utf8');
     await fs.writeFile(path.join(tmpDir, 'package-lock.json'), '{"lockfileVersion":3,"rev":1}', 'utf8');
     const distClientDir = path.join(tmpDir, 'dist', 'client');
+    const liveNodeModulesDir = path.join(tmpDir, 'node_modules');
     await fs.mkdir(distClientDir, { recursive: true });
     await fs.writeFile(path.join(distClientDir, 'index.html'), '<html>old-bundle</html>', 'utf8');
+    await fs.mkdir(liveNodeModulesDir, { recursive: true });
+    await fs.writeFile(path.join(liveNodeModulesDir, 'marker.txt'), 'old-deps', 'utf8');
 
     // Pure helpers (R10-05 & R10-06)
     assert.deepEqual(
@@ -3848,6 +3854,7 @@ test('UpdateService: async 202 update jobs, bootId/frozen version, maintenance 5
     let failGitFetch = false;
     let gitFetchCalls = 0;
     let mutateLockfileOnPull = false;
+    let dirtyDuringBuild = false;
     let failCliUpdate = false;
     let failWebuiBuild = false;
     let cliSizeCalls = 0;
@@ -3896,13 +3903,14 @@ test('UpdateService: async 202 update jobs, bootId/frozen version, maintenance 5
       },
     };
 
-    const fakeRunner: CommandRunner = async (command, args) => {
+    const fakeRunner: CommandRunner = async (command, args, options) => {
       executedCmds.push(`${path.basename(command)} ${args.join(' ')}`);
       if (command === 'git') {
         const sub = args[0];
         if (sub === 'rev-parse' && args[1] === '--is-inside-work-tree') return { stdout: 'true\n', stderr: '' };
         if (sub === 'rev-parse' && args[1] === '--abbrev-ref' && args[2] === 'HEAD') return { stdout: 'main\n', stderr: '' };
         if (sub === 'rev-parse' && args[1] === 'HEAD') return { stdout: 'aaa1111222233334444555566667777888899990\n', stderr: '' };
+        if (sub === 'rev-parse' && args[1] === 'origin/main') return { stdout: 'bbb2222333344445555666677778888999900001\n', stderr: '' };
         if (sub === 'rev-parse' && args[1] === '--short' && args[2] === 'HEAD') return { stdout: 'aaa1111\n', stderr: '' };
         if (sub === 'rev-parse' && args[1] === '--short' && args[2] === 'origin/main') return { stdout: 'bbb2222\n', stderr: '' };
         if (sub === 'rev-parse' && args.includes('@{u}')) return { stdout: 'origin/main\n', stderr: '' };
@@ -3922,7 +3930,23 @@ test('UpdateService: async 202 update jobs, bootId/frozen version, maintenance 5
           return { stdout: JSON.stringify({ name: 'agy-webui', version: '0.2.0' }), stderr: '' };
         }
         if (sub === 'log') return { stdout: 'bbb2222\tfeat: release 0.2.0\nccc3333\tfix: minor bug\n', stderr: '' };
-        if (sub === 'pull') {
+        if (sub === 'worktree' && args[1] === 'add') {
+          const stageDir = args[3];
+          await fs.mkdir(stageDir, { recursive: true });
+          await fs.writeFile(path.join(stageDir, 'package.json'), JSON.stringify({ name: 'agy-webui', version: '0.2.0' }), 'utf8');
+          await fs.writeFile(
+            path.join(stageDir, 'package-lock.json'),
+            mutateLockfileOnPull ? '{"lockfileVersion":3,"rev":2}' : '{"lockfileVersion":3,"rev":1}',
+            'utf8'
+          );
+          return { stdout: `Preparing worktree (detached HEAD)\n`, stderr: '' };
+        }
+        if (sub === 'worktree' && args[1] === 'remove') {
+          const stageDir = args[3];
+          await fs.rm(stageDir, { recursive: true, force: true });
+          return { stdout: '', stderr: '' };
+        }
+        if (sub === 'merge' && args[1] === '--ff-only') {
           await fs.writeFile(path.join(tmpDir, 'package.json'), JSON.stringify({ name: 'agy-webui', version: '0.2.0' }), 'utf8');
           if (mutateLockfileOnPull) {
             await fs.writeFile(path.join(tmpDir, 'package-lock.json'), '{"lockfileVersion":3,"rev":2}', 'utf8');
@@ -3948,17 +3972,30 @@ test('UpdateService: async 202 update jobs, bootId/frozen version, maintenance 5
         return { stdout: '\u001b[32mUpdated agy from 1.5.21 to 1.5.22\u001b[0m\n', stderr: '' };
       }
       if (args.includes('ci')) {
+        const cwdDir = options.cwd || tmpDir;
+        await fs.mkdir(path.join(cwdDir, 'node_modules'), { recursive: true });
+        await fs.writeFile(path.join(cwdDir, 'node_modules', 'marker.txt'), 'new-deps', 'utf8');
         return { stdout: 'ci ok\n', stderr: '' };
       }
       if (args.includes('build')) {
-        // Simulate vite emptyOutDir wiping dist/client before failing!
-        await fs.rm(distClientDir, { recursive: true, force: true });
+        const cwdDir = options.cwd || tmpDir;
+        const targetClientDir = path.join(cwdDir, 'dist', 'client');
+        const targetServerDir = path.join(cwdDir, 'dist', 'server', 'server');
+        await fs.rm(targetClientDir, { recursive: true, force: true });
         if (failWebuiBuild) {
           throw Object.assign(new Error('tsc failed'), { stderr: 'TS2322 build error' });
         }
-        await fs.mkdir(distClientDir, { recursive: true });
-        await fs.writeFile(path.join(distClientDir, 'index.html'), '<html>new-bundle</html>', 'utf8');
+        if (dirtyDuringBuild) {
+          gitDirtyOutput = ' M server/local-edit.ts\n';
+        }
+        await fs.mkdir(targetClientDir, { recursive: true });
+        await fs.mkdir(targetServerDir, { recursive: true });
+        await fs.writeFile(path.join(targetClientDir, 'index.html'), '<html>new-bundle</html>', 'utf8');
+        await fs.writeFile(path.join(targetServerDir, 'index.js'), 'export const ok = true;\n', 'utf8');
         return { stdout: 'build ok\n', stderr: '' };
+      }
+      if (args[0] === '--check') {
+        return { stdout: '', stderr: '' };
       }
       return { stdout: '', stderr: '' };
     };
@@ -4251,23 +4288,40 @@ test('UpdateService: async 202 update jobs, bootId/frozen version, maintenance 5
       assert.equal(aheadRes.status, 409);
       gitAhead = 0;
 
-      // 4. R10-02 + R13-02: Build failure after git pull triggers automatic git reset --hard rollback + dist/ restoration,
-      //    and startWebuiUpdate() MUST NOT call GitHub Releases API while holding updateInFlight!
+      // 4. R10-02 + R13-02 + R01-05: Build failure inside isolated staging worktree NEVER touches live dist/,
+      //    live node_modules/, or HEAD, and startWebuiUpdate() MUST NOT call GitHub Releases API!
       const webuiReleaseCallsBeforeUpdate = webuiReleaseApiCalls;
+      mutateLockfileOnPull = true;
       failWebuiBuild = true;
+      executedCmds.length = 0;
       const rbStartRes = await fetch(`${base}/api/updates/webui`, { method: 'POST', headers });
       assert.equal(rbStartRes.status, 202);
       const rbJob = await waitForJobDone();
       assert.equal(rbJob.state, 'failed');
       assert.equal(rbJob.rolledBack, true);
-      assert.ok(rbJob.error?.includes('已自动回退'));
+      assert.ok(rbJob.error?.includes('均未受影响'));
       assert.equal(await fs.readFile(path.join(distClientDir, 'index.html'), 'utf8'), '<html>old-bundle</html>');
+      assert.equal(await fs.readFile(path.join(liveNodeModulesDir, 'marker.txt'), 'utf8'), 'old-deps');
       assert.equal(readPackageVersionFromDisk(tmpDir), '0.1.0');
+      assert.ok(!executedCmds.some((c) => c.includes('git merge') || c.includes('git reset')));
       assert.equal(restartModes.length, 0);
       assert.equal(webuiReleaseApiCalls, webuiReleaseCallsBeforeUpdate);
       failWebuiBuild = false;
 
-      // 5. R10-01 + R10-02: Clean retry succeeds -> state='restarting' with bootId, running /api/status stays frozen at 0.1.0!
+      // R01-05: Concurrent local tracked edit mid-build aborts cleanly without running git reset --hard!
+      dirtyDuringBuild = true;
+      executedCmds.length = 0;
+      const midDirtyStart = await fetch(`${base}/api/updates/webui`, { method: 'POST', headers });
+      assert.equal(midDirtyStart.status, 202);
+      const midDirtyJob = await waitForJobDone();
+      assert.equal(midDirtyJob.state, 'failed');
+      assert.equal(midDirtyJob.rolledBack, true);
+      assert.ok(midDirtyJob.error?.includes('保留您的本地修改'));
+      assert.ok(!executedCmds.some((c) => c.includes('git merge') || c.includes('git reset')));
+      dirtyDuringBuild = false;
+      gitDirtyOutput = '';
+
+      // 5. R10-01 + R10-02 + R01-05: Clean retry succeeds -> swaps staged dist + node_modules + pins git merge --ff-only!
       mutateLockfileOnPull = true;
       executedCmds.length = 0;
       const okStartRes = await fetch(`${base}/api/updates/webui`, { method: 'POST', headers });
@@ -4280,9 +4334,12 @@ test('UpdateService: async 202 update jobs, bootId/frozen version, maintenance 5
       assert.equal(okJob.restarting, true);
       assert.equal(okJob.fromVersion, '0.1.0');
       assert.equal(okJob.toVersion, '0.2.0');
-      assert.ok(executedCmds.some((c) => c.includes('git pull --ff-only')));
+      assert.ok(executedCmds.some((c) => c.includes('git worktree add --detach')));
+      assert.ok(executedCmds.some((c) => c.includes('git merge --ff-only')));
       assert.ok(executedCmds.some((c) => c.includes(' ci')));
       assert.ok(executedCmds.some((c) => c.includes(' run build')));
+      assert.equal(await fs.readFile(path.join(distClientDir, 'index.html'), 'utf8'), '<html>new-bundle</html>');
+      assert.equal(await fs.readFile(path.join(liveNodeModulesDir, 'marker.txt'), 'utf8'), 'new-deps');
 
       // Critical R10-01 invariant: old process's /api/status MUST still report frozen 0.1.0 + old bootId (not 0.2.0!)
       const statusBeforeExitRes = await fetch(`${base}/api/status`, { headers });
@@ -4442,5 +4499,650 @@ test('R13-01: fetchGitHubHttpsText enforces host/port allowlist and hard timeout
       sock.destroy();
     }
     await new Promise<void>((resolve) => proxyServer.close(() => resolve()));
+  }
+});
+
+test('R01-01: WorkspaceService Git status & diff enforce subdir boundaries, sensitive/rename filtering, and literal pathspecs', async () => {
+  const execFileAsync = promisify(execFile);
+  const tmpRepo = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-webui-r0101-'));
+  const git = (args: string[], cwd = tmpRepo) =>
+    execFileAsync('git', args, { cwd, windowsHide: true, encoding: 'utf8' });
+
+  try {
+    await git(['init']);
+    await git(['config', 'user.name', 'Test User']);
+    await git(['config', 'user.email', 'test@example.com']);
+
+    const subDir = path.join(tmpRepo, 'packages', 'app');
+    await fs.mkdir(subDir, { recursive: true });
+    await fs.writeFile(path.join(tmpRepo, 'outside.txt'), 'root-v1\n', 'utf8');
+    await fs.writeFile(path.join(subDir, 'safe.txt'), 'sub-v1\n', 'utf8');
+    await fs.writeFile(path.join(subDir, 'a.txt'), 'alpha-v1\n', 'utf8');
+    await fs.writeFile(path.join(subDir, '.env'), 'API_SECRET=super_secret_v1\n', 'utf8');
+    await git(['add', '-A']);
+    await git(['commit', '-m', 'init']);
+
+    // Mutate outside.txt (outside subdir), safe.txt, a.txt, and tracked .env (both unstaged & staged)
+    await fs.writeFile(path.join(tmpRepo, 'outside.txt'), 'root-v2-leak\n', 'utf8');
+    await fs.writeFile(path.join(subDir, 'safe.txt'), 'sub-v2-visible\n', 'utf8');
+    await fs.writeFile(path.join(subDir, 'a.txt'), 'alpha-v2\n', 'utf8');
+    await fs.writeFile(path.join(subDir, '.env'), 'API_SECRET=super_secret_v2\n', 'utf8');
+    await git(['add', 'packages/app/.env', 'outside.txt']);
+    await fs.writeFile(path.join(subDir, '.env'), 'API_SECRET=super_secret_v3\n', 'utf8');
+
+    const wsService = new WorkspaceService({
+      agySettingsPath: path.join(tmpRepo, 'no-settings.json'),
+      extraWorkspaces: [subDir],
+      projectRoot: subDir,
+    } as unknown as ServerConfig);
+
+    // 1. Status is scoped strictly to subDir and filters out .env and outside.txt
+    const st = await wsService.getGitStatus(subDir);
+    assert.equal(st.isRepo, true);
+    const statusPaths = st.files.map((f) => f.path);
+    assert.ok(statusPaths.includes('safe.txt'));
+    assert.ok(statusPaths.includes('a.txt'));
+    assert.ok(!statusPaths.some((p) => p.includes('outside.txt')));
+    assert.ok(!statusPaths.some((p) => p.includes('.env')));
+
+    // 2. Aggregate diff includes safe.txt/a.txt and NEVER leaks .env (staged or unstaged) or outside.txt
+    const agg = await wsService.getGitDiff(subDir);
+    assert.ok(agg.diff.includes('sub-v2-visible'));
+    assert.ok(!agg.diff.includes('super_secret'));
+    assert.ok(!agg.diff.includes('root-v2-leak'));
+    assert.ok(!agg.stagedDiff.includes('super_secret'));
+    assert.ok(!agg.stagedDiff.includes('root-v2-leak'));
+
+    // 3. Literal pathspec: glob-like filename "[a-z].txt" must NOT match a.txt
+    const globDiff = await wsService.getGitDiff(subDir, '[a-z].txt');
+    assert.equal(globDiff.diff, '');
+    assert.equal(globDiff.stagedDiff, '');
+
+    // 4. Staged rename `.env -> renamed.txt` must NOT leak .env content in aggregate OR single-file diff
+    await git(['checkout', 'HEAD', '--', 'packages/app/.env']);
+    await git(['mv', 'packages/app/.env', 'packages/app/renamed.txt']);
+    const afterRenameAgg = await wsService.getGitDiff(subDir);
+    assert.ok(!afterRenameAgg.stagedDiff.includes('super_secret'));
+    await assert.rejects(() => wsService.getGitDiff(subDir, 'renamed.txt'), /禁止查看敏感文件差异/);
+  } finally {
+    await fs.rm(tmpRepo, { recursive: true, force: true });
+  }
+});
+
+test('R01-02: SessionManager enforces current workspace trust on cached reads/subscriptions/mutations and rejects spoofed cold cwd', async () => {
+  const { EventEmitter } = await import('node:events');
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-webui-r0102-'));
+  const wsA = path.join(tmpDir, 'ws-a');
+  const wsB = path.join(tmpDir, 'ws-b');
+  await fs.mkdir(wsA, { recursive: true });
+  await fs.mkdir(wsB, { recursive: true });
+
+  try {
+    let trustedDirs = [wsA, wsB];
+    const norm = (p: string) => normalizeWorkspacePath(p);
+    const fakeWorkspaces = {
+      listTrusted: () =>
+        trustedDirs.map((p, i) => ({
+          id: `w-${i}`,
+          name: path.basename(p),
+          path: p,
+          normalizedPath: norm(p),
+          exists: true,
+          source: 'env' as const,
+        })),
+      assertTrusted: (raw: string) => {
+        const found = fakeWorkspaces.listTrusted().find((w) => w.normalizedPath === norm(raw));
+        if (!found) {
+          throw new Error(`Workspace is not in trustedWorkspaces allowlist: ${raw}`);
+        }
+        return found;
+      },
+    };
+
+    const fakeAcp = Object.assign(new EventEmitter(), {
+      async recycle() {},
+      async request(method: string, params: Record<string, unknown>) {
+        if (method === 'session/list') {
+          return {
+            sessions: [
+              { sessionId: 'sess-a', cwd: wsA, title: 'A' },
+              { sessionId: 'sess-untrusted', cwd: wsB, title: 'B' },
+            ],
+          };
+        }
+        if (method === 'session/new') {
+          return { sessionId: 'sess-a', configOptions: [], modes: { currentModeId: 'default', availableModes: [{ id: 'default', name: 'Default' }] } };
+        }
+        if (method === 'session/load') {
+          return { sessionId: String(params.sessionId), configOptions: [], modes: { currentModeId: 'default', availableModes: [{ id: 'default', name: 'Default' }] } };
+        }
+        return {};
+      },
+    });
+
+    const mgr = new SessionManager(fakeAcp as never, fakeWorkspaces as never, { initialMetaWaitMs: 0 });
+    await mgr.createSession(wsA);
+
+    const sentFrames: string[] = [];
+    const fakeSocket = {
+      readyState: 1,
+      OPEN: 1,
+      send: (data: string) => sentFrames.push(data),
+      on: () => {},
+    } as unknown as WebSocket;
+    mgr.registerSocket(fakeSocket);
+    await mgr.subscribe(fakeSocket, 'sess-a');
+    assert.equal(sentFrames.length, 1);
+
+    // Revoke wsA & wsB (keep only wsA for cold spoof check first, then revoke wsA!)
+    trustedDirs = [wsA];
+    // Cold load of sess-untrusted (belongs to wsB in ACP session/list) with spoofed trusted cwd=wsA MUST fail!
+    await assert.rejects(() => mgr.loadOrGetSession('sess-untrusted', wsA), /workspace mismatch/i);
+
+    // Now revoke wsA too: cached sess-a reads, subscriptions, and prompts MUST all fail & detach subscriber!
+    trustedDirs = [];
+    await assert.rejects(() => mgr.loadOrGetSession('sess-a'), /not in trustedWorkspaces/);
+    await assert.rejects(() => mgr.subscribe(fakeSocket, 'sess-a'), /not in trustedWorkspaces/);
+    await assert.rejects(() => mgr.acceptAndStartPrompt('sess-a', 'hello'), /not in trustedWorkspaces/);
+    assert.equal(mgr.getCachedSnapshot('sess-a'), null);
+    assert.ok(sentFrames.some((f) => f.includes('no longer in trustedWorkspaces')));
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('R01-03 & R01-04: AuthService persists sessionEpoch across restarts and evaluateCliPermission scans all deny rules despite parse errors', async () => {
+  // R01-03: Persisted epochFile keeps revoked cookies invalid across restarts
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-webui-r0103-'));
+  try {
+    const epochFile = path.join(tmpDir, '.agy-webui.epoch');
+    const token = 'strong-persistent-token-123456';
+    const auth1 = new AuthService(token, 'loopback', { epochFile });
+    const cookie1 = auth1.createSessionCookieValue();
+    assert.equal(auth1.verifySessionCookieValue(cookie1), true);
+
+    auth1.revokeAllSessions();
+    assert.equal(auth1.verifySessionCookieValue(cookie1), false);
+
+    // Simulate server restart with same AUTH_TOKEN & epochFile
+    const auth2 = new AuthService(token, 'loopback', { epochFile });
+    assert.equal(auth2.verifySessionCookieValue(cookie1), false);
+    const cookie2 = auth2.createSessionCookieValue();
+    assert.equal(auth2.verifySessionCookieValue(cookie2), true);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+
+  // R01-04: Unparseable deny rule BEFORE a valid matching deny rule MUST NOT downgrade deny -> ask
+  const denyDecision = evaluateCliPermission(
+    {
+      sessionCwd: 'D:\\Projects\\Demo\\repo',
+      platform: 'win32',
+      kind: 'execute',
+      rawInput: { CommandLine: 'rm -rf /tmp/x' },
+    },
+    {
+      allow: ['command(*)'],
+      deny: ['command(regex:\\p{L}+)', 'command(rm *)'],
+      ask: [],
+    }
+  );
+  assert.equal(denyDecision.action, 'deny');
+  assert.equal(denyDecision.matchedRule, 'command(rm *)');
+
+  // When NO valid deny rule matches, the unparseable deny rule still disables auto-allow (ask)
+  const askFallback = evaluateCliPermission(
+    {
+      sessionCwd: 'D:\\Projects\\Demo\\repo',
+      platform: 'win32',
+      kind: 'execute',
+      rawInput: { CommandLine: 'echo safe' },
+    },
+    {
+      allow: ['command(*)'],
+      deny: ['command(regex:\\p{L}+)', 'command(rm *)'],
+      ask: [],
+    }
+  );
+  assert.equal(askFallback.action, 'ask');
+  assert.match(askFallback.reason, /Unparseable deny rule/);
+});
+
+test('R01-06, R01-08 & R01-10: Prompt idempotency deduplicates retries, stateVersion increments monotonically, and missing attachments fail atomically', async () => {
+  const { EventEmitter } = await import('node:events');
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-webui-r0106-'));
+  const attachments = new AttachmentStore();
+  try {
+    let promptCalls = 0;
+    let releasePrompt: (() => void) | null = null;
+    const fakeAcp = Object.assign(new EventEmitter(), {
+      async recycle() {},
+      async request(method: string) {
+        if (method === 'session/new') return { sessionId: 'sess-idem', configOptions: [] };
+        if (method === 'session/prompt') {
+          promptCalls += 1;
+          await new Promise<void>((resolve) => {
+            releasePrompt = resolve;
+          });
+          return {};
+        }
+        return {};
+      },
+    });
+    const norm = normalizeWorkspacePath(tmpDir);
+    const fakeWorkspaces = {
+      listTrusted: () => [{ id: '1', name: 'tmp', path: tmpDir, normalizedPath: norm, exists: true, source: 'env' as const }],
+      assertTrusted: () => ({ id: '1', name: 'tmp', path: tmpDir, normalizedPath: norm, exists: true, source: 'env' as const }),
+    };
+
+    const mgr = new SessionManager(fakeAcp as never, fakeWorkspaces as never, {
+      initialMetaWaitMs: 0,
+      attachments,
+    });
+    await mgr.createSession(tmpDir);
+
+    // R01-10: One valid attachment + one missing attachment MUST fail atomically (zero ACP prompt calls)
+    const validAtt = await attachments.saveBuffer(Buffer.from('hello world'), 'note.txt', 'text/plain');
+    await assert.rejects(
+      () => mgr.acceptAndStartPrompt('sess-idem', 'with files', [], [validAtt.attachmentId, 'att_missing_12345']),
+      /以下附件已失效或无法读取/
+    );
+    assert.equal(promptCalls, 0);
+
+    // R01-06 & R01-08: Same clientMessageId returns identical message.id & stateVersion without invoking ACP twice
+    const ack1 = await mgr.acceptAndStartPrompt('sess-idem', 'run deploy', [], [validAtt.attachmentId], tmpDir, undefined, 'cm_retry_key_001');
+    const ack2 = await mgr.acceptAndStartPrompt('sess-idem', 'run deploy', [], [validAtt.attachmentId], tmpDir, undefined, 'cm_retry_key_001');
+    assert.equal(promptCalls, 1);
+    assert.equal(ack2.message.id, ack1.message.id);
+    assert.equal(ack2.stateVersion, ack1.stateVersion);
+    assert.equal(ack1.stateVersion, 1);
+
+    // Finish first turn -> stateVersion advances to 2; new clientMessageId launches second prompt at stateVersion 3
+    (releasePrompt as unknown as () => void)();
+    await ack1.completion;
+    assert.equal(mgr.getCachedSnapshot('sess-idem')?.stateVersion, 2);
+
+    const ack3 = await mgr.acceptAndStartPrompt('sess-idem', 'run deploy', [], [], tmpDir, undefined, 'cm_retry_key_002');
+    assert.equal(promptCalls, 2);
+    assert.notEqual(ack3.message.id, ack1.message.id);
+    assert.equal(ack3.stateVersion, 3);
+    (releasePrompt as unknown as () => void)();
+    await ack3.completion;
+  } finally {
+    attachments.dispose();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('R01-07, R01-09 & R01-11: Manual sync clears ACP registration on close, async subscribe respects unsubscribe, and idle eviction closes ACP sessions', async () => {
+  const { EventEmitter } = await import('node:events');
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-webui-r0107-'));
+  try {
+    let failNextLoad = false;
+    let loadCalls = 0;
+    const closedIds: string[] = [];
+    let delayLoadResolve: (() => void) | null = null;
+    let delayLoadSessionId = '';
+
+    const fakeAcp = Object.assign(new EventEmitter(), {
+      async recycle() {},
+      async request(method: string, params: Record<string, unknown>) {
+        if (method === 'session/list') {
+          return {
+            sessions: [
+              { sessionId: 's-active', cwd: tmpDir, title: 'Active' },
+              { sessionId: 's-sync', cwd: tmpDir, title: 'Sync' },
+              { sessionId: 's-sub-race', cwd: tmpDir, title: 'Race' },
+              { sessionId: 's-evict-1', cwd: tmpDir, title: 'E1' },
+              { sessionId: 's-evict-2', cwd: tmpDir, title: 'E2' },
+              { sessionId: 's-evict-3', cwd: tmpDir, title: 'E3' },
+            ],
+          };
+        }
+        if (method === 'session/close') {
+          closedIds.push(String(params.sessionId));
+          return {};
+        }
+        if (method === 'session/load') {
+          loadCalls += 1;
+          if (delayLoadSessionId && params.sessionId === delayLoadSessionId) {
+            await new Promise<void>((resolve) => {
+              delayLoadResolve = resolve;
+            });
+          }
+          if (failNextLoad) {
+            failNextLoad = false;
+            throw new Error('simulated reload failure');
+          }
+          return { sessionId: String(params.sessionId), configOptions: [] };
+        }
+        if (method === 'session/prompt') {
+          if (params.sessionId === 's-active') {
+            return new Promise(() => {}); // Keep s-active running so reload takes session/close path instead of recycle
+          }
+          return {};
+        }
+        return {};
+      },
+    });
+    const norm = normalizeWorkspacePath(tmpDir);
+    const fakeWorkspaces = {
+      listTrusted: () => [{ id: '1', name: 'tmp', path: tmpDir, normalizedPath: norm, exists: true, source: 'env' as const }],
+      assertTrusted: () => ({ id: '1', name: 'tmp', path: tmpDir, normalizedPath: norm, exists: true, source: 'env' as const }),
+    };
+
+    const mgr = new SessionManager(fakeAcp as never, fakeWorkspaces as never, {
+      initialMetaWaitMs: 0,
+      maxIdleSessions: 2,
+    });
+
+    // R01-07: Load s-active (keep running) and s-sync, then forceReload s-sync where close succeeds & load fails
+    await mgr.loadOrGetSession('s-active', tmpDir);
+    await mgr.acceptAndStartPrompt('s-active', 'stay busy');
+    await mgr.loadOrGetSession('s-sync', tmpDir);
+    const loadsBeforeSync = loadCalls;
+    failNextLoad = true;
+    await assert.rejects(() => mgr.loadOrGetSession('s-sync', tmpDir, true), /simulated reload failure/);
+    assert.ok(closedIds.includes('s-sync'));
+    assert.equal(loadCalls, loadsBeforeSync + 1);
+
+    // Next prompt on s-sync MUST re-mount via session/load because loadedInCurrentAcp was cleared on close!
+    await mgr.sendPrompt('s-sync', 'after failed reload');
+    assert.equal(loadCalls, loadsBeforeSync + 2);
+
+    // R01-09: Unsubscribing while async subscribe is awaiting session/load MUST suppress snapshot & subscription
+    const raceFrames: string[] = [];
+    const raceSocket = {
+      readyState: 1,
+      OPEN: 1,
+      send: (d: string) => raceFrames.push(d),
+      on: () => {},
+    } as unknown as WebSocket;
+    mgr.registerSocket(raceSocket);
+    delayLoadSessionId = 's-sub-race';
+    const subPromise = mgr.subscribe(raceSocket, 's-sub-race');
+    await new Promise((r) => setTimeout(r, 15));
+    mgr.unsubscribe(raceSocket, 's-sub-race');
+    delayLoadSessionId = '';
+    assert.ok(delayLoadResolve);
+    (delayLoadResolve as unknown as () => void)();
+    await subPromise;
+    assert.equal(raceFrames.length, 0);
+
+    // R01-11: Exceeding maxIdleSessions=2 evicts idle session AND invokes ACP session/close
+    closedIds.length = 0;
+    await mgr.loadOrGetSession('s-evict-1', tmpDir);
+    await mgr.loadOrGetSession('s-evict-2', tmpDir);
+    await mgr.loadOrGetSession('s-evict-3', tmpDir);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.ok(closedIds.length >= 1, `Expected evicted idle sessions to call ACP session/close, got ${closedIds.join(',')}`);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('R01-12 & R01-13: CliBridge drains/blocks subprocesses during CLI maintenance and separates Credits cache from passive usage refreshes', async () => {
+  const cfg = {
+    agyBin: 'agy',
+    agySettingsPath: '/nonexistent',
+    quotaCacheTtlMs: 300_000,
+    childEnv: process.env,
+    proxySummary: 'none',
+  } as unknown as ServerConfig;
+  const cli = new CliBridge(cfg);
+
+  // R01-13: Passive refresh (includeCredits=false) populates quota only; immediate explicit getUsage(true, true)
+  // reuses quota (no second /usage call) AND fetches /credits!
+  const cmdCalls: string[] = [];
+  (cli as unknown as { executeInfoCommand: (cmd: string) => Promise<unknown> }).executeInfoCommand = async (cmd: string) => {
+    cmdCalls.push(cmd);
+    if (cmd === 'usage') {
+      return {
+        command: 'usage',
+        status: 'SUCCESS',
+        response: 'ok',
+        data: {
+          groups: [
+            {
+              name: 'Gemini',
+              buckets: [{ id: 'gemini-5h', name: '5H', window: '5h', remaining_fraction: 0.9, reset_time: '' }],
+            },
+          ],
+        },
+      };
+    }
+    if (cmd === 'credits') {
+      return {
+        command: 'credits',
+        status: 'SUCCESS',
+        response: 'ok',
+        data: { remaining_credits: 1250 },
+      };
+    }
+    return { command: cmd, status: 'SUCCESS', response: 'ok' };
+  };
+
+  const passive = await cli.refreshUsageIfStale();
+  assert.ok(passive);
+  assert.equal(passive.credits, undefined);
+  assert.deepEqual(cmdCalls, ['usage']);
+
+  const explicit = await cli.getUsage(true, true);
+  assert.deepEqual(cmdCalls, ['usage', 'credits']);
+  assert.equal(explicit.credits?.remaining, 1250);
+  assert.equal(explicit.gemini5h?.remainingPercent, 90);
+
+  // R01-12: Maintenance block rejects new execAgy calls and waitForIdle waits for in-flight CLI query
+  let resolveSlowSize: ((v: string) => void) | null = null;
+  (cli as unknown as { fetchConversationSizesRaw: () => Promise<string> }).fetchConversationSizesRaw = () =>
+    new Promise<string>((resolve) => {
+      resolveSlowSize = resolve;
+    });
+  const slowQuery = cli.getConversationSizes(true);
+  cli.setMaintenanceBlocked(true);
+  assert.equal(await cli.waitForIdle(30), false);
+  (resolveSlowSize as unknown as (v: string) => void)('');
+  await slowQuery;
+  assert.equal(await cli.waitForIdle(200), true);
+  cli.setMaintenanceBlocked(false);
+});
+
+test('R14-01, R14-04 & R14-05: monotonic stateVersion across eviction, evicted idempotency trust guard, no-credits cooldown, and missing server dist guard', async () => {
+  const { EventEmitter } = await import('node:events');
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-webui-r14-'));
+  try {
+    // 1. R14-01 & R14-05a: Session stateVersion never regresses after idle eviction,
+    //    and evicted idempotency hits STILL enforce current workspace trust!
+    let trusted = true;
+    const norm = normalizeWorkspacePath(tmpDir);
+    const fakeWorkspaces = {
+      listTrusted: () =>
+        trusted
+          ? [{ id: '1', name: 'tmp', path: tmpDir, normalizedPath: norm, exists: true, source: 'env' as const }]
+          : [],
+      assertTrusted: (raw: string) => {
+        if (!trusted || normalizeWorkspacePath(raw) !== norm) {
+          throw new Error(`Workspace is not in trustedWorkspaces allowlist: ${raw}`);
+        }
+        return { id: '1', name: 'tmp', path: tmpDir, normalizedPath: norm, exists: true, source: 'env' as const };
+      },
+    };
+    const fakeAcp = Object.assign(new EventEmitter(), {
+      async recycle() {},
+      async request(method: string, params: Record<string, unknown>) {
+        if (method === 'session/list') {
+          return {
+            sessions: [
+              { sessionId: 's-v1', cwd: tmpDir, title: 'S1' },
+              { sessionId: 's-v2', cwd: tmpDir, title: 'S2' },
+            ],
+          };
+        }
+        if (method === 'session/load') {
+          return { sessionId: String(params.sessionId), configOptions: [] };
+        }
+        return {};
+      },
+    });
+    const mgr = new SessionManager(fakeAcp as never, fakeWorkspaces as never, {
+      initialMetaWaitMs: 0,
+      maxIdleSessions: 1,
+    });
+
+    await mgr.loadOrGetSession('s-v1', tmpDir);
+    const ack = await mgr.acceptAndStartPrompt('s-v1', 'hello', [], [], tmpDir, undefined, 'cm_r14_evict_01');
+    await ack.completion;
+    const verBeforeEvict = mgr.getCachedSnapshot('s-v1')?.stateVersion ?? 0;
+    assert.ok(verBeforeEvict >= 2);
+
+    // Loading s-v2 evicts idle s-v1 (maxIdleSessions = 1)
+    await mgr.loadOrGetSession('s-v2', tmpDir);
+    assert.equal(mgr.getCachedSnapshot('s-v1'), null);
+
+    // Reloading s-v1 MUST continue monotonically above verBeforeEvict (never regress to 0!)
+    const reloadedSnap = await mgr.loadOrGetSession('s-v1', tmpDir);
+    assert.ok(
+      (reloadedSnap.stateVersion ?? 0) > verBeforeEvict,
+      `Expected reloaded stateVersion > ${verBeforeEvict}, got ${reloadedSnap.stateVersion}`
+    );
+
+    // Evict s-v1 again, revoke workspace trust, and retry with cached clientMessageId -> MUST reject!
+    await mgr.loadOrGetSession('s-v2', tmpDir);
+    assert.equal(mgr.getCachedSnapshot('s-v1'), null);
+    trusted = false;
+    await assert.rejects(
+      () => mgr.acceptAndStartPrompt('s-v1', 'hello', [], [], tmpDir, undefined, 'cm_r14_evict_01'),
+      /not in trustedWorkspaces/
+    );
+
+    // 2. R14-04: CliBridge.ensureCredits caches `undefined` (no-Credits account) & short error backoff
+    const cfg = {
+      agyBin: 'agy',
+      agySettingsPath: '/nonexistent',
+      quotaCacheTtlMs: 300_000,
+      childEnv: process.env,
+      proxySummary: 'none',
+    } as unknown as ServerConfig;
+    const cliNoCredits = new CliBridge(cfg);
+    let creditsCalls = 0;
+    let failCredits = false;
+    (cliNoCredits as unknown as { executeInfoCommand: (cmd: string) => Promise<unknown> }).executeInfoCommand = async (
+      cmd: string
+    ) => {
+      if (cmd === 'usage') {
+        return {
+          command: 'usage',
+          status: 'SUCCESS',
+          response: 'ok',
+          data: { groups: [{ name: 'Gemini', buckets: [] }] },
+        };
+      }
+      if (cmd === 'credits') {
+        creditsCalls += 1;
+        if (failCredits) {
+          return { command: 'credits', status: 'ERROR', response: '', error: 'upstream 503' };
+        }
+        return { command: 'credits', status: 'SUCCESS', response: 'none', data: {} };
+      }
+      return { command: cmd, status: 'SUCCESS', response: 'ok' };
+    };
+
+    // Passive refresh populates usage only; first explicit refresh calls credits once and caches undefined
+    await cliNoCredits.refreshUsageIfStale();
+    assert.equal(creditsCalls, 0);
+    const u1 = await cliNoCredits.getUsage(true, true);
+    assert.equal(u1.credits, undefined);
+    assert.equal(creditsCalls, 1);
+    // Second explicit refresh within 60s cooldown MUST NOT re-spawn /credits!
+    await cliNoCredits.getUsage(true, true);
+    assert.equal(creditsCalls, 1);
+
+    // Error backoff on /credits prevents rapid hammering
+    const cliErrCredits = new CliBridge(cfg);
+    creditsCalls = 0;
+    failCredits = true;
+    (cliErrCredits as unknown as { executeInfoCommand: (cmd: string) => Promise<unknown> }).executeInfoCommand = (
+      cliNoCredits as unknown as { executeInfoCommand: (cmd: string) => Promise<unknown> }
+    ).executeInfoCommand;
+    await cliErrCredits.refreshUsageIfStale();
+    await cliErrCredits.getUsage(true, true);
+    assert.equal(creditsCalls, 1);
+    await cliErrCredits.getUsage(true, true);
+    assert.equal(creditsCalls, 1);
+
+    // 3. R14-05b: UpdateService aborts staging swap when dist/server/server/index.js existed before but is missing in staging
+    const updRoot = path.join(tmpDir, 'upd');
+    await fs.mkdir(path.join(updRoot, 'dist', 'client'), { recursive: true });
+    await fs.mkdir(path.join(updRoot, 'dist', 'server', 'server'), { recursive: true });
+    await fs.writeFile(path.join(updRoot, 'package.json'), JSON.stringify({ name: 'agy-webui', version: '0.1.0' }), 'utf8');
+    await fs.writeFile(path.join(updRoot, 'package-lock.json'), '{"rev":1}', 'utf8');
+    await fs.writeFile(path.join(updRoot, 'dist', 'client', 'index.html'), '<html>old</html>', 'utf8');
+    await fs.writeFile(path.join(updRoot, 'dist', 'server', 'server', 'index.js'), 'export const oldSrv = true;\n', 'utf8');
+
+    const incompleteBuildRunner: CommandRunner = async (command, args, options) => {
+      if (command === 'git') {
+        const sub = args[0];
+        if (sub === 'rev-parse' && args[1] === '--is-inside-work-tree') return { stdout: 'true\n', stderr: '' };
+        if (sub === 'rev-parse' && args[1] === '--abbrev-ref' && args[2] === 'HEAD') return { stdout: 'main\n', stderr: '' };
+        if (sub === 'rev-parse' && args[1] === 'HEAD') return { stdout: 'aaa1111222233334444555566667777888899990\n', stderr: '' };
+        if (sub === 'rev-parse' && args[1] === 'origin/main') return { stdout: 'bbb2222333344445555666677778888999900001\n', stderr: '' };
+        if (sub === 'rev-parse' && args[1] === '--short') return { stdout: 'aaa1111\n', stderr: '' };
+        if (sub === 'rev-parse' && args.includes('@{u}')) return { stdout: 'origin/main\n', stderr: '' };
+        if (sub === 'status') return { stdout: '', stderr: '' };
+        if (sub === 'fetch') return { stdout: '', stderr: '' };
+        if (sub === 'rev-list') return { stdout: '0\t1\n', stderr: '' };
+        if (sub === 'worktree' && args[1] === 'add') {
+          await fs.mkdir(args[3], { recursive: true });
+          await fs.writeFile(path.join(args[3], 'package.json'), JSON.stringify({ name: 'agy-webui', version: '0.2.0' }), 'utf8');
+          await fs.writeFile(path.join(args[3], 'package-lock.json'), '{"rev":1}', 'utf8');
+          return { stdout: '', stderr: '' };
+        }
+        if (sub === 'worktree' && args[1] === 'remove') {
+          await fs.rm(args[3], { recursive: true, force: true });
+          return { stdout: '', stderr: '' };
+        }
+      }
+      if (args.includes('build')) {
+        // Deliberately write client index.html ONLY (omit dist/server/server/index.js!)
+        const cwdDir = options.cwd || updRoot;
+        await fs.mkdir(path.join(cwdDir, 'dist', 'client'), { recursive: true });
+        await fs.writeFile(path.join(cwdDir, 'dist', 'client', 'index.html'), '<html>new</html>', 'utf8');
+        return { stdout: 'partial build\n', stderr: '' };
+      }
+      return { stdout: '', stderr: '' };
+    };
+
+    const upd = new UpdateService(
+      {
+        host: '127.0.0.1',
+        port: 3080,
+        agyBin: 'agy',
+        agySettingsPath: '/nonexistent',
+        projectRoot: updRoot,
+        childEnv: process.env,
+        enableSelfUpdate: true,
+        selfUpdateRestartMode: 'exit',
+        processPerSession: false,
+      } as unknown as ServerConfig,
+      { getStatus: () => ({ connected: true, serverName: 'ACP', version: '1.5.22', stderrTail: [] }) } as unknown as AcpClient,
+      { async getVersion() { return '1.5.22'; } } as unknown as CliBridge,
+      { hasAnyActiveWork: () => false } as unknown as SessionManager,
+      { runCommand: incompleteBuildRunner }
+    );
+
+    await upd.startWebuiUpdate();
+    for (let i = 0; i < 60 && upd.getUpdateStatus().state === 'running'; i++) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    const finalStatus = upd.getUpdateStatus();
+    assert.equal(finalStatus.state, 'failed');
+    assert.equal(finalStatus.rolledBack, true);
+    assert.match(finalStatus.error || '', /dist\/server\/server\/index\.js/);
+    assert.equal(
+      await fs.readFile(path.join(updRoot, 'dist', 'server', 'server', 'index.js'), 'utf8'),
+      'export const oldSrv = true;\n'
+    );
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });

@@ -23,13 +23,14 @@ import { CustomSelect } from './CustomSelect';
 import type { ImagePreviewTarget } from './ImageLightbox';
 
 interface ComposerProps {
+  sessionId: string | null;
   cwd: string;
   isRunning: boolean;
   disabled: boolean;
   configOptions: AcpConfigOption[];
   modes: AcpModesState | null;
   availableCommands: AcpSlashCommand[];
-  onSend: (text: string, files: File[]) => Promise<boolean>;
+  onSend: (text: string, files: File[], clientMessageId?: string) => Promise<boolean>;
   onCancel: () => void;
   onSetConfig: (configId: string, value: string) => void;
   onSetMode: (modeId: string) => void;
@@ -65,6 +66,13 @@ function formatFileSize(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+function createClientMessageId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `cm_${crypto.randomUUID().replace(/-/g, '')}`;
+  }
+  return `cm_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 12)}`;
+}
+
 function triggerViewportResync(): void {
   if (typeof window !== 'undefined') {
     window.dispatchEvent(new Event('agy:resync-viewport'));
@@ -89,6 +97,7 @@ function useIsTouchDevice(): boolean {
 }
 
 export function Composer({
+  sessionId,
   cwd,
   isRunning,
   disabled,
@@ -118,6 +127,12 @@ export function Composer({
   const textareaRef = inputRef || internalTextareaRef;
   const imageInputRef = useRef<HTMLInputElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const sessionIdRef = useRef<string | null>(sessionId);
+  const pendingSubmitRef = useRef<{ signature: string; clientMessageId: string } | null>(null);
+
+  useEffect(() => {
+    sessionIdRef.current = sessionId;
+  }, [sessionId]);
   const attachMenuRef = useRef<HTMLDivElement | null>(null);
   const attachmentsRef = useRef<PendingAttachment[]>([]);
 
@@ -276,17 +291,31 @@ export function Composer({
     const payloadItems = attachments;
     const payloadIds = new Set(payloadItems.map((a) => a.id));
     const payloadFiles = payloadItems.map((a) => a.file);
+    const submitSignature = JSON.stringify([sessionId ?? '', cwd, payloadText, payloadItems.map((a) => a.id)]);
+    const clientMessageId =
+      pendingSubmitRef.current && pendingSubmitRef.current.signature === submitSignature
+        ? pendingSubmitRef.current.clientMessageId
+        : createClientMessageId();
+    pendingSubmitRef.current = { signature: submitSignature, clientMessageId };
     setAttachMenuOpen(false);
     setSending(true);
     try {
-      const ok = await onSend(payloadText, payloadFiles);
+      const ok = await onSend(payloadText, payloadFiles, clientMessageId);
       if (ok) {
+        pendingSubmitRef.current = null;
         for (const item of payloadItems) {
           if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
         }
         setText('');
         setAttachments((prev) => prev.filter((a) => !payloadIds.has(a.id)));
         setActiveMention(null);
+      } else {
+        // Rebind signature to current sessionId in case a draft submit created a new session before timing out
+        const latestSessionId = sessionIdRef.current;
+        pendingSubmitRef.current = {
+          signature: JSON.stringify([latestSessionId ?? '', cwd, payloadText, payloadItems.map((a) => a.id)]),
+          clientMessageId,
+        };
       }
     } finally {
       setSending(false);

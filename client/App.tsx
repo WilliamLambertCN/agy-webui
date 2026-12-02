@@ -195,6 +195,7 @@ export default function App() {
         </div>
 
         <Composer
+          sessionId={ui.activeSession?.sessionId || null}
           cwd={activeCwd}
           isRunning={Boolean(ui.activeSession?.isRunning)}
           disabled={false}

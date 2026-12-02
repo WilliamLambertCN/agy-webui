@@ -4,7 +4,6 @@ import fs from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
 import type net from 'node:net';
-import os from 'node:os';
 import path from 'node:path';
 import tls from 'node:tls';
 import { promisify } from 'node:util';
@@ -546,6 +545,20 @@ function extractCommandErrorLogs(err: unknown): string {
     parts.push(e.message.trim());
   }
   return clampLogOutput(parts.join('\n'));
+}
+
+function moveDirSafe(src: string, dest: string): void {
+  try {
+    fs.renameSync(src, dest);
+  } catch (err) {
+    const code = (err as { code?: string } | null)?.code;
+    if (code === 'EXDEV' || code === 'EPERM' || code === 'EBUSY') {
+      fs.cpSync(src, dest, { recursive: true });
+      fs.rmSync(src, { recursive: true, force: true });
+      return;
+    }
+    throw err;
+  }
 }
 
 function sha256FileSync(filePath: string): string | null {
@@ -1129,6 +1142,7 @@ export class UpdateService {
     }
 
     this.cliMaintenanceActive = true;
+    this.cli.setMaintenanceBlocked?.(true);
     this.currentJob = {
       jobId,
       kind: 'cli',
@@ -1152,6 +1166,7 @@ export class UpdateService {
     let resumeWarning: string | undefined;
 
     try {
+      this.cli.setMaintenanceBlocked?.(true);
       if (fromVersion === 'unknown') {
         fromVersion = await this.getCurrentCliVersion(false).catch(() => 'unknown');
         if (this.currentJob.jobId === jobId) {
@@ -1159,8 +1174,16 @@ export class UpdateService {
         }
       }
 
-      this.currentJob = { ...this.currentJob, phase: '正在暂停 agy acp 释放进程锁...' };
-      await this.acp.stopForMaintenance();
+      this.currentJob = { ...this.currentJob, phase: '正在暂停 agy acp 并等待进行中的 CLI 查询退出...' };
+      const [, cliDrained] = await Promise.all([
+        this.acp.stopForMaintenance(),
+        typeof this.cli.waitForIdle === 'function' ? this.cli.waitForIdle(15_000) : Promise.resolve(true),
+      ]);
+      if (!cliDrained) {
+        throw new Error(
+          '等待已启动的 CLI 查询进程退出超时（15s），为避免 Windows 文件锁冲突已取消本次 agy update，请稍后重试'
+        );
+      }
 
       this.currentJob = { ...this.currentJob, phase: '正在执行 agy update...' };
       const res = await this.runCommand(this.config.agyBin, ['update'], {
@@ -1184,6 +1207,7 @@ export class UpdateService {
         resumeWarning = `CLI 更新执行完成，但自动恢复 agy acp 连接失败（${reason}），请稍后检查本机服务状态或手动重启`;
       }
       this.cliMaintenanceActive = false;
+      this.cli.setMaintenanceBlocked?.(false);
     }
 
     try {
@@ -1323,13 +1347,26 @@ export class UpdateService {
     const gitEnv = this.getGitEnv();
     const npmEnv = buildNpmEnv(this.config.childEnv);
     const logs: string[] = [];
-    const distDir = path.join(projectRoot, 'dist');
-    let distBackupRoot: string | null = null;
-    let distBackupDir: string | null = null;
+    const liveDistDir = path.join(projectRoot, 'dist');
+    const liveNodeModulesDir = path.join(projectRoot, 'node_modules');
+    const stagingDir = path.join(projectRoot, `.agy-update-stage-${jobId}`);
+    const backupRoot = path.join(projectRoot, `.agy-update-bak-${jobId}`);
+    const distBackupDir = path.join(backupRoot, 'dist');
+    const nmBackupDir = path.join(backupRoot, 'node_modules');
+
+    const hadDistBefore = fs.existsSync(path.join(liveDistDir, 'client', 'index.html'));
+    const hadServerDistBefore = fs.existsSync(path.join(liveDistDir, 'server', 'server', 'index.js'));
+    const hadNodeModulesBefore = fs.existsSync(liveNodeModulesDir);
+
     let prevHead: string | null = null;
-    let pulled = false;
+    let worktreeAdded = false;
+    let linkedStagedNodeModules = false;
+    let gitAdvanced = false;
+    let nodeModulesSwapped = false;
+    let distSwapped = false;
     let npmInstallAttempted = false;
     let restartScheduled = false;
+    let preserveBackupForManualRecovery = false;
 
     const flushLogs = (phase?: string) => {
       if (this.currentJob.jobId !== jobId) return;
@@ -1341,63 +1378,146 @@ export class UpdateService {
     };
 
     try {
-      const headRes = await this.runCommand('git', ['rev-parse', 'HEAD'], {
-        cwd: projectRoot,
-        env: gitEnv,
-        timeoutMs: 8_000,
-      });
+      const upstreamRef = state.upstream || 'origin/main';
+      const [headRes, targetRes] = await Promise.all([
+        this.runCommand('git', ['rev-parse', 'HEAD'], { cwd: projectRoot, env: gitEnv, timeoutMs: 8_000 }),
+        this.runCommand('git', ['rev-parse', upstreamRef], { cwd: projectRoot, env: gitEnv, timeoutMs: 8_000 }),
+      ]);
       const parsedHead = headRes.stdout.trim();
+      const targetHead = targetRes.stdout.trim();
       if (/^[0-9a-f]{7,64}$/i.test(parsedHead)) {
         prevHead = parsedHead;
       }
-
-      if (fs.existsSync(distDir)) {
-        distBackupRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-webui-dist-bak-'));
-        distBackupDir = path.join(distBackupRoot, 'dist');
-        fs.cpSync(distDir, distBackupDir, { recursive: true });
+      if (!/^[0-9a-f]{7,64}$/i.test(targetHead)) {
+        throw new Error(`无法解析远端目标提交哈希（${upstreamRef}）`);
       }
 
-      const lockPath = path.join(projectRoot, 'package-lock.json');
-      const lockHashBefore = sha256FileSync(lockPath);
-
-      flushLogs('正在拉取最新代码 (git pull --ff-only)...');
-      const pullRes = await this.runCommand('git', ['pull', '--ff-only'], {
+      // Stage 1: Build & verify completely inside an isolated git worktree so live dist/,
+      // node_modules/, Git HEAD, and any concurrent local edits remain untouched on failure (R01-05).
+      flushLogs('正在创建隔离构建工作区 (git worktree)...');
+      logs.push(`$ git worktree add --detach ${path.basename(stagingDir)} ${targetHead.slice(0, 12)}`);
+      await this.runCommand('git', ['worktree', 'add', '--detach', stagingDir, targetHead], {
         cwd: projectRoot,
         env: gitEnv,
-        timeoutMs: 60_000,
+        timeoutMs: 30_000,
       });
-      pulled = true;
-      logs.push('$ git pull --ff-only');
-      if (pullRes.stdout.trim()) logs.push(pullRes.stdout.trim());
-      if (pullRes.stderr.trim()) logs.push(pullRes.stderr.trim());
-      flushLogs();
+      worktreeAdded = true;
 
-      const lockHashAfter = sha256FileSync(lockPath);
+      const liveLockHash = sha256FileSync(path.join(projectRoot, 'package-lock.json'));
+      const stagedLockHash = sha256FileSync(path.join(stagingDir, 'package-lock.json'));
+      const lockChanged = liveLockHash !== stagedLockHash;
+      const stagedNodeModulesDir = path.join(stagingDir, 'node_modules');
       const npmCmd = resolveNpmCommand();
-      if (lockHashBefore !== lockHashAfter) {
+
+      if (lockChanged) {
         npmInstallAttempted = true;
-        const npmArgs = lockHashAfter ? ['ci'] : ['install'];
-        logs.push(`$ npm ${npmArgs.join(' ')}`);
-        flushLogs(`检测到依赖变更，正在执行 npm ${npmArgs.join(' ')}...`);
+        const npmArgs = stagedLockHash ? ['ci'] : ['install'];
+        logs.push(`$ npm ${npmArgs.join(' ')} (staging)`);
+        flushLogs(`检测到依赖变更，正在隔离目录执行 npm ${npmArgs.join(' ')}...`);
         const installRes = await this.runCommand(npmCmd.command, [...npmCmd.prefixArgs, ...npmArgs], {
-          cwd: projectRoot,
+          cwd: stagingDir,
           env: npmEnv,
           timeoutMs: 180_000,
         });
         if (installRes.stdout.trim()) logs.push(installRes.stdout.trim());
         if (installRes.stderr.trim()) logs.push(installRes.stderr.trim());
         flushLogs();
+      } else if (hadNodeModulesBefore && !fs.existsSync(stagedNodeModulesDir)) {
+        fs.symlinkSync(
+          liveNodeModulesDir,
+          stagedNodeModulesDir,
+          process.platform === 'win32' ? 'junction' : 'dir'
+        );
+        linkedStagedNodeModules = true;
       }
 
-      logs.push('$ npm run build');
-      flushLogs('正在构建前端与服务端 (npm run build)...');
+      logs.push('$ npm run build (staging)');
+      flushLogs('正在隔离目录构建前端与服务端 (npm run build)...');
       const buildRes = await this.runCommand(npmCmd.command, [...npmCmd.prefixArgs, 'run', 'build'], {
-        cwd: projectRoot,
+        cwd: stagingDir,
         env: npmEnv,
         timeoutMs: 180_000,
       });
       if (buildRes.stdout.trim()) logs.push(buildRes.stdout.trim());
       if (buildRes.stderr.trim()) logs.push(buildRes.stderr.trim());
+      flushLogs();
+
+      const stagedDistDir = path.join(stagingDir, 'dist');
+      const stagedClientIndex = path.join(stagedDistDir, 'client', 'index.html');
+      const stagedServerEntry = path.join(stagedDistDir, 'server', 'server', 'index.js');
+      if (!fs.existsSync(stagedClientIndex)) {
+        throw new Error('隔离构建产物缺少 dist/client/index.html，已中止切换');
+      }
+      if (hadServerDistBefore && !fs.existsSync(stagedServerEntry)) {
+        throw new Error('隔离构建产物缺少 dist/server/server/index.js，已中止切换');
+      }
+      if (fs.existsSync(stagedServerEntry)) {
+        logs.push('$ node --check dist/server/server/index.js (staging)');
+        flushLogs('正在校验新版本服务端入口语法...');
+        await this.runCommand(process.execPath, ['--check', stagedServerEntry], {
+          cwd: stagingDir,
+          env: npmEnv,
+          timeoutMs: 15_000,
+        });
+      }
+
+      // Pre-swap guards: verify no sessions started AND no local tracked edits appeared mid-build
+      if (this.sessions.hasAnyActiveWork()) {
+        throw new UpdateError(
+          '隔离构建已完成，但检测到活跃会话或待处理审批，已中止切换（原有运行版本未受影响），请待空闲后重试。',
+          409
+        );
+      }
+      const [statusAfterBuild, headAfterBuild] = await Promise.all([
+        this.runCommand('git', ['status', '--porcelain', '--untracked-files=no'], {
+          cwd: projectRoot,
+          env: gitEnv,
+          timeoutMs: 8_000,
+        }),
+        this.runCommand('git', ['rev-parse', 'HEAD'], {
+          cwd: projectRoot,
+          env: gitEnv,
+          timeoutMs: 8_000,
+        }),
+      ]);
+      const dirtyAfterBuild = parseGitStatusDirtySummary(statusAfterBuild.stdout);
+      if (dirtyAfterBuild.files.length > 0) {
+        throw new UpdateError(
+          `构建期间检测到本地源码出现新的未提交改动（${dirtyAfterBuild.files.slice(0, 5).join(', ')}），已中止切换并保留您的本地修改。`,
+          409
+        );
+      }
+      if (prevHead && headAfterBuild.stdout.trim() !== prevHead) {
+        throw new UpdateError('构建期间本地 Git HEAD 已变更，已中止切换以防覆盖本地提交。', 409);
+      }
+
+      // Stage 2: Atomic swap into live projectRoot (pinned to the exact verified targetHead)
+      flushLogs('隔离构建校验通过，正在切换新版本产物...');
+      fs.mkdirSync(backupRoot, { recursive: true });
+
+      logs.push(`$ git merge --ff-only ${targetHead.slice(0, 12)}`);
+      const mergeRes = await this.runCommand('git', ['merge', '--ff-only', targetHead], {
+        cwd: projectRoot,
+        env: gitEnv,
+        timeoutMs: 30_000,
+      });
+      gitAdvanced = true;
+      if (mergeRes.stdout.trim()) logs.push(mergeRes.stdout.trim());
+      if (mergeRes.stderr.trim()) logs.push(mergeRes.stderr.trim());
+
+      if (lockChanged && fs.existsSync(stagedNodeModulesDir)) {
+        if (fs.existsSync(liveNodeModulesDir)) {
+          moveDirSafe(liveNodeModulesDir, nmBackupDir);
+        }
+        moveDirSafe(stagedNodeModulesDir, liveNodeModulesDir);
+        nodeModulesSwapped = true;
+      }
+
+      if (fs.existsSync(liveDistDir)) {
+        moveDirSafe(liveDistDir, distBackupDir);
+      }
+      moveDirSafe(stagedDistDir, liveDistDir);
+      distSwapped = true;
 
       // Read updated version directly from disk WITHOUT mutating the running process's cached version
       const toVersion = readPackageVersionFromDisk(projectRoot);
@@ -1411,24 +1531,6 @@ export class UpdateService {
         toCommit = newHeadRes.stdout.trim() || toCommit;
       } catch {
         // Keep latestCommit fallback
-      }
-
-      // Secondary defense-in-depth busy check right before triggering restart
-      if (this.sessions.hasAnyActiveWork()) {
-        this.cachedCheck = null;
-        this.currentJob = {
-          ...this.currentJob,
-          state: 'failed',
-          phase: '构建完成但已取消自动重启',
-          finishedAt: new Date().toISOString(),
-          updated: true,
-          restarting: false,
-          toVersion,
-          toCommit,
-          output: clampLogOutput(logs.join('\n')),
-          error: '代码拉取与构建已完成，但检测到活跃会话或待处理审批，已取消自动重启，请待空闲后手动重启服务。',
-        };
-        return;
       }
 
       this.cachedCheck = null;
@@ -1466,40 +1568,90 @@ export class UpdateService {
       const detail = err instanceof UpdateError ? err.message : extractCommandErrorLogs(err);
       if (detail) logs.push(detail);
 
-      let rolledBack = false;
-      if (pulled && prevHead) {
-        flushLogs('构建失败，正在自动回退至更新前版本...');
+      const touchedLiveTree = gitAdvanced || nodeModulesSwapped || distSwapped;
+      let rolledBack = !touchedLiveTree;
+
+      if (touchedLiveTree) {
+        flushLogs('产物切换失败，正在回退并校验旧版本完整性...');
+        let distRestored = true;
+        let nmRestored = true;
+        let gitRestored = true;
+
         try {
-          logs.push(`$ git reset --hard ${prevHead} (rollback)`);
-          await this.runCommand('git', ['reset', '--hard', prevHead], {
-            cwd: projectRoot,
-            env: gitEnv,
-            timeoutMs: 15_000,
-          });
-          if (distBackupDir && fs.existsSync(distBackupDir)) {
-            fs.rmSync(distDir, { recursive: true, force: true });
-            fs.cpSync(distBackupDir, distDir, { recursive: true });
+          if (fs.existsSync(distBackupDir)) {
+            fs.rmSync(liveDistDir, { recursive: true, force: true });
+            moveDirSafe(distBackupDir, liveDistDir);
           }
-          rolledBack = true;
-          logs.push('[rollback] 已回退源码至更新前提交并恢复 dist 构建产物，可稍后重试更新。');
         } catch (rbErr) {
-          logs.push(`[rollback failed] ${extractCommandErrorLogs(rbErr)}`);
+          distRestored = false;
+          logs.push(`[rollback dist failed] ${extractCommandErrorLogs(rbErr)}`);
         }
+
+        try {
+          if (fs.existsSync(nmBackupDir)) {
+            fs.rmSync(liveNodeModulesDir, { recursive: true, force: true });
+            moveDirSafe(nmBackupDir, liveNodeModulesDir);
+          }
+        } catch (rbErr) {
+          nmRestored = false;
+          logs.push(`[rollback node_modules failed] ${extractCommandErrorLogs(rbErr)}`);
+        }
+
+        if (gitAdvanced && prevHead) {
+          try {
+            const stRes = await this.runCommand('git', ['status', '--porcelain', '--untracked-files=no'], {
+              cwd: projectRoot,
+              env: gitEnv,
+              timeoutMs: 8_000,
+            });
+            const unexpectedDirty = parseGitStatusDirtySummary(stRes.stdout).files;
+            if (unexpectedDirty.length > 0) {
+              gitRestored = false;
+              logs.push(
+                `[rollback skipped git reset] 检测到本地跟踪文件有未提交改动（${unexpectedDirty.slice(0, 5).join(', ')}），为避免丢失修改未执行 git reset --hard。`
+              );
+            } else {
+              logs.push(`$ git reset --hard ${prevHead} (rollback)`);
+              await this.runCommand('git', ['reset', '--hard', prevHead], {
+                cwd: projectRoot,
+                env: gitEnv,
+                timeoutMs: 15_000,
+              });
+            }
+          } catch (rbErr) {
+            gitRestored = false;
+            logs.push(`[rollback git failed] ${extractCommandErrorLogs(rbErr)}`);
+          }
+        }
+
+        const oldClientIntact = !hadDistBefore || fs.existsSync(path.join(liveDistDir, 'client', 'index.html'));
+        const oldServerIntact =
+          !hadServerDistBefore || fs.existsSync(path.join(liveDistDir, 'server', 'server', 'index.js'));
+        const oldNmIntact = !hadNodeModulesBefore || fs.existsSync(liveNodeModulesDir);
+        rolledBack = distRestored && nmRestored && gitRestored && oldClientIntact && oldServerIntact && oldNmIntact;
+        if (rolledBack) {
+          logs.push('[rollback] 已完整恢复旧版本源码、依赖与 dist 产物，并通过启动产物校验。');
+        } else {
+          preserveBackupForManualRecovery = true;
+          logs.push(`[rollback incomplete] 备份目录已保留在 ${path.basename(backupRoot)}，请在终端检查后手动恢复。`);
+        }
+      } else {
+        logs.push('[staging] 隔离构建阶段已中止，运行中的旧版本源码、依赖与 dist 产物均未被修改。');
       }
 
       const summaryReason = detail || (err instanceof Error ? err.message : String(err));
-      const npmHint = npmInstallAttempted ? '；如依赖安装中途中断，可再次重试或在终端手动执行 npm ci' : '';
-      const errorMessage = rolledBack
-        ? `WebUI 自动更新失败，已自动回退至更新前版本（旧服务仍正常运行，可稍后重试${npmHint}）：${summaryReason}`
-        : pulled
-          ? `WebUI 自动更新失败且自动回滚未完全成功，请在终端检查仓库与 dist 状态后手动执行 npm run build：${summaryReason}`
-          : `WebUI 拉取更新失败（旧服务未受影响）：${summaryReason}`;
+      const npmHint = npmInstallAttempted ? '；如依赖安装中途中断，可稍后重试或在终端手动执行 npm ci' : '';
+      const errorMessage = !touchedLiveTree
+        ? `WebUI 隔离构建未通过（运行中的旧版本、依赖与本地文件均未受影响${npmHint}）：${summaryReason}`
+        : rolledBack
+          ? `WebUI 切换失败，已完整回退至更新前版本并校验旧产物完好（可稍后重试${npmHint}）：${summaryReason}`
+          : `WebUI 更新失败且回滚未完全通过完整性校验，请在终端检查仓库、node_modules 与 dist 状态：${summaryReason}`;
 
       this.cachedCheck = null;
       this.currentJob = {
         ...this.currentJob,
         state: 'failed',
-        phase: rolledBack ? '更新失败（已自动回退）' : '更新失败',
+        phase: !touchedLiveTree ? '隔离构建失败（旧版本未受影响）' : rolledBack ? '更新失败（已完整回退）' : '更新失败（需人工检查）',
         finishedAt: new Date().toISOString(),
         updated: false,
         restarting: false,
@@ -1508,11 +1660,36 @@ export class UpdateService {
         error: errorMessage,
       };
     } finally {
-      if (distBackupRoot) {
+      if (linkedStagedNodeModules) {
         try {
-          fs.rmSync(distBackupRoot, { recursive: true, force: true });
+          fs.unlinkSync(path.join(stagingDir, 'node_modules'));
         } catch {
-          // Best-effort temp cleanup
+          // Best-effort junction/symlink unlink before removing staging worktree
+        }
+      }
+      if (worktreeAdded) {
+        try {
+          await this.runCommand('git', ['worktree', 'remove', '--force', stagingDir], {
+            cwd: projectRoot,
+            env: gitEnv,
+            timeoutMs: 15_000,
+          });
+        } catch {
+          // Fallback to direct rmSync below
+        }
+      }
+      if (fs.existsSync(stagingDir)) {
+        try {
+          fs.rmSync(stagingDir, { recursive: true, force: true });
+        } catch {
+          // Best-effort staging cleanup
+        }
+      }
+      if (!preserveBackupForManualRecovery && fs.existsSync(backupRoot)) {
+        try {
+          fs.rmSync(backupRoot, { recursive: true, force: true });
+        } catch {
+          // Best-effort backup cleanup
         }
       }
       if (!restartScheduled) {

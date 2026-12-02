@@ -27,6 +27,7 @@ import {
 } from '../shared/protocol.js';
 import type { AcpClient, AcpServerRequestEvent } from './acp-client.js';
 import {
+  AttachmentError,
   INLINE_TEXT_MAX_BYTES,
   type AttachmentStore,
   type StoredAttachment,
@@ -38,7 +39,7 @@ import {
   extractCliPermissionRules,
   mapApprovalModeToAcpModeId,
 } from './permission-policy.js';
-import type { WorkspaceService } from './workspace-service.js';
+import { WorkspaceError, type WorkspaceService } from './workspace-service.js';
 
 export { WEBUI_BRIDGED_COMMANDS };
 
@@ -126,6 +127,7 @@ export interface ManagedSessionState {
   cwd: string;
   title: string;
   isRunning: boolean;
+  stateVersion: number;
   activePromptCount: number;
   isReplaying: boolean;
   silentRehydrate: boolean;
@@ -586,14 +588,34 @@ export class SessionManager {
   private readonly loadedInCurrentAcp = new Set<string>();
   private readonly loadingPromises = new Map<string, Promise<ManagedSessionState>>();
   private readonly rehydratePromises = new Map<string, Promise<void>>();
+  private readonly closingPromises = new Map<string, Promise<void>>();
   private readonly alignPromises = new Map<string, Promise<void>>();
   private readonly knownTitles = new Map<string, string>();
+  private readonly knownSessionCwds = new Map<string, string>();
+  private readonly lastSessionStateVersion = new Map<string, number>();
   private readonly sessionPreferredConfig = new Map<string, PreferredSessionConfig>();
+  private readonly promptIdempotency = new Map<
+    string,
+    | {
+        status: 'pending';
+        promise: Promise<{ message: ChatMessage; reloaded: boolean; stateVersion: number; completion: Promise<void> }>;
+      }
+    | {
+        status: 'accepted';
+        message: ChatMessage;
+        reloaded: boolean;
+        stateVersion: number;
+        completion: Promise<void>;
+        acceptedAt: number;
+      }
+  >();
   private lastKnownConfigOptions: AcpConfigOption[] | null = null;
   private lastKnownModes: AcpModesState | null = null;
   private inFlightRawList: Promise<Array<{ sessionId?: string; cwd?: string; title?: string; updatedAt?: string }>> | null = null;
   private readonly allSockets = new Set<WebSocket>();
   private readonly subscriberLimits = new WeakMap<WebSocket, SessionMessageLimit>();
+  private readonly socketDesiredSubs = new WeakMap<WebSocket, Set<string>>();
+  private readonly socketSubSeq = new WeakMap<WebSocket, Map<string, number>>();
 
   constructor(acp: AcpClient, workspaces: WorkspaceService, options: SessionManagerOptions = {}) {
     this.acp = acp;
@@ -633,10 +655,17 @@ export class SessionManager {
             s.isRunning = false;
             s.activePromptCount = 0;
             s.lastError = status.error || 'ACP process disconnected';
+            s.stateVersion += 1;
+            this.recordSessionStateVersion(s.sessionId, s.stateVersion);
             this.broadcastSession(s, {
               type: 'session_delta',
               sessionId: s.sessionId,
-              patch: { kind: 'running_state', isRunning: false, lastError: s.lastError },
+              patch: {
+                kind: 'running_state',
+                isRunning: false,
+                lastError: s.lastError,
+                stateVersion: s.stateVersion,
+              },
             });
           }
           for (const [reqId] of s.pendingPermissions) {
@@ -656,10 +685,66 @@ export class SessionManager {
     this.allSockets.add(ws);
     ws.on('close', () => {
       this.allSockets.delete(ws);
+      this.socketDesiredSubs.delete(ws);
+      this.socketSubSeq.delete(ws);
       for (const s of this.sessions.values()) {
         s.subscribers.delete(ws);
       }
     });
+  }
+
+  private bumpSocketSubSeq(ws: WebSocket, sessionId: string): number {
+    let seqMap = this.socketSubSeq.get(ws);
+    if (!seqMap) {
+      seqMap = new Map<string, number>();
+      this.socketSubSeq.set(ws, seqMap);
+    }
+    const next = (seqMap.get(sessionId) ?? 0) + 1;
+    seqMap.set(sessionId, next);
+    return next;
+  }
+
+  private isSocketSubDesired(ws: WebSocket, sessionId: string, expectedSeq?: number): boolean {
+    if (ws.readyState !== ws.OPEN) return false;
+    const desired = this.socketDesiredSubs.get(ws);
+    if (!desired || !desired.has(sessionId)) return false;
+    if (expectedSeq !== undefined) {
+      const currentSeq = this.socketSubSeq.get(ws)?.get(sessionId);
+      if (currentSeq !== expectedSeq) return false;
+    }
+    return true;
+  }
+
+  private detachRevokedSessionSubscribers(state: ManagedSessionState): void {
+    if (state.subscribers.size === 0) return;
+    for (const ws of state.subscribers) {
+      this.socketDesiredSubs.get(ws)?.delete(state.sessionId);
+      this.bumpSocketSubSeq(ws, state.sessionId);
+      this.sendWs(ws, {
+        type: 'error',
+        sessionId: state.sessionId,
+        message: `Workspace is no longer in trustedWorkspaces allowlist: ${toNativePath(state.cwd)}`,
+      });
+    }
+    state.subscribers.clear();
+  }
+
+  private assertSessionTrusted(state: ManagedSessionState) {
+    try {
+      return this.workspaces.assertTrusted(state.cwd);
+    } catch (err) {
+      this.detachRevokedSessionSubscribers(state);
+      throw err;
+    }
+  }
+
+  private isCwdCurrentlyTrusted(cwd: string): boolean {
+    try {
+      this.workspaces.assertTrusted(cwd);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   async listSessions(workspaceFilter?: string, includeUntrusted = false): Promise<SessionSummary[]> {
@@ -686,13 +771,20 @@ export class SessionManager {
       const rawCwd = item.cwd || '';
       const nativeCwd = rawCwd ? toNativePath(rawCwd) : '';
       const normCwd = nativeCwd ? normalizeWorkspacePath(nativeCwd) : '';
+      if (nativeCwd) {
+        this.knownSessionCwds.set(sessionId, nativeCwd);
+      }
       const ws = normCwd ? trustedMap.get(normCwd) : undefined;
       const isTrustedWorkspace = Boolean(ws);
+
+      const active = this.sessions.get(sessionId);
+      if (active && !isTrustedWorkspace) {
+        this.detachRevokedSessionSubscribers(active);
+      }
 
       if (!includeUntrusted && !isTrustedWorkspace) continue;
       if (filterNorm && normCwd !== filterNorm) continue;
 
-      const active = this.sessions.get(sessionId);
       const acpTitle = typeof item.title === 'string' ? item.title.trim() : '';
       if (acpTitle) {
         this.knownTitles.set(sessionId, acpTitle);
@@ -765,6 +857,17 @@ export class SessionManager {
     return { configOptions, modes };
   }
 
+  private recordSessionStateVersion(sessionId: string, version: number): void {
+    const prev = this.lastSessionStateVersion.get(sessionId) ?? -1;
+    const next = Math.max(prev, version);
+    this.lastSessionStateVersion.delete(sessionId);
+    this.lastSessionStateVersion.set(sessionId, next);
+    if (this.lastSessionStateVersion.size > 500) {
+      const oldest = this.lastSessionStateVersion.keys().next().value;
+      if (oldest !== undefined) this.lastSessionStateVersion.delete(oldest);
+    }
+  }
+
   private recordSessionPref(sessionId: string, patch: PreferredSessionConfig): void {
     const existing = this.sessionPreferredConfig.get(sessionId) || {};
     const merged: PreferredSessionConfig = {
@@ -797,8 +900,11 @@ export class SessionManager {
 
     const sessionId = resp.sessionId;
     const existing = this.sessions.get(sessionId);
-    const state = existing || this.createEmptyState(sessionId, ws.path);
+    const prevHighest = this.lastSessionStateVersion.get(sessionId);
+    const state = existing || this.createEmptyState(sessionId, ws.path, prevHighest !== undefined ? prevHighest + 1 : 0);
     state.cwd = ws.path;
+    this.knownSessionCwds.set(sessionId, ws.path);
+    this.recordSessionStateVersion(sessionId, state.stateVersion);
     state.modes = resp.modes || state.modes;
     state.configOptions = normalizeConfigOptions(resp.configOptions);
     if (state.configOptions.length > 0 && !this.lastKnownConfigOptions) {
@@ -869,11 +975,13 @@ export class SessionManager {
     const inFlight = this.loadingPromises.get(sessionId);
     if (inFlight) {
       const state = await inFlight;
+      this.assertSessionTrusted(state);
       return this.buildSnapshot(state, messageLimit);
     }
 
     const existing = this.sessions.get(sessionId);
     if (existing && !existing.isReplaying) {
+      this.assertSessionTrusted(existing);
       const canReload =
         forceReload &&
         !existing.isRunning &&
@@ -895,6 +1003,7 @@ export class SessionManager {
     });
     this.loadingPromises.set(sessionId, task);
     const loadedState = await task;
+    this.assertSessionTrusted(loadedState);
     return this.buildSnapshot(loadedState, messageLimit);
   }
 
@@ -911,6 +1020,7 @@ export class SessionManager {
     if (!state) {
       throw new Error(`Session not found: ${sessionId}`);
     }
+    this.assertSessionTrusted(state);
     state.lastActiveAt = Date.now();
     const safeLimit = Math.max(1, Math.min(200, Math.floor(limit || DEFAULT_SESSION_PAGE_LIMIT)));
     const idx = beforeMessageId ? state.messages.findIndex((m) => m.id === beforeMessageId) : -1;
@@ -950,6 +1060,7 @@ export class SessionManager {
     if (!state) {
       throw new Error(`Session not found: ${sessionId}`);
     }
+    this.assertSessionTrusted(state);
     state.lastActiveAt = Date.now();
     const found = this.findToolCallInState(state, toolCallId);
     return found ? { ...found } : null;
@@ -1025,6 +1136,9 @@ export class SessionManager {
           await this.acp.request('session/close', { sessionId }, 5_000);
         } catch {
           // Best-effort close before re-loading
+        } finally {
+          // Always clear registration after attempting close so a failed reload still rehydrates on next op (R01-07)
+          this.loadedInCurrentAcp.delete(sessionId);
         }
       }
 
@@ -1037,11 +1151,12 @@ export class SessionManager {
           : undefined;
       return await this.loadSessionFromAcp(
         sessionId,
-        rawCwd,
+        rawCwd ?? previousState?.cwd,
         preservedSubscribers,
         mergedPreferred,
         Boolean(preservedPrefs),
-        preservedModeId
+        preservedModeId,
+        previousState ? previousState.stateVersion + 1 : 0
       );
     } catch (err) {
       // Unconditionally restore previous healthy in-memory state & subscribers on reload/recycle failure;
@@ -1054,12 +1169,17 @@ export class SessionManager {
   }
 
   private async ensureSessionLoadedInAcp(state: ManagedSessionState): Promise<void> {
+    this.assertSessionTrusted(state);
+    const pendingClose = this.closingPromises.get(state.sessionId);
+    if (pendingClose) {
+      await pendingClose;
+    }
     if (this.loadedInCurrentAcp.has(state.sessionId)) return;
     const existingRehydrate = this.rehydratePromises.get(state.sessionId);
     if (existingRehydrate) return existingRehydrate;
 
     const task = (async () => {
-      const ws = this.workspaces.assertTrusted(state.cwd);
+      const ws = this.assertSessionTrusted(state);
       const prevModel = state.configOptions.find((o) => o.id === 'model' || o.category === 'model')?.currentValue;
       const prevThought = state.configOptions.find(
         (o) => o.id === 'thought_level' || o.category === 'thought_level'
@@ -1126,28 +1246,54 @@ export class SessionManager {
     preservedSubscribers?: Set<WebSocket>,
     preferredConfig?: PreferredSessionConfig,
     callerTakesPrecedence = false,
-    preservedModeId?: string
+    preservedModeId?: string,
+    initialStateVersion = 0
   ): Promise<ManagedSessionState> {
-    let resolvedCwd = rawCwd;
+    const pendingClose = this.closingPromises.get(sessionId);
+    if (pendingClose) {
+      await pendingClose;
+    }
+
+    let authoritativeCwd = this.knownSessionCwds.get(sessionId);
     let knownTitle = this.knownTitles.get(sessionId) || '';
-    if (!resolvedCwd || !knownTitle) {
+    if (!authoritativeCwd || !knownTitle) {
       const all = await this.listSessions(undefined, true);
       const found = all.find((s) => s.sessionId === sessionId);
-      if (!found && !resolvedCwd) {
+      if (!found && !authoritativeCwd && !rawCwd) {
         throw new Error(`Session not found: ${sessionId}`);
       }
-      if (!resolvedCwd && found) resolvedCwd = found.cwd;
+      if (found?.cwd) {
+        authoritativeCwd = found.cwd;
+        this.knownSessionCwds.set(sessionId, found.cwd);
+      }
       if (found?.title && found.title !== 'Untitled session') {
         knownTitle = found.title;
       }
     }
 
-    const ws = this.workspaces.assertTrusted(resolvedCwd || '');
-    const state = this.createEmptyState(sessionId, ws.path);
+    if (authoritativeCwd && rawCwd && normalizeWorkspacePath(rawCwd) !== normalizeWorkspacePath(authoritativeCwd)) {
+      throw new WorkspaceError(
+        `Session workspace mismatch: requested ${toNativePath(rawCwd)} does not match session workspace`,
+        403
+      );
+    }
+
+    const resolvedCwd = authoritativeCwd || rawCwd || '';
+    const ws = this.workspaces.assertTrusted(resolvedCwd);
+    this.knownSessionCwds.set(sessionId, ws.path);
+    const prevHighest = this.lastSessionStateVersion.get(sessionId);
+    const monotonicInitVer = Math.max(initialStateVersion, prevHighest !== undefined ? prevHighest + 1 : 0);
+    const state = this.createEmptyState(sessionId, ws.path, monotonicInitVer);
+    this.recordSessionStateVersion(sessionId, state.stateVersion);
     state.title = knownTitle;
     if (preservedSubscribers) {
       for (const sub of preservedSubscribers) {
-        if (sub.readyState === sub.OPEN) state.subscribers.add(sub);
+        if (sub.readyState === sub.OPEN) {
+          const desired = this.socketDesiredSubs.get(sub);
+          if (!desired || desired.has(sessionId)) {
+            state.subscribers.add(sub);
+          }
+        }
       }
     }
     state.isReplaying = true;
@@ -1201,7 +1347,15 @@ export class SessionManager {
       if (state.subscribers.size > 0) {
         const snapshotCache = new Map<string, string>();
         for (const ws of state.subscribers) {
-          if (ws.readyState !== ws.OPEN) continue;
+          if (ws.readyState !== ws.OPEN) {
+            state.subscribers.delete(ws);
+            continue;
+          }
+          const desired = this.socketDesiredSubs.get(ws);
+          if (desired && !desired.has(sessionId)) {
+            state.subscribers.delete(ws);
+            continue;
+          }
           const limit = this.subscriberLimits.get(ws) ?? 'auto';
           const cacheKey = limit === undefined ? 'all' : String(limit);
           let serialized = snapshotCache.get(cacheKey);
@@ -1230,6 +1384,10 @@ export class SessionManager {
           s.sessionId !== keepSessionId &&
           !s.isRunning &&
           !s.isReplaying &&
+          !s.silentRehydrate &&
+          !this.loadingPromises.has(s.sessionId) &&
+          !this.rehydratePromises.has(s.sessionId) &&
+          !this.closingPromises.has(s.sessionId) &&
           s.pendingPermissions.size === 0 &&
           s.pendingElicitations.size === 0 &&
           s.subscribers.size === 0
@@ -1238,36 +1396,66 @@ export class SessionManager {
 
     for (const st of candidates) {
       if (this.sessions.size <= this.maxIdleSessions) break;
+      this.recordSessionStateVersion(st.sessionId, st.stateVersion);
       this.sessions.delete(st.sessionId);
+      const wasLoadedInAcp = this.loadedInCurrentAcp.delete(st.sessionId);
+      if (wasLoadedInAcp) {
+        const closeTask = this.acp
+          .request('session/close', { sessionId: st.sessionId }, 5_000)
+          .then(() => undefined)
+          .catch(() => undefined)
+          .finally(() => {
+            if (this.closingPromises.get(st.sessionId) === closeTask) {
+              this.closingPromises.delete(st.sessionId);
+            }
+          });
+        this.closingPromises.set(st.sessionId, closeTask);
+      }
     }
   }
 
   async closeSession(sessionId: string): Promise<void> {
     const state = this.sessions.get(sessionId);
-    if (!state) return;
-    for (const [reqId, entry] of state.pendingPermissions.entries()) {
-      state.pendingPermissions.delete(reqId);
-      try {
-        entry.respond({ outcome: { outcome: 'cancelled' } });
-      } finally {
-        this.broadcastGlobal({ type: 'permission_resolved', sessionId, requestId: reqId });
+    if (state) {
+      for (const [reqId, entry] of state.pendingPermissions.entries()) {
+        state.pendingPermissions.delete(reqId);
+        try {
+          entry.respond({ outcome: { outcome: 'cancelled' } });
+        } finally {
+          this.broadcastGlobal({ type: 'permission_resolved', sessionId, requestId: reqId });
+        }
       }
-    }
-    for (const [reqId, entry] of state.pendingElicitations.entries()) {
-      state.pendingElicitations.delete(reqId);
-      try {
-        entry.respond({ action: 'cancel' });
-      } finally {
-        this.broadcastGlobal({ type: 'elicitation_resolved', sessionId, requestId: reqId });
+      for (const [reqId, entry] of state.pendingElicitations.entries()) {
+        state.pendingElicitations.delete(reqId);
+        try {
+          entry.respond({ action: 'cancel' });
+        } finally {
+          this.broadcastGlobal({ type: 'elicitation_resolved', sessionId, requestId: reqId });
+        }
       }
+      this.sessions.delete(sessionId);
     }
-    this.sessions.delete(sessionId);
-    this.loadedInCurrentAcp.delete(sessionId);
-    try {
-      await this.acp.request('session/close', { sessionId }, 10_000);
-    } catch {
-      // Best-effort close
+
+    const pendingClose = this.closingPromises.get(sessionId);
+    if (pendingClose) {
+      await pendingClose;
+      return;
     }
+
+    const wasLoaded = this.loadedInCurrentAcp.delete(sessionId);
+    if (!state && !wasLoaded) return;
+
+    const closeTask = this.acp
+      .request('session/close', { sessionId }, 10_000)
+      .then(() => undefined)
+      .catch(() => undefined)
+      .finally(() => {
+        if (this.closingPromises.get(sessionId) === closeTask) {
+          this.closingPromises.delete(sessionId);
+        }
+      });
+    this.closingPromises.set(sessionId, closeTask);
+    await closeTask;
   }
 
   async subscribe(
@@ -1280,8 +1468,18 @@ export class SessionManager {
     if (ws.readyState !== ws.OPEN) return;
     const effectiveLimit: SessionMessageLimit = messageLimit === 0 ? undefined : messageLimit;
     this.subscriberLimits.set(ws, effectiveLimit);
+    let desired = this.socketDesiredSubs.get(ws);
+    if (!desired) {
+      desired = new Set<string>();
+      this.socketDesiredSubs.set(ws, desired);
+    }
+    desired.add(sessionId);
+    const seq = this.bumpSocketSubSeq(ws, sessionId);
+
     const state = this.sessions.get(sessionId);
     if (state) {
+      this.assertSessionTrusted(state);
+      if (!this.isSocketSubDesired(ws, sessionId, seq)) return;
       state.subscribers.add(ws);
       state.lastActiveAt = Date.now();
       if (!skipSnapshot) {
@@ -1290,9 +1488,10 @@ export class SessionManager {
       return;
     }
     const snapshot = await this.loadOrGetSession(sessionId, undefined, false, preferredConfig, effectiveLimit);
-    if (ws.readyState !== ws.OPEN) return;
+    if (!this.isSocketSubDesired(ws, sessionId, seq)) return;
     const loaded = this.sessions.get(sessionId);
     if (loaded) {
+      this.assertSessionTrusted(loaded);
       loaded.subscribers.add(ws);
       loaded.lastActiveAt = Date.now();
     }
@@ -1303,8 +1502,13 @@ export class SessionManager {
 
   getCachedSnapshot(sessionId: string, messageLimit: SessionMessageLimit = 'auto'): SessionSnapshot | null {
     const state = this.sessions.get(sessionId);
+    if (!state) return null;
+    if (!this.isCwdCurrentlyTrusted(state.cwd)) {
+      this.detachRevokedSessionSubscribers(state);
+      return null;
+    }
     const effectiveLimit: SessionMessageLimit = messageLimit === 0 ? undefined : messageLimit;
-    return state ? this.buildSnapshot(state, effectiveLimit) : null;
+    return this.buildSnapshot(state, effectiveLimit);
   }
 
   /**
@@ -1318,6 +1522,10 @@ export class SessionManager {
     const permissions: PendingPermission[] = [];
     const elicitations: PendingElicitation[] = [];
     for (const s of this.sessions.values()) {
+      if (!this.isCwdCurrentlyTrusted(s.cwd)) {
+        this.detachRevokedSessionSubscribers(s);
+        continue;
+      }
       for (const entry of s.pendingPermissions.values()) {
         permissions.push(entry.permission);
       }
@@ -1329,6 +1537,8 @@ export class SessionManager {
   }
 
   unsubscribe(ws: WebSocket, sessionId: string): void {
+    this.socketDesiredSubs.get(ws)?.delete(sessionId);
+    this.bumpSocketSubSeq(ws, sessionId);
     this.sessions.get(sessionId)?.subscribers.delete(ws);
   }
 
@@ -1338,7 +1548,8 @@ export class SessionManager {
     images: ImageAttachment[] = [],
     attachmentIds: string[] = [],
     rawCwd?: string,
-    preferredConfig?: PreferredSessionConfig
+    preferredConfig?: PreferredSessionConfig,
+    clientMessageId?: string
   ): Promise<void> {
     const { completion } = await this.acceptAndStartPrompt(
       sessionId,
@@ -1346,15 +1557,34 @@ export class SessionManager {
       images,
       attachmentIds,
       rawCwd,
-      preferredConfig
+      preferredConfig,
+      clientMessageId
     );
     await completion;
   }
 
+  private prunePromptIdempotency(nowMs: number): void {
+    const ttlMs = 15 * 60 * 1000;
+    for (const [key, entry] of this.promptIdempotency.entries()) {
+      if (entry.status === 'accepted' && nowMs - entry.acceptedAt > ttlMs) {
+        this.promptIdempotency.delete(key);
+      }
+    }
+    if (this.promptIdempotency.size > 500) {
+      for (const [key, entry] of this.promptIdempotency.entries()) {
+        if (this.promptIdempotency.size <= 400) break;
+        if (entry.status === 'accepted') {
+          this.promptIdempotency.delete(key);
+        }
+      }
+    }
+  }
+
   /**
-   * Validates inputs, auto-loads the session if evicted/unloaded, appends the user message,
-   * broadcasts `message_append` + `running_state`, and immediately returns an ACK with the
-   * accepted user message while the long-running ACP `session/prompt` turn runs asynchronously.
+   * Validates inputs & every attachment upfront, auto-loads the session if evicted/unloaded,
+   * deduplicates retries via `clientMessageId`, appends the user message, broadcasts
+   * `message_append` + versioned `running_state`, and immediately returns an ACK while the
+   * long-running ACP `session/prompt` turn runs asynchronously.
    */
   async acceptAndStartPrompt(
     sessionId: string,
@@ -1362,24 +1592,116 @@ export class SessionManager {
     images: ImageAttachment[] = [],
     attachmentIds: string[] = [],
     rawCwd?: string,
+    preferredConfig?: PreferredSessionConfig,
+    clientMessageId?: string
+  ): Promise<{ message: ChatMessage; reloaded: boolean; stateVersion: number; completion: Promise<void> }> {
+    const cleanIdemId = clientMessageId?.trim() || undefined;
+    if (cleanIdemId) {
+      this.prunePromptIdempotency(Date.now());
+      const idemKey = `${sessionId}:${cleanIdemId}`;
+      const existing = this.promptIdempotency.get(idemKey);
+      if (existing) {
+        const cachedState = this.sessions.get(sessionId);
+        if (cachedState) {
+          this.assertSessionTrusted(cachedState);
+        } else {
+          const knownCwd = this.knownSessionCwds.get(sessionId) || rawCwd;
+          if (knownCwd) {
+            this.workspaces.assertTrusted(knownCwd);
+          }
+        }
+        if (existing.status === 'pending') {
+          return existing.promise;
+        }
+        return {
+          message: cloneMessage(existing.message),
+          reloaded: existing.reloaded,
+          stateVersion: existing.stateVersion,
+          completion: existing.completion,
+        };
+      }
+
+      const task = this.executeAcceptAndStartPrompt(
+        sessionId,
+        text,
+        images,
+        attachmentIds,
+        rawCwd,
+        preferredConfig
+      ).then(
+        (res) => {
+          this.promptIdempotency.set(idemKey, {
+            status: 'accepted',
+            message: cloneMessage(res.message),
+            reloaded: res.reloaded,
+            stateVersion: res.stateVersion,
+            completion: res.completion,
+            acceptedAt: Date.now(),
+          });
+          return res;
+        },
+        (err) => {
+          if (this.promptIdempotency.get(idemKey)?.status === 'pending') {
+            this.promptIdempotency.delete(idemKey);
+          }
+          throw err;
+        }
+      );
+
+      this.promptIdempotency.set(idemKey, { status: 'pending', promise: task });
+      return task;
+    }
+
+    return this.executeAcceptAndStartPrompt(
+      sessionId,
+      text,
+      images,
+      attachmentIds,
+      rawCwd,
+      preferredConfig
+    );
+  }
+
+  private async executeAcceptAndStartPrompt(
+    sessionId: string,
+    text: string,
+    images: ImageAttachment[] = [],
+    attachmentIds: string[] = [],
+    rawCwd?: string,
     preferredConfig?: PreferredSessionConfig
-  ): Promise<{ message: ChatMessage; reloaded: boolean; completion: Promise<void> }> {
+  ): Promise<{ message: ChatMessage; reloaded: boolean; stateVersion: number; completion: Promise<void> }> {
     const trimmed = text.trim();
-    const resolvedAttachments: StoredAttachment[] = [];
-    if (this.attachments && attachmentIds.length > 0) {
+    const loadedAttachments: Array<{ meta: StoredAttachment; buf: Buffer }> = [];
+    if (attachmentIds.length > 0) {
+      if (!this.attachments) {
+        throw new AttachmentError('附件存储不可用，无法发送包含附件的消息', 503);
+      }
       const seen = new Set<string>();
+      const missingItems: string[] = [];
       for (const id of attachmentIds) {
         if (seen.has(id)) continue;
         seen.add(id);
         const found = this.attachments.get(id);
-        if (found) resolvedAttachments.push(found);
+        if (!found) {
+          missingItems.push(id);
+          continue;
+        }
+        const buf = await this.attachments.readBuffer(found.attachmentId);
+        if (!buf) {
+          missingItems.push(`${found.name} (${found.attachmentId})`);
+          continue;
+        }
+        loadedAttachments.push({ meta: found, buf });
+      }
+      if (missingItems.length > 0) {
+        throw new AttachmentError(
+          `以下附件已失效或无法读取，请重新上传后再发送：${missingItems.join('、')}`,
+          400
+        );
       }
     }
 
-    if (!trimmed && images.length === 0 && resolvedAttachments.length === 0) {
-      if (attachmentIds.length > 0) {
-        throw new Error('附件已失效或不可读，请重新上传后再发送');
-      }
+    if (!trimmed && images.length === 0 && loadedAttachments.length === 0) {
       throw new Error('Prompt cannot be empty');
     }
 
@@ -1393,9 +1715,11 @@ export class SessionManager {
       if (!state) {
         throw new Error(`Session not loaded: ${sessionId}`);
       }
+    } else {
+      this.assertSessionTrusted(state);
     }
 
-    // Auto-rehydrate session in ACP if the child process restarted or recycled
+    // Auto-rehydrate session in ACP if the child process restarted or recycled (also validates trust)
     await this.ensureSessionLoadedInAcp(state);
 
     // Once an unconfigured session actually sends a prompt, lock in its active model & thought_level
@@ -1410,7 +1734,7 @@ export class SessionManager {
       }
     }
 
-    // Build ACP prompt content blocks + lightweight lazy-loaded UI blocks
+    // Build ACP prompt content blocks + lightweight lazy-loaded UI blocks using pre-validated buffers
     const promptBlocks: Array<Record<string, unknown>> = [];
     const uiBlocks: ChatBlock[] = [];
     const localTextsToSuppress: string[] = [];
@@ -1449,9 +1773,7 @@ export class SessionManager {
       }
     }
 
-    for (const att of resolvedAttachments) {
-      const buf = this.attachments ? await this.attachments.readBuffer(att.attachmentId) : null;
-      if (!buf) continue;
+    for (const { meta: att, buf } of loadedAttachments) {
       if (att.kind === 'image') {
         promptBlocks.push({
           type: 'image',
@@ -1496,7 +1818,7 @@ export class SessionManager {
     }
 
     if (promptBlocks.length === 0) {
-      throw new Error('附件已失效或不可读，请重新上传后再发送');
+      throw new Error('Prompt cannot be empty');
     }
 
     // Record user message immediately so HTTP 202 ACK and WS subscribers share the exact message id
@@ -1514,6 +1836,9 @@ export class SessionManager {
     state.lastError = null;
     state.activePromptCount += 1;
     state.isRunning = true;
+    state.stateVersion += 1;
+    this.recordSessionStateVersion(sessionId, state.stateVersion);
+    const acceptedStateVersion = state.stateVersion;
 
     const acceptedMessage = cloneMessage(userMsg);
     this.broadcastSession(state, {
@@ -1524,7 +1849,7 @@ export class SessionManager {
     this.broadcastSession(state, {
       type: 'session_delta',
       sessionId,
-      patch: { kind: 'running_state', isRunning: true, lastError: null },
+      patch: { kind: 'running_state', isRunning: true, lastError: null, stateVersion: acceptedStateVersion },
     });
 
     const completion = (async () => {
@@ -1539,13 +1864,20 @@ export class SessionManager {
         state.activePromptCount = Math.max(0, state.activePromptCount - 1);
         state.isRunning = state.activePromptCount > 0;
         state.lastActiveAt = Date.now();
+        state.stateVersion += 1;
+        this.recordSessionStateVersion(sessionId, state.stateVersion);
         if (!state.isRunning) {
           state.pendingLocalPromptTexts.length = 0;
         }
         this.broadcastSession(state, {
           type: 'session_delta',
           sessionId,
-          patch: { kind: 'running_state', isRunning: state.isRunning, lastError: state.lastError },
+          patch: {
+            kind: 'running_state',
+            isRunning: state.isRunning,
+            lastError: state.lastError,
+            stateVersion: state.stateVersion,
+          },
         });
         if (!state.isRunning && !state.lastError) {
           this.onTurnFinished?.(sessionId);
@@ -1553,12 +1885,13 @@ export class SessionManager {
       }
     })();
 
-    return { message: acceptedMessage, reloaded, completion };
+    return { message: acceptedMessage, reloaded, stateVersion: acceptedStateVersion, completion };
   }
 
   async cancelTurn(sessionId: string): Promise<void> {
     const state = this.sessions.get(sessionId);
     if (!state) return;
+    this.assertSessionTrusted(state);
     for (const [reqId, entry] of state.pendingPermissions.entries()) {
       state.pendingPermissions.delete(reqId);
       try {
@@ -1581,6 +1914,7 @@ export class SessionManager {
   async setConfigOption(sessionId: string, configId: string, value: string): Promise<void> {
     const state = this.sessions.get(sessionId);
     if (!state) throw new Error(`Session not loaded: ${sessionId}`);
+    this.assertSessionTrusted(state);
     await this.ensureSessionLoadedInAcp(state);
     const prevThought =
       this.sessionPreferredConfig.get(sessionId)?.thoughtLevel ||
@@ -1739,6 +2073,7 @@ export class SessionManager {
   async setMode(sessionId: string, modeId: string): Promise<void> {
     const state = this.sessions.get(sessionId);
     if (!state) throw new Error(`Session not loaded: ${sessionId}`);
+    this.assertSessionTrusted(state);
     await this.ensureSessionLoadedInAcp(state);
     await this.acp.request('session/set_mode', { sessionId, modeId });
     state.lastActiveAt = Date.now();
@@ -1760,6 +2095,9 @@ export class SessionManager {
   ): boolean {
     const state = this.sessions.get(sessionId);
     if (!state) return false;
+    if (outcome === 'selected') {
+      this.assertSessionTrusted(state);
+    }
     const entry = state.pendingPermissions.get(requestId);
     if (!entry) return false;
 
@@ -1793,6 +2131,9 @@ export class SessionManager {
   ): boolean {
     const state = this.sessions.get(sessionId);
     if (!state) return false;
+    if (action === 'accept') {
+      this.assertSessionTrusted(state);
+    }
     const entry = state.pendingElicitations.get(requestId);
     if (!entry) return false;
 
@@ -1953,6 +2294,10 @@ export class SessionManager {
           evt.respond({ outcome: { outcome: 'selected', optionId: allowOnce.optionId } });
           return;
         }
+      } else if (/Unparseable|Unsupported|Invalid/i.test(decision.reason)) {
+        console.warn(
+          `[permission] config warning (${decision.matchedRule || 'rule'}): ${decision.reason}; requiring manual approval for session=${sessionId}`
+        );
       }
     }
 
@@ -2120,12 +2465,13 @@ export class SessionManager {
     }
   }
 
-  private createEmptyState(sessionId: string, cwd: string): ManagedSessionState {
+  private createEmptyState(sessionId: string, cwd: string, stateVersion = 0): ManagedSessionState {
     return {
       sessionId,
       cwd,
       title: '',
       isRunning: false,
+      stateVersion,
       activePromptCount: 0,
       isReplaying: false,
       silentRehydrate: false,
@@ -2161,6 +2507,7 @@ export class SessionManager {
       cwd: state.cwd,
       title: state.title,
       isRunning: state.isRunning,
+      stateVersion: state.stateVersion,
       usage: state.usage,
       configOptions: state.configOptions,
       modes: state.modes,

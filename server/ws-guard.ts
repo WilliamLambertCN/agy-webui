@@ -67,6 +67,15 @@ export function parseAttachmentIds(raw: unknown): string[] | null {
   return out;
 }
 
+export function parseClientMessageId(raw: unknown): string | null | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (!/^[a-zA-Z0-9_-]{8,64}$/.test(trimmed)) return null;
+  return trimmed;
+}
+
 export function parsePreferredConfig(
   raw: unknown
 ): { model?: string; thoughtLevel?: string } | null | undefined {
@@ -151,9 +160,20 @@ export function parseClientWsMessage(
       if (attachmentIds === null) {
         return { ok: false, error: 'prompt attachmentIds must be an array of valid attachment IDs' };
       }
+      const clientMessageId = parseClientMessageId(parsed.clientMessageId);
+      if (clientMessageId === null) {
+        return { ok: false, error: 'prompt clientMessageId must be an 8-64 char alphanumeric/dash/underscore string' };
+      }
       return {
         ok: true,
-        msg: { type: 'prompt', sessionId: parsed.sessionId, text: parsed.text, images, attachmentIds },
+        msg: {
+          type: 'prompt',
+          sessionId: parsed.sessionId,
+          text: parsed.text,
+          images,
+          attachmentIds,
+          ...(clientMessageId ? { clientMessageId } : {}),
+        },
       };
     }
 

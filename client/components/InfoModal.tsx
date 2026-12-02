@@ -296,15 +296,23 @@ export function InfoModal({
 
       const poll = () => {
         if (!mountedRef.current || restartPollTokenRef.current !== token) return;
-        if (Date.now() > deadline) {
+        const remainingMs = deadline - Date.now();
+        if (remainingMs <= 0) {
           setRestartState('timeout');
           return;
         }
         const controller = new AbortController();
         restartPollAbortRef.current = controller;
+        let timedOut = false;
+        const reqTimer = window.setTimeout(() => {
+          timedOut = true;
+          controller.abort();
+        }, Math.min(8_000, remainingMs));
+
         void api
           .getStatus(controller.signal)
           .then((st) => {
+            window.clearTimeout(reqTimer);
             if (!mountedRef.current || restartPollTokenRef.current !== token) return;
             // Only declare ready when the restarted process reports a brand-new bootId
             if (prevBootId && st.bootId === prevBootId) {
@@ -316,16 +324,36 @@ export function InfoModal({
             onRefreshStatusRef.current?.();
           })
           .catch((err) => {
+            window.clearTimeout(reqTimer);
             if (!mountedRef.current || restartPollTokenRef.current !== token) return;
-            if (err instanceof DOMException && err.name === 'AbortError') return;
+            if (err instanceof DOMException && err.name === 'AbortError') {
+              if (!timedOut) return;
+              if (Date.now() >= deadline) {
+                setRestartState('timeout');
+                return;
+              }
+              scheduleNext(1200);
+              return;
+            }
             // If old session cookie was invalidated by restart (e.g. previous logout bumped sessionEpoch),
             // probe /api/auth/me so we prompt immediate reload/login instead of hanging 60s.
             if (err instanceof ApiError && err.status === 401) {
+              const authRemainMs = deadline - Date.now();
+              if (authRemainMs <= 0) {
+                setRestartState('timeout');
+                return;
+              }
               const authController = new AbortController();
               restartPollAbortRef.current = authController;
+              let authTimedOut = false;
+              const authTimer = window.setTimeout(() => {
+                authTimedOut = true;
+                authController.abort();
+              }, Math.min(5_000, authRemainMs));
               void api
                 .checkAuth(authController.signal)
                 .then((authRes) => {
+                  window.clearTimeout(authTimer);
                   if (!mountedRef.current || restartPollTokenRef.current !== token) return;
                   if (!authRes.authenticated) {
                     setRestartState('reauth');
@@ -333,9 +361,20 @@ export function InfoModal({
                   }
                   scheduleNext(1500);
                 })
-                .catch(() => {
+                .catch((authErr) => {
+                  window.clearTimeout(authTimer);
+                  if (!mountedRef.current || restartPollTokenRef.current !== token) return;
+                  if (authErr instanceof DOMException && authErr.name === 'AbortError' && !authTimedOut) return;
+                  if (Date.now() >= deadline) {
+                    setRestartState('timeout');
+                    return;
+                  }
                   scheduleNext(1500);
                 });
+              return;
+            }
+            if (Date.now() >= deadline) {
+              setRestartState('timeout');
               return;
             }
             scheduleNext(1500);
@@ -362,9 +401,16 @@ export function InfoModal({
         if (!mountedRef.current || jobPollTokenRef.current !== token) return;
         const controller = new AbortController();
         jobPollAbortRef.current = controller;
+        let timedOut = false;
+        const reqTimer = window.setTimeout(() => {
+          timedOut = true;
+          controller.abort();
+        }, 8_000);
+
         void api
           .getUpdateStatus(controller.signal)
           .then((job) => {
+            window.clearTimeout(reqTimer);
             if (!mountedRef.current || jobPollTokenRef.current !== token) return;
             transientErrors = 0;
 
@@ -392,16 +438,23 @@ export function InfoModal({
             }
           })
           .catch((err) => {
+            window.clearTimeout(reqTimer);
             if (!mountedRef.current || jobPollTokenRef.current !== token) return;
-            if (err instanceof DOMException && err.name === 'AbortError') return;
+            if (err instanceof DOMException && err.name === 'AbortError' && !timedOut) return;
 
             if (err instanceof ApiError && err.status === 401 && kind === 'webui') {
               stopJobPoll();
               const authController = new AbortController();
               jobPollAbortRef.current = authController;
+              let authTimedOut = false;
+              const authTimer = window.setTimeout(() => {
+                authTimedOut = true;
+                authController.abort();
+              }, 5_000);
               void api
                 .checkAuth(authController.signal)
                 .then((authRes) => {
+                  window.clearTimeout(authTimer);
                   if (!mountedRef.current) return;
                   if (!authRes.authenticated) {
                     setRestartState('reauth');
@@ -410,15 +463,16 @@ export function InfoModal({
                   }
                 })
                 .catch((authErr) => {
+                  window.clearTimeout(authTimer);
                   if (!mountedRef.current) return;
-                  if (authErr instanceof DOMException && authErr.name === 'AbortError') return;
+                  if (authErr instanceof DOMException && authErr.name === 'AbortError' && !authTimedOut) return;
                   startWaitingForRestart(prevBootId, 1000);
                 });
               return;
             }
 
             transientErrors += 1;
-            // During a WebUI update, consecutive 502/network drops likely mean the old process has exited for restart
+            // During a WebUI update, consecutive 502/network/timeout drops likely mean the old process has exited for restart
             if (kind === 'webui' && transientErrors >= 2) {
               startWaitingForRestart(prevBootId, 1000);
               return;
@@ -430,7 +484,10 @@ export function InfoModal({
             }
 
             stopJobPoll();
-            const message = `查询更新进度失败：${err instanceof Error ? err.message : String(err)}`;
+            setActiveJob(null);
+            const message = timedOut
+              ? '查询更新进度多次超时（代理或网络可能中断），请稍后点击「重新检查」确认结果'
+              : `查询更新进度失败：${err instanceof Error ? err.message : String(err)}`;
             if (kind === 'cli') {
               setCliStartError({ message });
             } else {
@@ -444,10 +501,13 @@ export function InfoModal({
     [loadTabData, startWaitingForRestart, stopJobPoll]
   );
 
+  const restartTerminal = restartState === 'ready' || restartState === 'reauth' || restartState === 'timeout';
   const cliUpdating = cliStarting || (activeJob?.kind === 'cli' && activeJob.state === 'running');
   const webuiUpdating =
     webuiStarting ||
-    (activeJob?.kind === 'webui' && (activeJob.state === 'running' || activeJob.state === 'restarting'));
+    (!restartTerminal &&
+      activeJob?.kind === 'webui' &&
+      (activeJob.state === 'running' || activeJob.state === 'restarting'));
   const anyUpdating = cliUpdating || webuiUpdating;
   const dismissLocked = anyUpdating || restartState === 'waiting';
 
@@ -523,12 +583,43 @@ export function InfoModal({
 
   const handleRecheckUpdates = () => {
     if (!anyUpdating && restartState !== 'waiting') {
+      if (restartTerminal) {
+        setRestartState('idle');
+      }
       if (activeJob?.jobId && (activeJob.state === 'succeeded' || activeJob.state === 'failed')) {
         saveDismissedJobId(activeJob.jobId);
+        setActiveJob(null);
+      } else if (restartTerminal && activeJob?.state === 'restarting') {
         setActiveJob(null);
       }
       setCliStartError(null);
       setWebuiStartError(null);
+
+      // Re-attach live polling if a background job is still active on the server after network recovery (R14-03)
+      const controller = new AbortController();
+      const timer = window.setTimeout(() => controller.abort(), 8_000);
+      void api
+        .getUpdateStatus(controller.signal)
+        .then((job) => {
+          window.clearTimeout(timer);
+          if (!mountedRef.current || !job.kind || job.state === 'idle') return;
+          if (job.state === 'running') {
+            setActiveJob(job);
+            startJobPoll(job.kind, job.bootId || bootIdRef.current);
+          } else if (job.state === 'restarting' && job.kind === 'webui') {
+            setActiveJob(job);
+            startWaitingForRestart(job.bootId || bootIdRef.current, 800);
+          } else if (
+            (job.state === 'succeeded' || job.state === 'failed') &&
+            job.jobId &&
+            readDismissedJobId() !== job.jobId
+          ) {
+            setActiveJob(job);
+          }
+        })
+        .catch(() => {
+          window.clearTimeout(timer);
+        });
     }
     loadTabData('updates', true);
   };
