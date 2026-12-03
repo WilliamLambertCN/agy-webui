@@ -1,14 +1,9 @@
-import { execFile, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import http from 'node:http';
-import https from 'node:https';
-import type net from 'node:net';
 import path from 'node:path';
-import tls from 'node:tls';
-import { promisify } from 'node:util';
 import type {
   CliUpdateCheckInfo,
+  PendingUpdateMarkerInfo,
   SelfUpdateRestartMode,
   UpdateCheckResponse,
   UpdateCommitItem,
@@ -19,8 +14,129 @@ import type { AcpClient } from './acp-client.js';
 import type { CliBridge } from './cli-bridge.js';
 import { readPackageVersionFromDisk, type ServerConfig } from './config.js';
 import type { SessionManager } from './session-manager.js';
+import {
+  BASE_BUILD_INFO_REL_PATH,
+  BASE_BUILD_INFO_SCHEMA_VERSION,
+  classifyNodeModulesSymlinkTarget,
+  computeDistArtifactsManifestSync,
+  GIT_HEX_HASH_RE,
+  inspectNodeModulesSymlinkIsolation,
+  moveDirSafe,
+  readBaseBuildInfoSync,
+  readGitHeadSync,
+  removeDirectoryTreeSafelySync,
+  sha256FileSync,
+  unlinkAllSymlinksInTreeSync,
+  verifyNoSymlinksRemainSync,
+  writeJsonFileAtomic,
+  type BaseBuildInfoInspection,
+} from './update-fs.js';
+import {
+  ACTIVE_RELEASE_POINTER_FILE,
+  buildDetachedSelfRestartHelperScript,
+  cleanupCompletedSelfUpdateBackups,
+  createPendingUpdateMarkerExclusive,
+  describePendingUpdateBlockReason,
+  inspectActiveReleasePointer,
+  inspectPendingSelfUpdateMarker,
+  isSameActivePointer,
+  PENDING_UPDATE_MARKER_FILE,
+  readActiveReleaseHeadSync,
+  readActiveReleasePointer,
+  RELEASES_DIR_NAME,
+  removeOwnedPendingMarker,
+  reportSelfUpdateListening,
+  resolveContainedReleaseDir,
+  resolveProcessReleaseIdentity,
+  SAFE_RELEASE_DIR_RE,
+  SELF_UPDATE_PROTOCOL_VERSION,
+  spawnDetachedSelfRestart,
+  updateOwnedPendingMarker,
+  validateReleaseDirectory,
+  type ActiveReleasePointer,
+  type ActiveReleasePointerInspection,
+  type CleanupBackupVerification,
+  type PendingSelfUpdateMarkerInspection,
+  type PendingUpdateMarker,
+  type PendingUpdatePhase,
+  type PendingUpdateStorageMode,
+  type ProcessIdentityResolveOptions,
+  type RunningReleaseIdentity,
+  type SelfUpdateRestartContext,
+} from './update-release.js';
+import {
+  buildNpmEnv,
+  clampLogOutput,
+  clampReleaseNotes,
+  compareSemver,
+  defaultCommandRunner,
+  extractCommandErrorLogs,
+  fetchGitHubHttpsText,
+  normalizeSemverTag,
+  parseGitStatusDirtyFiles,
+  parseGitStatusDirtySummary,
+  redactSensitiveUrls,
+  resolveNpmCommand,
+  stripAnsi,
+  UpdateError,
+  type CommandRunner,
+  type CommandRunResult,
+  type RemoteHttpFetcher,
+  type RemoteHttpResponse,
+} from './update-remote.js';
 
-const execFileAsync = promisify(execFile);
+// Re-export split update helpers so existing callers keep a single stable import surface
+export {
+  ACTIVE_RELEASE_POINTER_FILE,
+  BASE_BUILD_INFO_REL_PATH,
+  BASE_BUILD_INFO_SCHEMA_VERSION,
+  buildDetachedSelfRestartHelperScript,
+  buildNpmEnv,
+  clampLogOutput,
+  classifyNodeModulesSymlinkTarget,
+  cleanupCompletedSelfUpdateBackups,
+  compareSemver,
+  computeDistArtifactsManifestSync,
+  fetchGitHubHttpsText,
+  inspectActiveReleasePointer,
+  inspectNodeModulesSymlinkIsolation,
+  inspectPendingSelfUpdateMarker,
+  normalizeSemverTag,
+  parseGitStatusDirtyFiles,
+  parseGitStatusDirtySummary,
+  PENDING_UPDATE_MARKER_FILE,
+  readActiveReleaseHeadSync,
+  readActiveReleasePointer,
+  readBaseBuildInfoSync,
+  readGitHeadSync,
+  redactSensitiveUrls,
+  RELEASES_DIR_NAME,
+  removeDirectoryTreeSafelySync,
+  reportSelfUpdateListening,
+  resolveNpmCommand,
+  resolveProcessReleaseIdentity,
+  SELF_UPDATE_PROTOCOL_VERSION,
+  spawnDetachedSelfRestart,
+  stripAnsi,
+  unlinkAllSymlinksInTreeSync,
+  UpdateError,
+  verifyNoSymlinksRemainSync,
+  type ActiveReleasePointer,
+  type ActiveReleasePointerInspection,
+  type BaseBuildInfoInspection,
+  type CleanupBackupVerification,
+  type CommandRunner,
+  type CommandRunResult,
+  type PendingSelfUpdateMarkerInspection,
+  type PendingUpdateMarker,
+  type PendingUpdatePhase,
+  type PendingUpdateStorageMode,
+  type ProcessIdentityResolveOptions,
+  type RemoteHttpFetcher,
+  type RemoteHttpResponse,
+  type RunningReleaseIdentity,
+  type SelfUpdateRestartContext,
+};
 
 const WEBUI_GITHUB_OWNER = 'kjqg-cn';
 const WEBUI_GITHUB_REPO = 'agy-webui';
@@ -28,744 +144,23 @@ const WEBUI_GITHUB_RELEASES_URL = `https://github.com/${WEBUI_GITHUB_OWNER}/${WE
 const CLI_GITHUB_OWNER = 'google-antigravity';
 const CLI_GITHUB_REPO = 'antigravity-cli';
 const CLI_GITHUB_RELEASES_URL = `https://github.com/${CLI_GITHUB_OWNER}/${CLI_GITHUB_REPO}/releases`;
-const ALLOWED_GITHUB_HOSTS = new Set(['api.github.com', 'github.com']);
-const MAX_REMOTE_JSON_BYTES = 256 * 1024;
-const MAX_RELEASE_NOTES_CHARS = 2_500;
 const UPDATE_CHECK_CACHE_TTL_MS = 5 * 60 * 1000;
 const UPDATE_CHECK_ERROR_CACHE_TTL_MS = 15 * 1000;
-const MAX_OUTPUT_CHARS = 12_000;
-const MAX_DIRTY_FILES = 20;
-
-export class UpdateError extends Error {
-  readonly statusCode: number;
-  readonly logs?: string;
-
-  constructor(message: string, statusCode = 500, logs?: string) {
-    super(message);
-    this.statusCode = statusCode;
-    this.logs = logs;
-  }
-}
-
-export interface CommandRunResult {
-  stdout: string;
-  stderr: string;
-}
-
-export type CommandRunner = (
-  command: string,
-  args: string[],
-  options: { cwd?: string; env?: NodeJS.ProcessEnv; timeoutMs: number; maxBuffer?: number }
-) => Promise<CommandRunResult>;
-
-export interface RemoteHttpResponse {
-  status: number;
-  body: string;
-}
-
-export type RemoteHttpFetcher = (
-  url: string,
-  headers: Record<string, string>,
-  timeoutMs: number
-) => Promise<RemoteHttpResponse>;
 
 export interface UpdateServiceOptions {
   runCommand?: CommandRunner;
   fetchRemote?: RemoteHttpFetcher;
-  onRestart?: (mode: SelfUpdateRestartMode) => void;
+  onRestart?: (mode: SelfUpdateRestartMode, context: SelfUpdateRestartContext) => void;
   restartDelayMs?: number;
   cacheTtlMs?: number;
   errorCacheTtlMs?: number;
   bootId?: string;
   runningWebuiVersion?: string;
-}
-
-const defaultCommandRunner: CommandRunner = async (command, args, options) => {
-  const { stdout, stderr } = await execFileAsync(command, args, {
-    cwd: options.cwd,
-    env: options.env,
-    timeout: options.timeoutMs,
-    maxBuffer: options.maxBuffer ?? 8 * 1024 * 1024,
-    windowsHide: true,
-    encoding: 'utf8',
-  });
-  return { stdout: String(stdout ?? ''), stderr: String(stderr ?? '') };
-};
-
-/**
- * Resolves `npm` into a shell-free `(command, prefixArgs)` tuple across Windows, macOS, and Linux
- * so `execFile` can invoke `npm ci` / `npm run build` with `shell: false`.
- */
-export function resolveNpmCommand(
-  execPath: string = process.execPath,
-  platform: NodeJS.Platform = process.platform
-): { command: string; prefixArgs: string[] } {
-  const execDir = path.dirname(execPath);
-  const candidates =
-    platform === 'win32'
-      ? [path.join(execDir, 'node_modules', 'npm', 'bin', 'npm-cli.js')]
-      : [
-          path.join(execDir, '..', 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js'),
-          path.join(execDir, 'node_modules', 'npm', 'bin', 'npm-cli.js'),
-        ];
-
-  for (const candidate of candidates) {
-    if (fs.existsSync(candidate)) {
-      return { command: execPath, prefixArgs: [candidate] };
-    }
-  }
-  if (platform === 'win32') {
-    throw new UpdateError('未找到本机 npm-cli.js，无法执行自动构建，请在终端手动更新', 500);
-  }
-  return { command: 'npm', prefixArgs: [] };
-}
-
-/**
- * Ensures the directory containing the running `node` executable is prepended to `PATH`
- * (handling Windows case-insensitive `Path`/`PATH` keys) so `npm run build` subshells
- * always find `node` and `npm` even under minimal daemon/LaunchAgent/systemd environments.
- */
-export function buildNpmEnv(
-  baseEnv: NodeJS.ProcessEnv,
-  execPath: string = process.execPath,
-  platform: NodeJS.Platform = process.platform
-): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...baseEnv };
-  const execDir = path.dirname(execPath);
-  if (!execDir) return env;
-
-  const sep = platform === 'win32' ? ';' : ':';
-  const pathKeys = Object.keys(env).filter((k) => k.toLowerCase() === 'path');
-  const existingVal = pathKeys.map((k) => env[k]).find((v) => typeof v === 'string' && v.length > 0) || '';
-  const parts = existingVal ? existingVal.split(sep).filter(Boolean) : [];
-  const norm = (p: string) => (platform === 'win32' ? p.toLowerCase() : p);
-  const targetNorm = norm(execDir);
-  if (parts.length > 0 && norm(parts[0]) === targetNorm) {
-    return env;
-  }
-
-  const nextPath = [execDir, ...parts.filter((p) => norm(p) !== targetNorm)].join(sep);
-  if (pathKeys.length === 0) {
-    env.PATH = nextPath;
-  } else {
-    for (const k of pathKeys) {
-      env[k] = nextPath;
-    }
-  }
-  return env;
-}
-
-/**
- * Parses `git status --porcelain --untracked-files=no` output into bounded display file paths
- * plus the count of any additional omitted dirty files.
- */
-export function parseGitStatusDirtySummary(
-  stdout: string,
-  maxFiles = MAX_DIRTY_FILES
-): { files: string[]; truncatedCount: number } {
-  const files: string[] = [];
-  let truncatedCount = 0;
-  for (const rawLine of stdout.split(/\r?\n/)) {
-    if (rawLine.length < 4) continue;
-    let filePath = rawLine.slice(3).trim();
-    if (!filePath) continue;
-    if (filePath.includes(' -> ')) {
-      filePath = filePath.split(' -> ').pop()?.trim() || filePath;
-    }
-    if (filePath.startsWith('"') && filePath.endsWith('"') && filePath.length >= 2) {
-      filePath = filePath.slice(1, -1);
-    }
-    if (files.length < maxFiles) {
-      files.push(filePath);
-    } else {
-      truncatedCount += 1;
-    }
-  }
-  return { files, truncatedCount };
-}
-
-/**
- * Parses `git status --porcelain --untracked-files=no` output into clean display file paths.
- */
-export function parseGitStatusDirtyFiles(stdout: string): string[] {
-  return parseGitStatusDirtySummary(stdout).files;
-}
-
-/**
- * Strips ANSI escape sequences without control-character regexes (ESLint no-control-regex clean).
- */
-export function stripAnsi(raw: string): string {
-  let out = '';
-  let i = 0;
-  while (i < raw.length) {
-    const code = raw.charCodeAt(i);
-    if (code === 27 && raw[i + 1] === '[') {
-      i += 2;
-      while (i < raw.length) {
-        const ch = raw.charCodeAt(i);
-        i += 1;
-        if (ch >= 64 && ch <= 126) break;
-      }
-      continue;
-    }
-    out += raw[i];
-    i += 1;
-  }
-  return out;
-}
-
-/**
- * Redacts embedded credentials (`user:pass@` or `token@`) inside URLs before returning command logs to browsers.
- */
-export function redactSensitiveUrls(raw: string): string {
-  return raw.replace(/([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)[^/\s@]+@/g, '$1***@');
-}
-
-export function clampLogOutput(raw: string): string {
-  const cleaned = redactSensitiveUrls(stripAnsi(raw)).replace(/\r\n/g, '\n').trim();
-  if (cleaned.length <= MAX_OUTPUT_CHARS) return cleaned;
-  return `...[truncated]...\n${cleaned.slice(-MAX_OUTPUT_CHARS)}`;
-}
-
-function clampReleaseNotes(raw: string): string {
-  const cleaned = redactSensitiveUrls(stripAnsi(raw)).replace(/\r\n/g, '\n').trim();
-  if (cleaned.length <= MAX_RELEASE_NOTES_CHARS) return cleaned;
-  return `${cleaned.slice(0, MAX_RELEASE_NOTES_CHARS).trimEnd()}\n...`;
-}
-
-/**
- * Normalizes a release tag or version string (e.g. `v1.5.22`, `1.5.22-rc.1`) into clean semver.
- * Returns null if the string is not a valid semver version.
- */
-export function normalizeSemverTag(raw: string | undefined | null): string | null {
-  if (!raw || typeof raw !== 'string') return null;
-  const cleaned = raw.trim().replace(/^v/i, '');
-  const match = cleaned.match(/^(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)(?:\+[0-9A-Za-z.-]+)?$/);
-  return match ? match[1] : null;
-}
-
-function splitSemverCoreAndPre(version: string): [string, string] {
-  const idx = version.indexOf('-');
-  return idx >= 0 ? [version.slice(0, idx), version.slice(idx + 1)] : [version, ''];
-}
-
-/**
- * Compares two semver strings (`a` vs `b`): returns `1` if `a > b`, `-1` if `a < b`, `0` if equal.
- */
-export function compareSemver(aRaw: string, bRaw: string): number {
-  const a = normalizeSemverTag(aRaw);
-  const b = normalizeSemverTag(bRaw);
-  if (!a || !b) return 0;
-
-  const [aCore, aPre] = splitSemverCoreAndPre(a);
-  const [bCore, bPre] = splitSemverCoreAndPre(b);
-  const aNums = aCore.split('.').map(Number);
-  const bNums = bCore.split('.').map(Number);
-  for (let i = 0; i < 3; i++) {
-    if (aNums[i] !== bNums[i]) return aNums[i] > bNums[i] ? 1 : -1;
-  }
-
-  if (!aPre && !bPre) return 0;
-  if (!aPre) return 1;
-  if (!bPre) return -1;
-
-  const aParts = aPre.split('.');
-  const bParts = bPre.split('.');
-  const len = Math.max(aParts.length, bParts.length);
-  for (let i = 0; i < len; i++) {
-    const ap = aParts[i];
-    const bp = bParts[i];
-    if (ap === undefined) return -1;
-    if (bp === undefined) return 1;
-    if (ap === bp) continue;
-    const aIsNum = /^\d+$/.test(ap);
-    const bIsNum = /^\d+$/.test(bp);
-    if (aIsNum && bIsNum) return Number(ap) > Number(bp) ? 1 : -1;
-    if (aIsNum) return -1;
-    if (bIsNum) return 1;
-    return ap > bp ? 1 : -1;
-  }
-  return 0;
-}
-
-function shouldBypassProxy(hostname: string, env: NodeJS.ProcessEnv): boolean {
-  const raw = env.NO_PROXY || env.no_proxy || '';
-  if (!raw.trim()) return false;
-  const hostLower = hostname.toLowerCase();
-  for (const item of raw.split(',')) {
-    const rule = item.trim().toLowerCase();
-    if (!rule) continue;
-    if (rule === '*') return true;
-    const cleanRule = rule.startsWith('.') ? rule.slice(1) : rule;
-    if (hostLower === cleanRule || hostLower.endsWith(`.${cleanRule}`)) return true;
-  }
-  return false;
-}
-
-function getHttpProxyUrl(hostname: string, env: NodeJS.ProcessEnv): URL | null {
-  if (shouldBypassProxy(hostname, env)) return null;
-  const raw = (env.HTTPS_PROXY || env.https_proxy || env.HTTP_PROXY || env.http_proxy || '').trim();
-  if (!raw) return null;
-  try {
-    const parsed = new URL(raw);
-    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
-      return parsed;
-    }
-  } catch {
-    // Ignore malformed proxy value and fall back to direct HTTPS
-  }
-  return null;
-}
-
-/**
- * Zero-dependency HTTPS GET helper restricted strictly to allowlisted GitHub hosts (port 443),
- * with bounded response size (256 KB), HTTPS-only redirects, hard wall-clock deadline across
- * proxy CONNECT + TLS handshake + HTTP body + redirects, and HTTP(S) CONNECT proxy support
- * from `config.childEnv` (including Windows WinINET auto-detected system proxies).
- */
-export async function fetchGitHubHttpsText(
-  rawUrl: string,
-  headers: Record<string, string>,
-  env: NodeJS.ProcessEnv,
-  timeoutMs: number,
-  redirectsLeft = 3,
-  deadlineMs = Date.now() + timeoutMs
-): Promise<RemoteHttpResponse> {
-  const target = new URL(rawUrl);
-  if (
-    target.protocol !== 'https:' ||
-    !ALLOWED_GITHUB_HOSTS.has(target.hostname.toLowerCase()) ||
-    (target.port !== '' && target.port !== '443')
-  ) {
-    throw new Error(`Blocked disallowed remote update URL: ${redactSensitiveUrls(rawUrl)}`);
-  }
-
-  if (deadlineMs - Date.now() <= 0) {
-    throw new Error(`Remote update request timeout (${timeoutMs}ms)`);
-  }
-
-  const proxyUrl = getHttpProxyUrl(target.hostname, env);
-  const targetPort = 443;
-
-  const openTunnelSocket = async (): Promise<tls.TLSSocket | null> => {
-    if (!proxyUrl) return null;
-    const connectBudgetMs = deadlineMs - Date.now();
-    if (connectBudgetMs <= 0) {
-      throw new Error(`Proxy CONNECT/TLS timeout (${timeoutMs}ms)`);
-    }
-    return new Promise<tls.TLSSocket>((resolve, reject) => {
-      const proxyPort = proxyUrl.port ? Number(proxyUrl.port) : proxyUrl.protocol === 'https:' ? 443 : 80;
-      const proxyHeaders: Record<string, string> = {
-        Host: `${target.hostname}:${targetPort}`,
-      };
-      if (proxyUrl.username || proxyUrl.password) {
-        const creds = `${decodeURIComponent(proxyUrl.username)}:${decodeURIComponent(proxyUrl.password)}`;
-        proxyHeaders['Proxy-Authorization'] = `Basic ${Buffer.from(creds).toString('base64')}`;
-      }
-      const mod = proxyUrl.protocol === 'https:' ? https : http;
-      const connectReq = mod.request({
-        host: proxyUrl.hostname,
-        port: proxyPort,
-        method: 'CONNECT',
-        path: `${target.hostname}:${targetPort}`,
-        headers: proxyHeaders,
-        timeout: connectBudgetMs,
-        agent: false,
-      });
-
-      let settled = false;
-      let rawSocket: net.Socket | undefined;
-      let tlsSocket: tls.TLSSocket | undefined;
-
-      const finishErr = (err: Error) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        connectReq.destroy();
-        tlsSocket?.destroy();
-        rawSocket?.destroy();
-        reject(err);
-      };
-
-      const finishOk = (sock: tls.TLSSocket) => {
-        if (settled) {
-          sock.destroy();
-          return;
-        }
-        settled = true;
-        clearTimeout(timer);
-        resolve(sock);
-      };
-
-      const timer = setTimeout(() => {
-        finishErr(new Error(`Proxy CONNECT/TLS timeout (${timeoutMs}ms)`));
-      }, connectBudgetMs);
-
-      connectReq.once('connect', (res, socket, head) => {
-        if (settled) {
-          socket.destroy();
-          return;
-        }
-        rawSocket = socket;
-        socket.once('error', (err) => finishErr(err));
-        if (res.statusCode !== 200) {
-          finishErr(new Error(`Proxy CONNECT failed (HTTP ${res.statusCode ?? 0})`));
-          return;
-        }
-        if (deadlineMs - Date.now() <= 0) {
-          finishErr(new Error(`Proxy CONNECT/TLS timeout (${timeoutMs}ms)`));
-          return;
-        }
-        if (head.length > 0) {
-          socket.unshift(head);
-        }
-        tlsSocket = tls.connect({ socket, servername: target.hostname });
-        tlsSocket.once('error', (err) => finishErr(err));
-        tlsSocket.once('close', () => {
-          finishErr(new Error('Proxy TLS socket closed before handshake completed'));
-        });
-        tlsSocket.once('secureConnect', () => {
-          if (tlsSocket) finishOk(tlsSocket);
-        });
-      });
-      connectReq.once('timeout', () => {
-        finishErr(new Error(`Proxy CONNECT timeout (${timeoutMs}ms)`));
-      });
-      connectReq.once('error', (err) => finishErr(err));
-      connectReq.once('close', () => {
-        if (!rawSocket) {
-          finishErr(new Error('Proxy connection closed before CONNECT completed'));
-        }
-      });
-      connectReq.end();
-    });
-  };
-
-  const tunnelSocket = await openTunnelSocket();
-  const reqBudgetMs = deadlineMs - Date.now();
-  if (reqBudgetMs <= 0) {
-    tunnelSocket?.destroy();
-    throw new Error(`Remote update request timeout (${timeoutMs}ms)`);
-  }
-  if (tunnelSocket && tunnelSocket.destroyed) {
-    throw new Error('Proxy TLS socket closed before HTTP request');
-  }
-
-  const response = await new Promise<{ status: number; location?: string; body: string }>((resolve, reject) => {
-    let settled = false;
-
-    const finishErr = (err: Error) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(reqTimer);
-      req.destroy();
-      tunnelSocket?.destroy();
-      reject(err);
-    };
-
-    const finishOk = (value: { status: number; location?: string; body: string }) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(reqTimer);
-      tunnelSocket?.destroy();
-      resolve(value);
-    };
-
-    const req = https.request(
-      {
-        protocol: 'https:',
-        hostname: target.hostname,
-        port: targetPort,
-        path: `${target.pathname}${target.search}`,
-        method: 'GET',
-        headers: {
-          'User-Agent': 'agy-webui',
-          ...headers,
-        },
-        agent: false,
-        ...(tunnelSocket ? { createConnection: () => tunnelSocket } : {}),
-        timeout: reqBudgetMs,
-      },
-      (res) => {
-        const status = res.statusCode ?? 0;
-        const location = typeof res.headers.location === 'string' ? res.headers.location : undefined;
-        const chunks: Buffer[] = [];
-        let totalBytes = 0;
-
-        res.on('data', (chunk: Buffer) => {
-          if (settled) return;
-          totalBytes += chunk.length;
-          if (totalBytes > MAX_REMOTE_JSON_BYTES) {
-            finishErr(new Error('Remote update response exceeded size limit'));
-            return;
-          }
-          chunks.push(chunk);
-        });
-        res.on('end', () => {
-          finishOk({ status, location, body: Buffer.concat(chunks).toString('utf8') });
-        });
-        res.on('aborted', () => {
-          finishErr(new Error('Remote update response aborted'));
-        });
-        res.on('close', () => {
-          if (!settled && !res.complete) {
-            finishErr(new Error('Remote update response closed prematurely'));
-          }
-        });
-        res.on('error', (err) => finishErr(err));
-      }
-    );
-
-    const reqTimer = setTimeout(() => {
-      finishErr(new Error(`Remote update request timeout (${timeoutMs}ms)`));
-    }, reqBudgetMs);
-
-    req.once('timeout', () => {
-      finishErr(new Error(`Remote update request timeout (${timeoutMs}ms)`));
-    });
-    req.once('error', (err) => finishErr(err));
-    req.end();
-  });
-
-  if (response.status >= 300 && response.status < 400 && response.location && redirectsLeft > 0) {
-    const nextUrl = new URL(response.location, target).toString();
-    return fetchGitHubHttpsText(nextUrl, headers, env, timeoutMs, redirectsLeft - 1, deadlineMs);
-  }
-
-  return { status: response.status, body: response.body };
-}
-
-function extractCommandErrorLogs(err: unknown): string {
-  if (!err || typeof err !== 'object') return clampLogOutput(String(err));
-  const e = err as { stdout?: unknown; stderr?: unknown; message?: unknown };
-  const parts: string[] = [];
-  if (typeof e.stdout === 'string' && e.stdout.trim()) parts.push(e.stdout.trim());
-  if (typeof e.stderr === 'string' && e.stderr.trim()) parts.push(e.stderr.trim());
-  if (parts.length === 0 && typeof e.message === 'string' && e.message.trim()) {
-    parts.push(e.message.trim());
-  }
-  return clampLogOutput(parts.join('\n'));
-}
-
-function moveDirSafe(src: string, dest: string): void {
-  try {
-    fs.renameSync(src, dest);
-  } catch (err) {
-    const code = (err as { code?: string } | null)?.code;
-    if (code === 'EXDEV' || code === 'EPERM' || code === 'EBUSY') {
-      fs.cpSync(src, dest, { recursive: true });
-      fs.rmSync(src, { recursive: true, force: true });
-      return;
-    }
-    throw err;
-  }
-}
-
-function sha256FileSync(filePath: string): string | null {
-  try {
-    const buf = fs.readFileSync(filePath);
-    return crypto.createHash('sha256').update(buf).digest('hex');
-  } catch {
-    return null;
-  }
-}
-
-export const PENDING_UPDATE_MARKER_FILE = '.agy-update-pending.json';
-const SAFE_BACKUP_DIR_RE = /^\.agy-update-bak-[a-zA-Z0-9_-]+$/;
-
-export interface PendingUpdateMarker {
-  jobId: string;
-  prevHead: string | null;
-  targetHead: string;
-  backupDirName: string;
-  hadDistBefore: boolean;
-  hadNodeModulesBefore: boolean;
-  restartMode: SelfUpdateRestartMode;
-  createdAt: string;
-}
-
-/**
- * Cleans up the preserved self-update backup directory & pending marker once the newly
- * started server process has successfully booted and bound its HTTP listener (R08-04).
- */
-export function cleanupCompletedSelfUpdateBackups(projectRoot: string): {
-  cleaned: boolean;
-  backupDirName?: string;
-} {
-  const markerPath = path.join(projectRoot, PENDING_UPDATE_MARKER_FILE);
-  if (!fs.existsSync(markerPath)) {
-    return { cleaned: false };
-  }
-  let backupDirName: string | undefined;
-  try {
-    const parsed = JSON.parse(fs.readFileSync(markerPath, 'utf8')) as Partial<PendingUpdateMarker>;
-    if (typeof parsed.backupDirName === 'string' && SAFE_BACKUP_DIR_RE.test(parsed.backupDirName)) {
-      backupDirName = parsed.backupDirName;
-      const backupDir = path.join(projectRoot, backupDirName);
-      if (fs.existsSync(backupDir)) {
-        fs.rmSync(backupDir, { recursive: true, force: true });
-      }
-    }
-  } catch {
-    // Corrupted marker: still remove marker file without touching any unvalidated path
-  }
-  try {
-    fs.rmSync(markerPath, { force: true });
-  } catch {
-    // Best-effort marker cleanup
-  }
-  if (backupDirName) {
-    console.log(`[update] New server process is listening; cleaned up previous update backup (${backupDirName}).`);
-  }
-  return { cleaned: true, backupDirName };
-}
-
-/**
- * Spawns a tiny detached Node helper for `SELF_UPDATE_RESTART_MODE=spawn` (unsupervised machines).
- * All parameters are passed via environment variables (zero string interpolation into code):
- * 1. Waits until `oldPid` fully exits so the listening port is freed.
- * 2. Waits 2.5s and probes the port: if an external daemon already respawned the server, exits cleanly.
- * 3. Spawns the updated entry script and polls readiness up to 15s.
- * 4. If the new process exits early or fails to open the port, restores `dist`, `node_modules`, and
- *    clean Git HEAD from `.agy-update-pending.json` + backup dir and respawns the previous version (R08-04).
- */
-export function spawnDetachedSelfRestart(options: {
-  oldPid: number;
-  port: number;
-  host: string;
-  entryScript: string;
-  argv: string[];
-  cwd: string;
-  env: NodeJS.ProcessEnv;
-}): void {
-  const probeHost =
-    !options.host || options.host === '0.0.0.0'
-      ? '127.0.0.1'
-      : options.host === '::'
-        ? '::1'
-        : options.host;
-  const helperScript = [
-    "const fs = require('node:fs');",
-    "const net = require('node:net');",
-    "const path = require('node:path');",
-    "const { execFileSync, spawn } = require('node:child_process');",
-    'const oldPid = Number(process.env.AGY_RESTART_OLD_PID || 0);',
-    'const port = Number(process.env.AGY_RESTART_PORT || 3080);',
-    "const probeHost = process.env.AGY_RESTART_PROBE_HOST || '127.0.0.1';",
-    "const entry = process.env.AGY_RESTART_ENTRY || '';",
-    "const cwd = process.env.AGY_RESTART_CWD || process.cwd();",
-    "const extraArgv = JSON.parse(process.env.AGY_RESTART_ARGV_JSON || '[]');",
-    `const pendingFile = path.join(cwd, '${PENDING_UPDATE_MARKER_FILE}');`,
-    'const sleep = (ms) => new Promise((r) => setTimeout(r, ms));',
-    'const isAlive = (pid) => { if (!pid) return false; try { process.kill(pid, 0); return true; } catch { return false; } };',
-    'const isPortOpen = () => new Promise((resolve) => {',
-    '  const sock = net.createConnection({ host: probeHost, port });',
-    '  const done = (v) => { sock.destroy(); resolve(v); };',
-    '  sock.setTimeout(800, () => done(false));',
-    "  sock.once('connect', () => done(true));",
-    "  sock.once('error', () => done(false));",
-    '});',
-    'const moveSafe = (src, dest) => {',
-    '  try { fs.renameSync(src, dest); } catch (e) {',
-    "    if (e && (e.code === 'EXDEV' || e.code === 'EPERM' || e.code === 'EBUSY')) {",
-    '      fs.cpSync(src, dest, { recursive: true });',
-    '      fs.rmSync(src, { recursive: true, force: true });',
-    '      return;',
-    '    }',
-    '    throw e;',
-    '  }',
-    '};',
-    'const rollbackPending = () => {',
-    '  if (!fs.existsSync(pendingFile)) return false;',
-    '  let marker;',
-    "  try { marker = JSON.parse(fs.readFileSync(pendingFile, 'utf8')); } catch { return false; }",
-    "  const bakName = marker && typeof marker.backupDirName === 'string' ? marker.backupDirName : '';",
-    '  if (!/^\\.agy-update-bak-[a-zA-Z0-9_-]+$/.test(bakName)) return false;',
-    '  const bakRoot = path.join(cwd, bakName);',
-    '  if (!fs.existsSync(bakRoot)) return false;',
-    '  let ok = true;',
-    "  const distBak = path.join(bakRoot, 'dist');",
-    "  const nmBak = path.join(bakRoot, 'node_modules');",
-    "  const liveDist = path.join(cwd, 'dist');",
-    "  const liveNm = path.join(cwd, 'node_modules');",
-    '  try {',
-    '    if (fs.existsSync(distBak)) {',
-    '      fs.rmSync(liveDist, { recursive: true, force: true });',
-    '      moveSafe(distBak, liveDist);',
-    '    }',
-    '  } catch { ok = false; }',
-    '  try {',
-    '    if (fs.existsSync(nmBak)) {',
-    '      fs.rmSync(liveNm, { recursive: true, force: true });',
-    '      moveSafe(nmBak, liveNm);',
-    '    }',
-    '  } catch { ok = false; }',
-    "  const prevHead = marker && typeof marker.prevHead === 'string' ? marker.prevHead : '';",
-    '  if (/^[0-9a-f]{7,64}$/i.test(prevHead)) {',
-    '    try {',
-    "      const st = execFileSync('git', ['status', '--porcelain', '--untracked-files=no'], { cwd, encoding: 'utf8', timeout: 8000, windowsHide: true });",
-    '      if (!st.trim()) {',
-    "        execFileSync('git', ['reset', '--hard', prevHead], { cwd, encoding: 'utf8', timeout: 15000, windowsHide: true });",
-    '      }',
-    '    } catch { ok = false; }',
-    '  }',
-    '  if (ok) {',
-    '    try { fs.rmSync(bakRoot, { recursive: true, force: true }); } catch {}',
-    '    try { fs.rmSync(pendingFile, { force: true }); } catch {}',
-    '  }',
-    '  return ok;',
-    '};',
-    '(async () => {',
-    '  const deadline = Date.now() + 15000;',
-    '  while (Date.now() < deadline && isAlive(oldPid)) await sleep(200);',
-    '  await sleep(2500);',
-    '  if (await isPortOpen()) process.exit(0);',
-    '  if (!entry) process.exit(1);',
-    '  const cleanEnv = { ...process.env };',
-    '  delete cleanEnv.AGY_RESTART_OLD_PID;',
-    '  delete cleanEnv.AGY_RESTART_PORT;',
-    '  delete cleanEnv.AGY_RESTART_PROBE_HOST;',
-    '  delete cleanEnv.AGY_RESTART_ENTRY;',
-    '  delete cleanEnv.AGY_RESTART_CWD;',
-    '  delete cleanEnv.AGY_RESTART_ARGV_JSON;',
-    "  const child = spawn(process.execPath, [entry, ...extraArgv], { cwd, env: cleanEnv, detached: true, stdio: 'ignore', windowsHide: true });",
-    '  child.unref();',
-    '  const readyDeadline = Date.now() + 15000;',
-    '  let ready = false;',
-    '  while (Date.now() < readyDeadline) {',
-    '    if (await isPortOpen()) { ready = true; break; }',
-    '    if (child.pid && !isAlive(child.pid)) break;',
-    '    await sleep(400);',
-    '  }',
-    '  if (ready) process.exit(0);',
-    '  if (child.pid && isAlive(child.pid)) {',
-    '    try { process.kill(child.pid); } catch {}',
-    '    await sleep(500);',
-    '  }',
-    '  if (rollbackPending() && fs.existsSync(entry)) {',
-    "    const recovered = spawn(process.execPath, [entry, ...extraArgv], { cwd, env: cleanEnv, detached: true, stdio: 'ignore', windowsHide: true });",
-    '    recovered.unref();',
-    '  }',
-    '  process.exit(1);',
-    '})().catch(() => process.exit(1));',
-  ].join('\n');
-
-  const child = spawn(process.execPath, ['-e', helperScript], {
-    cwd: options.cwd,
-    env: {
-      ...options.env,
-      AGY_RESTART_OLD_PID: String(options.oldPid),
-      AGY_RESTART_PORT: String(options.port),
-      AGY_RESTART_PROBE_HOST: probeHost,
-      AGY_RESTART_ENTRY: options.entryScript,
-      AGY_RESTART_CWD: options.cwd,
-      AGY_RESTART_ARGV_JSON: JSON.stringify(options.argv),
-    },
-    detached: true,
-    stdio: 'ignore',
-    windowsHide: true,
-  });
-  child.unref();
+  runningReleaseMode?: 'release' | 'base' | 'dev';
+  runningReleaseDirName?: string;
+  runningReleaseHead?: string;
+  runningIdentityUnknown?: boolean;
+  runningIdentityReason?: string;
 }
 
 export class UpdateService {
@@ -775,17 +170,23 @@ export class UpdateService {
   private readonly sessions: SessionManager;
   private readonly runCommand: CommandRunner;
   private readonly fetchRemote: RemoteHttpFetcher;
-  private readonly onRestart?: (mode: SelfUpdateRestartMode) => void;
+  private readonly onRestart?: (mode: SelfUpdateRestartMode, context: SelfUpdateRestartContext) => void;
   private readonly restartDelayMs: number;
   private readonly cacheTtlMs: number;
   private readonly errorCacheTtlMs: number;
   private readonly bootId: string;
   private readonly runningWebuiVersion?: string;
+  private readonly runningReleaseMode: 'release' | 'base' | 'dev';
+  private readonly runningReleaseDirName: string | null;
+  private readonly runningReleaseHead?: string;
+  private readonly runningIdentityUnknown: boolean;
+  private readonly runningIdentityReason?: string;
 
   private cachedCheck: { value: UpdateCheckResponse; expiresAt: number } | null = null;
   private inFlightCheck: Promise<UpdateCheckResponse> | null = null;
   private updateInFlight = false;
   private cliMaintenanceActive = false;
+  private unrecoveredSwapError: string | null = null;
   private currentJob: UpdateJobStatus;
 
   constructor(
@@ -809,6 +210,56 @@ export class UpdateService {
     this.errorCacheTtlMs = options.errorCacheTtlMs ?? UPDATE_CHECK_ERROR_CACHE_TTL_MS;
     this.bootId = options.bootId ?? crypto.randomBytes(6).toString('hex');
     this.runningWebuiVersion = options.runningWebuiVersion;
+    const validOptHead =
+      options.runningReleaseHead && GIT_HEX_HASH_RE.test(options.runningReleaseHead)
+        ? options.runningReleaseHead
+        : undefined;
+    const validOptDirName =
+      options.runningReleaseDirName && SAFE_RELEASE_DIR_RE.test(options.runningReleaseDirName)
+        ? options.runningReleaseDirName
+        : null;
+    if (options.runningReleaseMode === 'dev') {
+      this.runningReleaseMode = 'dev';
+      this.runningReleaseDirName = null;
+      this.runningReleaseHead = undefined;
+      this.runningIdentityUnknown = true;
+      this.runningIdentityReason = options.runningIdentityReason || 'running from TypeScript source (dev mode)';
+    } else if (validOptDirName && validOptHead) {
+      this.runningReleaseMode = 'release';
+      this.runningReleaseDirName = validOptDirName;
+      this.runningReleaseHead = validOptHead;
+      this.runningIdentityUnknown = Boolean(options.runningIdentityUnknown);
+      this.runningIdentityReason = options.runningIdentityReason;
+    } else if (options.runningReleaseMode === 'release') {
+      this.runningReleaseMode = 'release';
+      this.runningReleaseDirName = null;
+      this.runningReleaseHead = undefined;
+      this.runningIdentityUnknown = true;
+      this.runningIdentityReason = options.runningIdentityReason || 'invalid isolated release runtime identity';
+    } else {
+      this.runningReleaseMode = 'base';
+      this.runningReleaseDirName = null;
+      if (validOptHead) {
+        this.runningReleaseHead = validOptHead;
+        this.runningIdentityUnknown = Boolean(options.runningIdentityUnknown);
+        this.runningIdentityReason = options.runningIdentityReason;
+      } else if (options.runningIdentityUnknown === true) {
+        this.runningReleaseHead = undefined;
+        this.runningIdentityUnknown = true;
+        this.runningIdentityReason = options.runningIdentityReason || 'missing dist/build-info.json';
+      } else {
+        // Freeze base artifact identity from `dist/build-info.json` at startup/construction time (R17-01).
+        const baseBuild = readBaseBuildInfoSync(this.config.runtimeRoot || this.config.projectRoot);
+        if (baseBuild.valid && baseBuild.head) {
+          this.runningReleaseHead = baseBuild.head;
+          this.runningIdentityUnknown = false;
+        } else {
+          this.runningReleaseHead = undefined;
+          this.runningIdentityUnknown = true;
+          this.runningIdentityReason = baseBuild.reason || 'missing dist/build-info.json';
+        }
+      }
+    }
     this.currentJob = {
       jobId: null,
       kind: null,
@@ -853,14 +304,52 @@ export class UpdateService {
     return this.acp.getStatus().version || 'unknown';
   }
 
+  private describeProcessReleaseMismatch(projectRoot: string): string | null {
+    if (this.runningIdentityUnknown || !this.runningReleaseHead) {
+      const reason = this.runningIdentityReason ? `（${this.runningIdentityReason}）` : '';
+      return `当前运行产物身份未知${reason}，已保留待处理备份并阻止自更新；请先在终端执行 npm run build 后通过生产入口启动服务。`;
+    }
+    const activeRelease = inspectActiveReleasePointer(projectRoot);
+    if (activeRelease.exists && activeRelease.valid && activeRelease.pointer) {
+      const ptr = activeRelease.pointer;
+      const matches =
+        this.runningReleaseMode === 'release' &&
+        this.runningReleaseDirName === ptr.releaseDirName &&
+        this.runningReleaseHead === ptr.targetHead;
+      if (!matches) {
+        const runningLabel =
+          this.runningReleaseMode === 'release'
+            ? `${this.runningReleaseDirName || 'release'}@${this.runningReleaseHead.slice(0, 7)}`
+            : `基础构建@${this.runningReleaseHead.slice(0, 7)}`;
+        return `当前运行进程（${runningLabel}）与磁盘激活发布版本（${ptr.releaseDirName}@${ptr.targetHead.slice(0, 7)}）不一致，为避免写出矛盾回滚记录已阻止更新，请先重启服务至最新激活版本后再试。`;
+      }
+      return null;
+    }
+    if (!activeRelease.exists && this.runningReleaseMode === 'release') {
+      return `当前运行进程仍处于隔离发布目录（${this.runningReleaseDirName || 'unknown'}），但磁盘激活指针（${ACTIVE_RELEASE_POINTER_FILE}）已不存在（已切回基础检出），请先重启服务后再执行更新。`;
+    }
+    if (!activeRelease.exists && this.runningReleaseMode === 'base') {
+      const diskBase = readBaseBuildInfoSync(projectRoot);
+      if (!diskBase.valid || diskBase.head !== this.runningReleaseHead) {
+        return `当前运行的基础构建（${this.runningReleaseHead.slice(0, 7)}）与磁盘基础产物（${diskBase.head ? diskBase.head.slice(0, 7) : diskBase.reason || 'unknown'}）不一致，请先重启服务或重新执行 npm run build 后再试。`;
+      }
+    }
+    return null;
+  }
+
   private async inspectWebuiGitState(
     fetchRemote: boolean,
     includeReleaseNotes = false
   ): Promise<WebuiUpdateCheckInfo> {
     const projectRoot = this.config.projectRoot;
-    const currentVersion = this.runningWebuiVersion || readPackageVersionFromDisk(projectRoot);
+    const runtimeRoot = this.config.runtimeRoot || projectRoot;
+    const currentVersion = this.runningWebuiVersion || readPackageVersionFromDisk(runtimeRoot);
     const selfUpdateEnabled = Boolean(this.config.enableSelfUpdate);
     const restartMode = this.getRestartMode();
+    const activeRelease = inspectActiveReleasePointer(projectRoot);
+    // Always compare against THIS process's frozen booted artifact commit (BOTH release and base modes, R17-01).
+    const frozenArtifactHead = !this.runningIdentityUnknown && this.runningReleaseHead ? this.runningReleaseHead : null;
+    const compareBaseRef = frozenArtifactHead;
 
     const baseInfo: WebuiUpdateCheckInfo = {
       currentVersion,
@@ -909,11 +398,13 @@ export class UpdateService {
           env: gitEnv,
           timeoutMs: 8_000,
         }),
-        this.runCommand('git', ['rev-parse', '--short', 'HEAD'], {
-          cwd: projectRoot,
-          env: gitEnv,
-          timeoutMs: 8_000,
-        }),
+        compareBaseRef
+          ? this.runCommand('git', ['rev-parse', '--short', compareBaseRef], {
+              cwd: projectRoot,
+              env: gitEnv,
+              timeoutMs: 8_000,
+            }).catch(() => ({ stdout: compareBaseRef.slice(0, 7), stderr: '' }))
+          : Promise.resolve({ stdout: '', stderr: '' }),
         this.runCommand('git', ['status', '--porcelain', '--untracked-files=no'], {
           cwd: projectRoot,
           env: gitEnv,
@@ -921,7 +412,7 @@ export class UpdateService {
         }),
       ]);
       baseInfo.branch = branchRes.stdout.trim() || null;
-      baseInfo.currentCommit = commitRes.stdout.trim() || null;
+      baseInfo.currentCommit = commitRes.stdout.trim() || (compareBaseRef ? compareBaseRef.slice(0, 7) : null);
       const dirtySummary = parseGitStatusDirtySummary(statusRes.stdout);
       baseInfo.dirtyFiles = dirtySummary.files;
       baseInfo.dirtyTruncatedCount = dirtySummary.truncatedCount;
@@ -979,11 +470,13 @@ export class UpdateService {
 
     try {
       const [countRes, latestCommitRes] = await Promise.all([
-        this.runCommand('git', ['rev-list', '--left-right', '--count', `HEAD...${upstream}`], {
-          cwd: projectRoot,
-          env: gitEnv,
-          timeoutMs: 8_000,
-        }),
+        compareBaseRef
+          ? this.runCommand('git', ['rev-list', '--left-right', '--count', `${compareBaseRef}...${upstream}`], {
+              cwd: projectRoot,
+              env: gitEnv,
+              timeoutMs: 8_000,
+            })
+          : Promise.resolve({ stdout: '0\t0\n', stderr: '' }),
         this.runCommand('git', ['rev-parse', '--short', upstream], {
           cwd: projectRoot,
           env: gitEnv,
@@ -996,8 +489,99 @@ export class UpdateService {
       baseInfo.aheadCount = Number.isFinite(ahead) ? ahead : 0;
       baseInfo.behindCount = Number.isFinite(behind) ? behind : 0;
       baseInfo.latestCommit = latestCommitRes.stdout.trim() || null;
-      baseInfo.hasUpdate = baseInfo.behindCount > 0;
-      baseInfo.canFastForward = baseInfo.behindCount > 0 && baseInfo.aheadCount === 0 && baseInfo.workingTreeClean;
+      baseInfo.hasUpdate = Boolean(compareBaseRef && baseInfo.behindCount > 0);
+      const pendingBlock =
+        describePendingUpdateBlockReason(projectRoot, this.unrecoveredSwapError) ??
+        this.describeProcessReleaseMismatch(projectRoot);
+      if (pendingBlock) {
+        baseInfo.pendingWarning = pendingBlock;
+      }
+      const rawMarker = inspectPendingSelfUpdateMarker(projectRoot);
+      if (rawMarker.exists) {
+        const isUnrecoveredPhase = rawMarker.phase === 'swapping' || rawMarker.phase === 'rollback_failed';
+        const isSamePreRestartBoot = Boolean(rawMarker.fromBootId && rawMarker.fromBootId === this.bootId);
+        let currentHeadMatchesTarget = false;
+        let canConfirmCleanup = false;
+        if (rawMarker.storageMode === 'release') {
+          const pointerMatches = Boolean(
+            rawMarker.valid &&
+              rawMarker.targetHead &&
+              rawMarker.releaseDirName &&
+              activeRelease.valid &&
+              activeRelease.pointer?.releaseDirName === rawMarker.releaseDirName &&
+              activeRelease.pointer?.targetHead === rawMarker.targetHead
+          );
+          // Process itself MUST have booted the exact target isolated release directory & commit (R16-01).
+          const runningMatches =
+            !this.runningIdentityUnknown &&
+            this.runningReleaseMode === 'release' &&
+            this.runningReleaseDirName === rawMarker.releaseDirName &&
+            this.runningReleaseHead === rawMarker.targetHead;
+          currentHeadMatchesTarget = pointerMatches && runningMatches;
+          canConfirmCleanup =
+            !this.unrecoveredSwapError &&
+            rawMarker.valid &&
+            !isUnrecoveredPhase &&
+            !isSamePreRestartBoot &&
+            currentHeadMatchesTarget;
+        } else {
+          let liveFullHead: string | null = null;
+          try {
+            const fullHeadRes = await this.runCommand('git', ['rev-parse', 'HEAD'], {
+              cwd: projectRoot,
+              env: gitEnv,
+              timeoutMs: 8_000,
+            });
+            const trimmed = fullHeadRes.stdout.trim();
+            liveFullHead = GIT_HEX_HASH_RE.test(trimmed) ? trimmed : null;
+          } catch {
+            liveFullHead = null;
+          }
+          const diskBase = readBaseBuildInfoSync(projectRoot);
+          currentHeadMatchesTarget = Boolean(
+            rawMarker.valid &&
+              rawMarker.targetHead &&
+              !this.runningIdentityUnknown &&
+              this.runningReleaseMode === 'base' &&
+              this.runningReleaseHead === rawMarker.targetHead &&
+              diskBase.valid &&
+              diskBase.head === rawMarker.targetHead &&
+              liveFullHead === rawMarker.targetHead
+          );
+          const distClientExists =
+            !rawMarker.hadDistBefore || fs.existsSync(path.join(projectRoot, 'dist', 'client', 'index.html'));
+          const distServerExists = fs.existsSync(path.join(projectRoot, 'dist', 'server', 'server', 'index.js'));
+          canConfirmCleanup =
+            !this.unrecoveredSwapError &&
+            rawMarker.valid &&
+            !isUnrecoveredPhase &&
+            !isSamePreRestartBoot &&
+            currentHeadMatchesTarget &&
+            baseInfo.workingTreeClean &&
+            distClientExists &&
+            distServerExists;
+        }
+        const pendingMarkerInfo: PendingUpdateMarkerInfo = {
+          valid: rawMarker.valid,
+          protocolVersion: rawMarker.protocolVersion,
+          storageMode: rawMarker.storageMode,
+          phase: rawMarker.phase,
+          restartMode: rawMarker.restartMode,
+          jobId: rawMarker.jobId,
+          ownerPid: rawMarker.ownerPid,
+          ownerAlive: rawMarker.ownerAlive,
+          backupDirName: rawMarker.backupDirName,
+          releaseDirName: rawMarker.releaseDirName,
+          backupExists: rawMarker.backupExists,
+          targetHead: rawMarker.targetHead,
+          prevHead: rawMarker.prevHead,
+          currentHeadMatchesTarget,
+          canConfirmCleanup,
+        };
+        baseInfo.pendingMarker = pendingMarkerInfo;
+      }
+      baseInfo.canFastForward =
+        baseInfo.behindCount > 0 && baseInfo.aheadCount === 0 && baseInfo.workingTreeClean && !pendingBlock;
     } catch (err) {
       return {
         ...baseInfo,
@@ -1019,11 +603,11 @@ export class UpdateService {
       // Optional metadata; commit counts still work
     }
 
-    if (baseInfo.behindCount > 0) {
+    if (compareBaseRef && baseInfo.behindCount > 0) {
       try {
         const logRes = await this.runCommand(
           'git',
-          ['log', '--format=%h\t%s', `HEAD..${upstream}`, '-n', '10'],
+          ['log', '--format=%h\t%s', `${compareBaseRef}..${upstream}`, '-n', '10'],
           { cwd: projectRoot, env: gitEnv, timeoutMs: 8_000 }
         );
         const commits: UpdateCommitItem[] = [];
@@ -1368,6 +952,172 @@ export class UpdateService {
   }
 
   /**
+   * Explicitly confirms and cleans up an unresolved legacy/restarting `.agy-update-pending.json`
+   * marker & previous backup/release ONLY after live-verifying that:
+   * - The marker is valid and contains a mandatory hex `targetHead` (R15-03),
+   * - This process is NOT the pre-restart boot (`fromBootId !== this.bootId`),
+   * - The marker is NOT an incomplete `swapping` or `rollback_failed` transaction (R14-01),
+   * - Live active release pointer (for `release` mode) or clean Git `HEAD` + `dist/` (for `legacy` mode)
+   *   strictly equals `marker.targetHead` (R14-03, R14-04, R15-03).
+   */
+  async confirmPendingWebuiCleanup(options?: {
+    jobId?: string;
+    backupDirName?: string;
+  }): Promise<{ ok: true; cleaned: boolean; backupDirName?: string }> {
+    if (!this.config.enableSelfUpdate) {
+      throw new UpdateError('未启用 WebUI 自更新功能', 403);
+    }
+    if (this.updateInFlight) {
+      throw new UpdateError('已有更新任务正在执行，请稍候完成后再试', 409);
+    }
+    if (this.unrecoveredSwapError) {
+      throw new UpdateError(this.unrecoveredSwapError, 409);
+    }
+
+    this.updateInFlight = true;
+    const projectRoot = this.config.projectRoot;
+    const gitEnv = this.getGitEnv();
+    try {
+      const info = inspectPendingSelfUpdateMarker(projectRoot);
+      if (!info.exists) {
+        this.cachedCheck = null;
+        return { ok: true, cleaned: false };
+      }
+      if (!info.valid || !info.targetHead || !info.jobId) {
+        throw new UpdateError(
+          `待处理标记（${PENDING_UPDATE_MARKER_FILE}）不完整或已损坏（${info.error || '缺少有效的 targetHead'}），无法自动确认清理，请在终端检查并手动处理。`,
+          409
+        );
+      }
+      if (info.phase === 'swapping' || info.phase === 'rollback_failed') {
+        throw new UpdateError(
+          `待处理标记处于未恢复状态（${info.phase}），无法通过一键确认跳过，请在终端检查并恢复。`,
+          409
+        );
+      }
+      if (info.fromBootId && info.fromBootId === this.bootId) {
+        throw new UpdateError('当前进程仍为重启前的旧服务实例，无法确认新版启动成功。', 409);
+      }
+      if (options?.jobId && options.jobId !== info.jobId) {
+        throw new UpdateError(`待处理任务标识已变更（当前 ${info.jobId}），请刷新后重试。`, 409);
+      }
+      if (options?.backupDirName && options.backupDirName !== info.backupDirName) {
+        throw new UpdateError(`待处理备份目录已变更（当前 ${info.backupDirName || '无'}），请刷新后重试。`, 409);
+      }
+
+      if (this.runningIdentityUnknown || !this.runningReleaseHead) {
+        throw new UpdateError(
+          `当前运行产物身份未知（${this.runningIdentityReason || '缺少 dist/build-info.json 或运行于开发模式'}），已拒绝清理待处理备份。`,
+          409
+        );
+      }
+
+      if (info.storageMode === 'release') {
+        if (
+          this.runningReleaseMode !== 'release' ||
+          this.runningReleaseDirName !== info.releaseDirName ||
+          this.runningReleaseHead !== info.targetHead
+        ) {
+          throw new UpdateError(
+            `当前运行进程未加载目标隔离发布目录（${info.releaseDirName || 'unknown'}@${info.targetHead.slice(0, 12)}），请先通过生产入口重启至新版本后再确认清理。`,
+            409
+          );
+        }
+        const activePtr = inspectActiveReleasePointer(projectRoot);
+        if (
+          !activePtr.valid ||
+          !activePtr.pointer ||
+          activePtr.pointer.releaseDirName !== info.releaseDirName ||
+          activePtr.pointer.targetHead !== info.targetHead
+        ) {
+          throw new UpdateError(
+            `当前激活发布版本（${activePtr.pointer?.targetHead?.slice(0, 12) || 'unknown'}）与目标提交（${info.targetHead.slice(0, 12)}）不一致，已拒绝清理待处理标记。`,
+            409
+          );
+        }
+        const recheck = inspectPendingSelfUpdateMarker(projectRoot);
+        if (!recheck.exists || recheck.jobId !== info.jobId || !recheck.valid) {
+          throw new UpdateError('待处理标记在核验期间发生变化，请刷新后重试。', 409);
+        }
+        const prevDirName = info.prevRelease?.releaseDirName;
+        if (prevDirName && prevDirName !== info.releaseDirName) {
+          const prevReleaseDir = resolveContainedReleaseDir(projectRoot, prevDirName);
+          if (prevReleaseDir) {
+            fs.rmSync(prevReleaseDir, { recursive: true, force: true });
+          }
+        }
+        fs.rmSync(path.join(projectRoot, PENDING_UPDATE_MARKER_FILE), { force: true });
+        this.cachedCheck = null;
+        console.log(
+          `[update] Operator confirmed running release (${info.releaseDirName}); cleaned up pending update state${prevDirName ? ` and previous release (${prevDirName})` : ''}.`
+        );
+        return { ok: true, cleaned: true, backupDirName: prevDirName || undefined };
+      }
+
+      if (!info.backupDirName) {
+        throw new UpdateError(`待处理标记（${PENDING_UPDATE_MARKER_FILE}）缺少有效的备份目录，已拒绝自动清理。`, 409);
+      }
+      if (this.runningReleaseMode !== 'base' || this.runningReleaseHead !== info.targetHead) {
+        throw new UpdateError(
+          `当前运行的基础构建提交（${this.runningReleaseHead.slice(0, 12)}）与目标提交（${info.targetHead.slice(0, 12)}）不一致，已拒绝清理备份（${info.backupDirName}）。`,
+          409
+        );
+      }
+      const diskBase = readBaseBuildInfoSync(projectRoot);
+      if (!diskBase.valid || diskBase.head !== info.targetHead) {
+        throw new UpdateError(
+          `当前磁盘基础产物清单（${BASE_BUILD_INFO_REL_PATH}：${diskBase.head ? diskBase.head.slice(0, 12) : diskBase.reason || 'unknown'}）与目标提交（${info.targetHead.slice(0, 12)}）不一致，已拒绝清理备份（${info.backupDirName}）。`,
+          409
+        );
+      }
+
+      const [headRes, statusRes] = await Promise.all([
+        this.runCommand('git', ['rev-parse', 'HEAD'], { cwd: projectRoot, env: gitEnv, timeoutMs: 8_000 }),
+        this.runCommand('git', ['status', '--porcelain', '--untracked-files=no'], {
+          cwd: projectRoot,
+          env: gitEnv,
+          timeoutMs: 8_000,
+        }),
+      ]);
+      const liveHead = headRes.stdout.trim();
+      const dirtyFiles = parseGitStatusDirtySummary(statusRes.stdout).files;
+      if (!GIT_HEX_HASH_RE.test(liveHead) || liveHead !== info.targetHead) {
+        throw new UpdateError(
+          `当前 Git HEAD（${liveHead.slice(0, 12) || 'unknown'}）与目标提交（${info.targetHead.slice(0, 12)}）不一致，已拒绝清理备份（${info.backupDirName}）。`,
+          409
+        );
+      }
+      if (dirtyFiles.length > 0) {
+        throw new UpdateError(
+          `检测到本地跟踪文件有未提交改动（${dirtyFiles.slice(0, 5).join(', ')}），已拒绝自动清理备份（${info.backupDirName}）。`,
+          409
+        );
+      }
+      const distClientExists =
+        !info.hadDistBefore || fs.existsSync(path.join(projectRoot, 'dist', 'client', 'index.html'));
+      const distServerExists = fs.existsSync(path.join(projectRoot, 'dist', 'server', 'server', 'index.js'));
+      if (!distClientExists || !distServerExists) {
+        throw new UpdateError('当前运行目录缺少完整的 dist 构建产物，已拒绝清理旧备份。', 409);
+      }
+      const recheck = inspectPendingSelfUpdateMarker(projectRoot);
+      if (!recheck.exists || recheck.jobId !== info.jobId || !recheck.valid) {
+        throw new UpdateError('待处理标记在核验期间发生变化，请刷新后重试。', 409);
+      }
+
+      const backupDir = path.join(projectRoot, info.backupDirName);
+      if (fs.existsSync(backupDir)) {
+        fs.rmSync(backupDir, { recursive: true, force: true });
+      }
+      fs.rmSync(path.join(projectRoot, PENDING_UPDATE_MARKER_FILE), { force: true });
+      this.cachedCheck = null;
+      console.log(`[update] Operator confirmed running build; cleaned up pending update backup (${info.backupDirName}).`);
+      return { ok: true, cleaned: true, backupDirName: info.backupDirName };
+    } finally {
+      this.updateInFlight = false;
+    }
+  }
+
+  /**
    * Validates gates & Git preconditions synchronously, then launches an asynchronous WebUI
    * pull/install/build/restart job so HTTP callers receive `202 Accepted` immediately.
    */
@@ -1391,6 +1141,12 @@ export class UpdateService {
     let state: WebuiUpdateCheckInfo;
 
     try {
+      const pendingBlock =
+        describePendingUpdateBlockReason(this.config.projectRoot, this.unrecoveredSwapError) ??
+        this.describeProcessReleaseMismatch(this.config.projectRoot);
+      if (pendingBlock) {
+        throw new UpdateError(pendingBlock, 409);
+      }
       state = await this.inspectWebuiGitState(true, false);
       if (!state.isGitRepo || state.error) {
         throw new UpdateError(state.error || '当前目录不是有效的 Git 仓库，无法自动更新', 400);
@@ -1465,30 +1221,43 @@ export class UpdateService {
     restartMode: SelfUpdateRestartMode
   ): Promise<void> {
     const projectRoot = this.config.projectRoot;
+    const activeRuntimeRoot = this.config.runtimeRoot || projectRoot;
     const gitEnv = this.getGitEnv();
     const npmEnv = buildNpmEnv(this.config.childEnv);
     const logs: string[] = [];
-    const liveDistDir = path.join(projectRoot, 'dist');
-    const liveNodeModulesDir = path.join(projectRoot, 'node_modules');
     const stagingDir = path.join(projectRoot, `.agy-update-stage-${jobId}`);
-    const backupRoot = path.join(projectRoot, `.agy-update-bak-${jobId}`);
-    const distBackupDir = path.join(backupRoot, 'dist');
-    const nmBackupDir = path.join(backupRoot, 'node_modules');
+    const noHooksDir = path.join(projectRoot, `.agy-update-nohooks-${jobId}`);
+    const stagedNodeModulesDir = path.join(stagingDir, 'node_modules');
+    const releasesBaseDir = path.join(projectRoot, RELEASES_DIR_NAME);
+    const releaseDirName = `rel-${jobId}`;
+    const releaseDir = path.join(releasesBaseDir, releaseDirName);
+    const pointerPath = path.join(projectRoot, ACTIVE_RELEASE_POINTER_FILE);
 
-    const hadDistBefore = fs.existsSync(path.join(liveDistDir, 'client', 'index.html'));
-    const hadServerDistBefore = fs.existsSync(path.join(liveDistDir, 'server', 'server', 'index.js'));
-    const hadNodeModulesBefore = fs.existsSync(liveNodeModulesDir);
+    const activeNodeModulesDir = fs.existsSync(path.join(activeRuntimeRoot, 'node_modules'))
+      ? path.join(activeRuntimeRoot, 'node_modules')
+      : path.join(projectRoot, 'node_modules');
+    const hadDistBefore = fs.existsSync(path.join(activeRuntimeRoot, 'dist', 'client', 'index.html'));
+    const hadServerDistBefore = fs.existsSync(path.join(activeRuntimeRoot, 'dist', 'server', 'server', 'index.js'));
+    const hadNodeModulesBefore = fs.existsSync(activeNodeModulesDir);
 
+    const initialActivePointer = inspectActiveReleasePointer(projectRoot);
+    const prevRelease: ActiveReleasePointer | null = initialActivePointer.valid ? initialActivePointer.pointer : null;
+
+    let repoHeadAtStart: string | null = null;
     let prevHead: string | null = null;
+    let targetHead: string | null = null;
+    const expectedBranch: string | null = state.branch && state.branch !== 'HEAD' ? state.branch : null;
     let worktreeAdded = false;
-    let linkedStagedNodeModules = false;
-    let gitAdvanced = false;
-    let nodeModulesSwapped = false;
-    let distSwapped = false;
+    let ownedPendingMarker = false;
+    let pointerSwitched = false;
     let npmInstallAttempted = false;
     let restartScheduled = false;
-    let preserveBackupForManualRecovery = false;
-    let preserveBackupUntilBoot = false;
+    let restartContext: SelfUpdateRestartContext | null = null;
+    let preserveForManualRecovery = false;
+    let preserveReleaseUntilBoot = false;
+    let releaseCommitted = false;
+    let finalJobState: UpdateJobStatus | null = null;
+    const restartToken = crypto.randomBytes(16).toString('hex');
 
     const flushLogs = (phase?: string) => {
       if (this.currentJob.jobId !== jobId) return;
@@ -1500,42 +1269,142 @@ export class UpdateService {
     };
 
     try {
+      if (initialActivePointer.exists && !initialActivePointer.valid) {
+        throw new UpdateError(
+          `当前发布指针（${ACTIVE_RELEASE_POINTER_FILE}）已损坏（${initialActivePointer.error || 'invalid'}），已中止更新。`,
+          409
+        );
+      }
+      const initialMismatch = this.describeProcessReleaseMismatch(projectRoot);
+      if (initialMismatch) {
+        throw new UpdateError(initialMismatch, 409);
+      }
+
       const upstreamRef = state.upstream || 'origin/main';
       const [headRes, targetRes] = await Promise.all([
         this.runCommand('git', ['rev-parse', 'HEAD'], { cwd: projectRoot, env: gitEnv, timeoutMs: 8_000 }),
         this.runCommand('git', ['rev-parse', upstreamRef], { cwd: projectRoot, env: gitEnv, timeoutMs: 8_000 }),
       ]);
-      const parsedHead = headRes.stdout.trim();
-      const targetHead = targetRes.stdout.trim();
-      if (/^[0-9a-f]{7,64}$/i.test(parsedHead)) {
-        prevHead = parsedHead;
+      const parsedRepoHead = headRes.stdout.trim();
+      const parsedTargetHead = targetRes.stdout.trim();
+      if (GIT_HEX_HASH_RE.test(parsedRepoHead)) {
+        repoHeadAtStart = parsedRepoHead;
       }
-      if (!/^[0-9a-f]{7,64}$/i.test(targetHead)) {
+      // Derive rollback prevHead & prevRelease strictly from the same validated artifact state (R16-02 / R17-01).
+      if (prevRelease) {
+        prevHead = prevRelease.targetHead;
+      } else {
+        const diskBase = readBaseBuildInfoSync(projectRoot);
+        if (!diskBase.valid || !diskBase.head || !this.runningReleaseHead || diskBase.head !== this.runningReleaseHead) {
+          throw new UpdateError(
+            `当前基础产物清单（${BASE_BUILD_INFO_REL_PATH}）缺失或与运行中进程不一致，已中止切换。`,
+            409
+          );
+        }
+        prevHead = diskBase.head;
+      }
+      if (!GIT_HEX_HASH_RE.test(parsedTargetHead)) {
         throw new Error(`无法解析远端目标提交哈希（${upstreamRef}）`);
       }
+      targetHead = parsedTargetHead;
 
-      // Stage 1: Build & verify completely inside an isolated git worktree so live dist/,
-      // node_modules/, Git HEAD, and any concurrent local edits remain untouched on failure (R01-05).
+      // Stage 1: Build, package, and self-check inside an isolated git worktree + immutable release
+      // directory under `.agy-update-releases/rel-<jobId>`. Local Git hooks are disabled via an
+      // empty `core.hooksPath` so checkout hooks can NEVER mutate target commit inputs (R15-02, R20-01).
       flushLogs('正在创建隔离构建工作区 (git worktree)...');
+      fs.mkdirSync(noHooksDir, { recursive: true });
       logs.push(`$ git worktree add --detach ${path.basename(stagingDir)} ${targetHead.slice(0, 12)}`);
-      await this.runCommand('git', ['worktree', 'add', '--detach', stagingDir, targetHead], {
+      await this.runCommand('git', ['-c', `core.hooksPath=${noHooksDir}`, 'worktree', 'add', '--detach', stagingDir, targetHead], {
         cwd: projectRoot,
         env: gitEnv,
         timeoutMs: 30_000,
       });
       worktreeAdded = true;
 
-      const liveLockHash = sha256FileSync(path.join(projectRoot, 'package-lock.json'));
+      const pinnedTargetHead = targetHead;
+      const verifyRealStagingSnapshot = async (stageLabel: string) => {
+        if (!fs.existsSync(path.join(stagingDir, '.git'))) return;
+        const [stHeadRes, stStatusRes] = await Promise.all([
+          this.runCommand('git', ['rev-parse', 'HEAD'], { cwd: stagingDir, env: gitEnv, timeoutMs: 8_000 }),
+          this.runCommand('git', ['status', '--porcelain', '--untracked-files=no'], {
+            cwd: stagingDir,
+            env: gitEnv,
+            timeoutMs: 8_000,
+          }),
+        ]);
+        const stHead = stHeadRes.stdout.trim();
+        if (stHead !== pinnedTargetHead) {
+          throw new UpdateError(
+            `隔离工作区提交在${stageLabel}与目标提交不一致（${stHead.slice(0, 12) || 'unknown'} !== ${pinnedTargetHead.slice(0, 12)}），已中止发布。`,
+            409
+          );
+        }
+        const stDirty = parseGitStatusDirtySummary(stStatusRes.stdout);
+        if (stDirty.files.length > 0) {
+          throw new UpdateError(
+            `隔离工作区源码在${stageLabel}发生未预期修改（${stDirty.files.slice(0, 5).join(', ')}），已中止发布以防产物偏离目标提交。`,
+            409
+          );
+        }
+        try {
+          await this.runCommand('git', ['diff', '--quiet', pinnedTargetHead], {
+            cwd: stagingDir,
+            env: gitEnv,
+            timeoutMs: 8_000,
+          });
+        } catch {
+          throw new UpdateError(
+            `隔离工作区在${stageLabel}存在偏离目标提交（${pinnedTargetHead.slice(0, 12)}）的差异，已中止发布。`,
+            409
+          );
+        }
+      };
+
+      await verifyRealStagingSnapshot('检出后');
+
+      const activeLockHash =
+        sha256FileSync(path.join(activeRuntimeRoot, 'package-lock.json')) ??
+        sha256FileSync(path.join(projectRoot, 'package-lock.json'));
       const stagedLockHash = sha256FileSync(path.join(stagingDir, 'package-lock.json'));
-      const lockChanged = liveLockHash !== stagedLockHash;
-      const stagedNodeModulesDir = path.join(stagingDir, 'node_modules');
+      const lockChanged = activeLockHash !== stagedLockHash;
       const npmCmd = resolveNpmCommand();
 
-      if (lockChanged) {
+      let needFreshInstall = lockChanged;
+      if (!needFreshInstall && hadNodeModulesBefore && !fs.existsSync(stagedNodeModulesDir)) {
+        // Verify no absolute/escaping/dangling symlinks or junctions exist inside `activeNodeModulesDir`
+        // before verbatim copy so build writes can NEVER escape back into the running directory (R16-03 / R17-02).
+        const nmIsolation = inspectNodeModulesSymlinkIsolation(activeNodeModulesDir);
+        if (nmIsolation.safe) {
+          flushLogs('依赖未变更，正在复制独立依赖副本到隔离构建目录...');
+          fs.cpSync(activeNodeModulesDir, stagedNodeModulesDir, {
+            recursive: true,
+            verbatimSymlinks: true,
+          });
+          const postCopyIsolation = inspectNodeModulesSymlinkIsolation(stagedNodeModulesDir);
+          if (!postCopyIsolation.safe) {
+            logs.push(
+              `[staging] 复制后的依赖目录未通过符号链接隔离校验（${postCopyIsolation.reason}），回退为独立安装。`
+            );
+            removeDirectoryTreeSafelySync(stagedNodeModulesDir);
+            needFreshInstall = true;
+          }
+        } else {
+          logs.push(
+            `[staging] 检测到运行目录 node_modules 包含外部或绝对符号链接（${nmIsolation.reason}），自动回退为隔离目录独立安装。`
+          );
+          needFreshInstall = true;
+        }
+      }
+
+      if (needFreshInstall) {
         npmInstallAttempted = true;
         const npmArgs = stagedLockHash ? ['ci'] : ['install'];
         logs.push(`$ npm ${npmArgs.join(' ')} (staging)`);
-        flushLogs(`检测到依赖变更，正在隔离目录执行 npm ${npmArgs.join(' ')}...`);
+        flushLogs(
+          lockChanged
+            ? `检测到依赖变更，正在隔离目录执行 npm ${npmArgs.join(' ')}...`
+            : `为确保依赖目录完全隔离，正在隔离目录执行 npm ${npmArgs.join(' ')}...`
+        );
         const installRes = await this.runCommand(npmCmd.command, [...npmCmd.prefixArgs, ...npmArgs], {
           cwd: stagingDir,
           env: npmEnv,
@@ -1544,50 +1413,155 @@ export class UpdateService {
         if (installRes.stdout.trim()) logs.push(installRes.stdout.trim());
         if (installRes.stderr.trim()) logs.push(installRes.stderr.trim());
         flushLogs();
-      } else if (hadNodeModulesBefore && !fs.existsSync(stagedNodeModulesDir)) {
-        fs.symlinkSync(
-          liveNodeModulesDir,
-          stagedNodeModulesDir,
-          process.platform === 'win32' ? 'junction' : 'dir'
-        );
-        linkedStagedNodeModules = true;
+      }
+
+      // Mandatory post-install symlink boundary verification BEFORE running build so even `npm ci` / `npm install`
+      // local file/link entries pointing outside staging can NEVER be traversed by build or cleanup (R18-02).
+      const hasStagedNmBeforeBuild = (() => {
+        try {
+          fs.lstatSync(stagedNodeModulesDir);
+          return true;
+        } catch {
+          return false;
+        }
+      })();
+      if (hasStagedNmBeforeBuild) {
+        const preBuildIsolation = inspectNodeModulesSymlinkIsolation(stagedNodeModulesDir);
+        if (!preBuildIsolation.safe) {
+          throw new UpdateError(
+            `隔离构建目录的 node_modules 未通过符号链接边界校验（${preBuildIsolation.reason}），已中止构建以保护运行目录。`,
+            409
+          );
+        }
       }
 
       logs.push('$ npm run build (staging)');
       flushLogs('正在隔离目录构建前端与服务端 (npm run build)...');
       const buildRes = await this.runCommand(npmCmd.command, [...npmCmd.prefixArgs, 'run', 'build'], {
         cwd: stagingDir,
-        env: npmEnv,
+        env: {
+          ...npmEnv,
+          AGY_BUILD_REQUIRE_CLEAN: '1',
+        },
         timeoutMs: 180_000,
       });
       if (buildRes.stdout.trim()) logs.push(buildRes.stdout.trim());
       if (buildRes.stderr.trim()) logs.push(buildRes.stderr.trim());
       flushLogs();
 
+      await verifyRealStagingSnapshot('构建后');
+
+      // Re-verify symlink boundaries after build before packaging node_modules into the immutable release (R18-02).
+      const hasStagedNmAfterBuild = (() => {
+        try {
+          fs.lstatSync(stagedNodeModulesDir);
+          return true;
+        } catch {
+          return false;
+        }
+      })();
+      if (hasStagedNmAfterBuild) {
+        const prePackageIsolation = inspectNodeModulesSymlinkIsolation(stagedNodeModulesDir);
+        if (!prePackageIsolation.safe) {
+          throw new UpdateError(
+            `构建完成后隔离目录的 node_modules 出现越界符号链接（${prePackageIsolation.reason}），已中止打包。`,
+            409
+          );
+        }
+      }
+
       const stagedDistDir = path.join(stagingDir, 'dist');
       const stagedClientIndex = path.join(stagedDistDir, 'client', 'index.html');
-      const stagedServerEntry = path.join(stagedDistDir, 'server', 'server', 'index.js');
+      const stagedServerIndex = path.join(stagedDistDir, 'server', 'server', 'index.js');
+      const stagedServerApp = path.join(stagedDistDir, 'server', 'server', 'app.js');
       if (!fs.existsSync(stagedClientIndex)) {
         throw new Error('隔离构建产物缺少 dist/client/index.html，已中止切换');
       }
-      if (hadServerDistBefore && !fs.existsSync(stagedServerEntry)) {
+      if (hadServerDistBefore && !fs.existsSync(stagedServerIndex) && !fs.existsSync(stagedServerApp)) {
         throw new Error('隔离构建产物缺少 dist/server/server/index.js，已中止切换');
       }
-      if (fs.existsSync(stagedServerEntry)) {
-        logs.push('$ node --check dist/server/server/index.js (staging)');
-        flushLogs('正在校验新版本服务端入口语法...');
-        await this.runCommand(process.execPath, ['--check', stagedServerEntry], {
-          cwd: stagingDir,
-          env: npmEnv,
-          timeoutMs: 15_000,
-        });
-        logs.push('$ node dist/server/server/index.js --self-check (staging)');
-        flushLogs('正在隔离目录执行新版本启动自检 (--self-check)...');
-        const selfCheckRes = await this.runCommand(process.execPath, [stagedServerEntry, '--self-check'], {
-          cwd: stagingDir,
+
+      // Verify candidate build manifest & SHA-256 digests strictly prove a clean build of `targetHead` (R20-01).
+      const stagedBuildInfo = readBaseBuildInfoSync(stagingDir);
+      if (!stagedBuildInfo.valid || stagedBuildInfo.dirty || stagedBuildInfo.head !== targetHead) {
+        throw new UpdateError(
+          `隔离构建产物清单（${BASE_BUILD_INFO_REL_PATH}）未通过干净提交校验（${stagedBuildInfo.reason || `head=${stagedBuildInfo.head?.slice(0, 12) || 'null'} !== ${targetHead.slice(0, 12)}`}），已拒绝打包与切换。`,
+          409
+        );
+      }
+
+      flushLogs(`正在封装独立发布目录 (${RELEASES_DIR_NAME}/${releaseDirName})...`);
+      fs.mkdirSync(releaseDir, { recursive: true });
+      const stagedPkgPath = path.join(stagingDir, 'package.json');
+      if (!fs.existsSync(stagedPkgPath)) {
+        throw new Error('隔离构建目录缺少 package.json，已中止封装');
+      }
+      fs.copyFileSync(stagedPkgPath, path.join(releaseDir, 'package.json'));
+      const stagedLockPath = path.join(stagingDir, 'package-lock.json');
+      if (fs.existsSync(stagedLockPath)) {
+        fs.copyFileSync(stagedLockPath, path.join(releaseDir, 'package-lock.json'));
+      }
+      moveDirSafe(stagedDistDir, path.join(releaseDir, 'dist'));
+      if (fs.existsSync(stagedNodeModulesDir)) {
+        moveDirSafe(stagedNodeModulesDir, path.join(releaseDir, 'node_modules'));
+      }
+
+      const packagedBuildInfo = readBaseBuildInfoSync(releaseDir);
+      if (!packagedBuildInfo.valid || packagedBuildInfo.dirty || packagedBuildInfo.head !== targetHead) {
+        throw new UpdateError(
+          `封装后的发布产物清单（${BASE_BUILD_INFO_REL_PATH}）未通过完整性校验（${packagedBuildInfo.reason || 'head mismatch'}），已中止切换。`,
+          409
+        );
+      }
+
+      const toVersion = readPackageVersionFromDisk(releaseDir);
+      writeJsonFileAtomic(path.join(releaseDir, 'release.json'), {
+        head: targetHead,
+        version: toVersion,
+        jobId,
+        branch: expectedBranch,
+        upstream: upstreamRef,
+        builtAt: new Date().toISOString(),
+      });
+
+      const releaseServerApp = path.join(releaseDir, 'dist', 'server', 'server', 'app.js');
+      const releaseServerIndex = path.join(releaseDir, 'dist', 'server', 'server', 'index.js');
+      const releaseCheckTarget = fs.existsSync(releaseServerApp)
+        ? releaseServerApp
+        : fs.existsSync(releaseServerIndex)
+          ? releaseServerIndex
+          : null;
+
+      if (releaseCheckTarget) {
+        if (fs.existsSync(releaseServerIndex)) {
+          logs.push(`$ node --check ${releaseDirName}/dist/server/server/index.js`);
+          flushLogs('正在校验新版本服务端入口语法...');
+          await this.runCommand(process.execPath, ['--check', releaseServerIndex], {
+            cwd: releaseDir,
+            env: npmEnv,
+            timeoutMs: 15_000,
+          });
+        }
+        if (fs.existsSync(releaseServerApp)) {
+          logs.push(`$ node --check ${releaseDirName}/dist/server/server/app.js`);
+          await this.runCommand(process.execPath, ['--check', releaseServerApp], {
+            cwd: releaseDir,
+            env: npmEnv,
+            timeoutMs: 15_000,
+          });
+        }
+        logs.push(`$ node ${releaseDirName}/dist/server/server/${path.basename(releaseCheckTarget)} --self-check`);
+        flushLogs('正在独立发布目录执行新版本启动自检 (--self-check)...');
+        const selfCheckRes = await this.runCommand(process.execPath, [releaseCheckTarget, '--self-check'], {
+          cwd: releaseDir,
           env: {
             ...npmEnv,
             AUTH_TOKEN: npmEnv.AUTH_TOKEN || 'self-check-ephemeral-token-1234',
+            AGY_WEBUI_DATA_ROOT: projectRoot,
+            AGY_WEBUI_RUNTIME_ROOT: releaseDir,
+            AGY_WEBUI_RELEASE_ACTIVE: '1',
+            AGY_WEBUI_RELEASE_HEAD: targetHead,
+            AGY_WEBUI_RELEASE_DIR_NAME: releaseDirName,
           },
           timeoutMs: 15_000,
         });
@@ -1598,20 +1572,29 @@ export class UpdateService {
         }
       }
 
-      // Pre-swap guards: verify no sessions started AND no local tracked edits appeared mid-build
+      // Pre-swap guards: verify no active work and no unexpected repo changes appeared mid-build
       if (this.sessions.hasAnyActiveWork()) {
         throw new UpdateError(
           '隔离构建已完成，但检测到活跃会话或待处理审批，已中止切换（原有运行版本未受影响），请待空闲后重试。',
           409
         );
       }
-      const [statusAfterBuild, headAfterBuild] = await Promise.all([
+      if (!expectedBranch || !prevHead || !repoHeadAtStart) {
+        throw new UpdateError('无法确定当前本地 Git 分支或起始提交，已中止切换。', 409);
+      }
+      const expectedRef = `refs/heads/${expectedBranch}`;
+      const [statusAfterBuild, headAfterBuild, symRefAfterBuild] = await Promise.all([
         this.runCommand('git', ['status', '--porcelain', '--untracked-files=no'], {
           cwd: projectRoot,
           env: gitEnv,
           timeoutMs: 8_000,
         }),
         this.runCommand('git', ['rev-parse', 'HEAD'], {
+          cwd: projectRoot,
+          env: gitEnv,
+          timeoutMs: 8_000,
+        }),
+        this.runCommand('git', ['symbolic-ref', '-q', 'HEAD'], {
           cwd: projectRoot,
           env: gitEnv,
           timeoutMs: 8_000,
@@ -1624,72 +1607,151 @@ export class UpdateService {
           409
         );
       }
-      if (prevHead && headAfterBuild.stdout.trim() !== prevHead) {
-        throw new UpdateError('构建期间本地 Git HEAD 已变更，已中止切换以防覆盖本地提交。', 409);
+      const currentSymRefAfterBuild = symRefAfterBuild.stdout.trim();
+      if (currentSymRefAfterBuild !== expectedRef) {
+        const displayBranch = currentSymRefAfterBuild.replace(/^refs\/heads\//, '') || 'HEAD';
+        throw new UpdateError(
+          `构建期间本地 Git 分支已变更为 ${displayBranch}（预期 ${expectedBranch}），已中止切换以防偏离当前分支。`,
+          409
+        );
+      }
+      if (headAfterBuild.stdout.trim() !== repoHeadAtStart) {
+        throw new UpdateError('构建期间本地 Git HEAD 已变更，已中止切换以防偏离当前状态。', 409);
       }
 
-      // Stage 2: Atomic swap into live projectRoot (pinned to the exact verified targetHead)
-      flushLogs('隔离构建校验通过，正在切换新版本产物...');
-      fs.mkdirSync(backupRoot, { recursive: true });
-
-      logs.push(`$ git merge --ff-only ${targetHead.slice(0, 12)}`);
-      const mergeRes = await this.runCommand('git', ['merge', '--ff-only', targetHead], {
-        cwd: projectRoot,
-        env: gitEnv,
-        timeoutMs: 30_000,
-      });
-      gitAdvanced = true;
-      if (mergeRes.stdout.trim()) logs.push(mergeRes.stdout.trim());
-      if (mergeRes.stderr.trim()) logs.push(mergeRes.stderr.trim());
-
-      if (lockChanged && fs.existsSync(stagedNodeModulesDir)) {
-        if (fs.existsSync(liveNodeModulesDir)) {
-          moveDirSafe(liveNodeModulesDir, nmBackupDir);
-        }
-        moveDirSafe(stagedNodeModulesDir, liveNodeModulesDir);
-        nodeModulesSwapped = true;
-      }
-
-      if (fs.existsSync(liveDistDir)) {
-        moveDirSafe(liveDistDir, distBackupDir);
-      }
-      moveDirSafe(stagedDistDir, liveDistDir);
-      distSwapped = true;
-
-      // Read updated version directly from disk WITHOUT mutating the running process's cached version
-      const toVersion = readPackageVersionFromDisk(projectRoot);
-      let toCommit = state.latestCommit;
+      // Verify strict fast-forward ancestry before activating the isolated release
       try {
-        const newHeadRes = await this.runCommand('git', ['rev-parse', '--short', 'HEAD'], {
+        await this.runCommand('git', ['merge-base', '--is-ancestor', prevHead, targetHead], {
           cwd: projectRoot,
           env: gitEnv,
           timeoutMs: 8_000,
         });
-        toCommit = newHeadRes.stdout.trim() || toCommit;
       } catch {
-        // Keep latestCommit fallback
+        throw new UpdateError('目标提交不再是当前版本的严格快进后代，已中止切换。', 409);
       }
+
+      const toCommit = state.latestCommit || targetHead.slice(0, 7);
+
+      // Stage 2 (100% synchronous, ZERO Git mutations, ZERO `.git/HEAD.lock`):
+      // 1. Acquire repo-wide exclusive transaction marker via `O_CREAT | O_EXCL` (`wx`) (R15-01).
+      // 2. CAS-verify `.agy-update-current.json` still matches the pre-build active release pointer.
+      // 3. Atomically switch `.agy-update-current.json` to `rel-<jobId>`.
+      // 4. Transition ONLY our owned transaction marker to `restarting` (or commit & remove).
+      flushLogs('隔离构建校验通过，正在原子切换激活发布指针...');
+      const swappingMarker: PendingUpdateMarker = {
+        protocolVersion: SELF_UPDATE_PROTOCOL_VERSION,
+        storageMode: 'release',
+        phase: 'swapping',
+        jobId,
+        restartToken,
+        ownerPid: process.pid,
+        fromBootId: this.bootId,
+        expectedBranch,
+        prevHead,
+        targetHead,
+        releaseDirName,
+        prevRelease,
+        hadDistBefore,
+        hadNodeModulesBefore,
+        restartMode,
+        createdAt: new Date().toISOString(),
+      };
+      createPendingUpdateMarkerExclusive(projectRoot, swappingMarker);
+      ownedPendingMarker = true;
+
+      const pointerNow = inspectActiveReleasePointer(projectRoot);
+      const stage2Mismatch = this.describeProcessReleaseMismatch(projectRoot);
+      if (stage2Mismatch) {
+        throw new UpdateError(stage2Mismatch, 409);
+      }
+      if (!isSameActivePointer(pointerNow, initialActivePointer)) {
+        throw new UpdateError('切换前检测到当前激活发布指针已被其他更新任务变更，已中止本次切换。', 409);
+      }
+      // Verify rollback target directory & commit pair consistency BEFORE activating the candidate (R16-02).
+      if (prevRelease) {
+        const prevValid =
+          prevRelease.targetHead === prevHead &&
+          validateReleaseDirectory(projectRoot, prevRelease.releaseDirName, prevRelease.targetHead).ok;
+        if (!prevValid) {
+          throw new UpdateError('回滚目标发布目录与提交不一致或已损坏，已中止切换。', 409);
+        }
+      } else {
+        const baseRollback = readBaseBuildInfoSync(projectRoot);
+        const baseRollbackIntact =
+          Boolean(prevHead && GIT_HEX_HASH_RE.test(prevHead)) &&
+          baseRollback.valid &&
+          baseRollback.head === prevHead &&
+          (!hadDistBefore || fs.existsSync(path.join(projectRoot, 'dist', 'client', 'index.html'))) &&
+          (!hadServerDistBefore || fs.existsSync(path.join(projectRoot, 'dist', 'server', 'server', 'index.js')));
+        if (!baseRollbackIntact) {
+          throw new UpdateError('基础检出回滚目标产物或构建清单不完整，已中止切换。', 409);
+        }
+      }
+
+      // Re-verify candidate artifact manifest AFTER --self-check and immediately before pointer switch (R21-02).
+      const candidateBuildInfoBeforeSwitch = readBaseBuildInfoSync(releaseDir);
+      if (
+        !candidateBuildInfoBeforeSwitch.valid ||
+        candidateBuildInfoBeforeSwitch.dirty ||
+        candidateBuildInfoBeforeSwitch.head !== targetHead
+      ) {
+        throw new UpdateError(
+          `候选发布产物清单（${BASE_BUILD_INFO_REL_PATH}）在切换前复核失败（${candidateBuildInfoBeforeSwitch.reason || 'head mismatch'}），已中止切换。`,
+          409
+        );
+      }
+      const candidateReleaseValid = validateReleaseDirectory(projectRoot, releaseDirName, targetHead);
+      if (!candidateReleaseValid.ok) {
+        throw new UpdateError(
+          `候选发布目录在切换前复核失败（${candidateReleaseValid.reason || 'invalid release'}），已中止切换。`,
+          409
+        );
+      }
+
+      const nextPointer: ActiveReleasePointer = {
+        releaseDirName,
+        targetHead,
+        version: toVersion,
+        jobId,
+        branch: expectedBranch,
+        upstream: upstreamRef,
+        activatedAt: new Date().toISOString(),
+      };
+      writeJsonFileAtomic(pointerPath, nextPointer);
+      pointerSwitched = true;
+
+      const verifiedAfterSwitch = inspectActiveReleasePointer(projectRoot);
+      if (
+        !verifiedAfterSwitch.valid ||
+        verifiedAfterSwitch.pointer?.releaseDirName !== releaseDirName ||
+        verifiedAfterSwitch.pointer?.targetHead !== targetHead
+      ) {
+        throw new Error(
+          `发布指针切换后完整性校验未通过：${verifiedAfterSwitch.error || 'pointer mismatch'}`
+        );
+      }
+      logs.push(`[release] Activated ${RELEASES_DIR_NAME}/${releaseDirName} (${targetHead.slice(0, 12)})`);
 
       this.cachedCheck = null;
       if (this.onRestart) {
-        const pendingMarker: PendingUpdateMarker = {
-          jobId,
-          prevHead,
-          targetHead,
-          backupDirName: path.basename(backupRoot),
-          hadDistBefore,
-          hadNodeModulesBefore,
-          restartMode,
+        const restartingMarker: PendingUpdateMarker = {
+          ...swappingMarker,
+          phase: 'restarting',
           createdAt: new Date().toISOString(),
         };
-        fs.writeFileSync(
-          path.join(projectRoot, PENDING_UPDATE_MARKER_FILE),
-          `${JSON.stringify(pendingMarker, null, 2)}\n`,
-          'utf8'
-        );
-        preserveBackupUntilBoot = true;
+        updateOwnedPendingMarker(projectRoot, jobId, restartToken, restartingMarker);
+        preserveReleaseUntilBoot = true;
         restartScheduled = true;
-        this.currentJob = {
+        restartContext = {
+          jobId,
+          restartToken,
+          expectedBranch,
+          prevHead,
+          targetHead,
+          releaseDirName,
+          backupDirName: prevRelease?.releaseDirName,
+        };
+        finalJobState = {
           ...this.currentJob,
           state: 'restarting',
           phase: '构建成功，正在重启服务...',
@@ -1701,10 +1763,21 @@ export class UpdateService {
           toCommit,
           output: clampLogOutput(logs.join('\n')),
         };
-        const restartFn = this.onRestart;
-        setTimeout(() => restartFn(restartMode), this.restartDelayMs).unref();
       } else {
-        this.currentJob = {
+        removeOwnedPendingMarker(projectRoot, jobId, restartToken);
+        ownedPendingMarker = false;
+        releaseCommitted = true;
+        if (prevRelease?.releaseDirName && prevRelease.releaseDirName !== releaseDirName) {
+          const oldReleaseDir = resolveContainedReleaseDir(projectRoot, prevRelease.releaseDirName);
+          if (oldReleaseDir) {
+            try {
+              removeDirectoryTreeSafelySync(oldReleaseDir);
+            } catch {
+              // Best-effort old release pruning
+            }
+          }
+        }
+        finalJobState = {
           ...this.currentJob,
           state: 'succeeded',
           phase: '构建完成',
@@ -1717,94 +1790,95 @@ export class UpdateService {
           output: clampLogOutput(logs.join('\n')),
         };
       }
+      flushLogs('正在清理隔离构建工作区...');
     } catch (err) {
       const detail = err instanceof UpdateError ? err.message : extractCommandErrorLogs(err);
       if (detail) logs.push(detail);
 
-      const touchedLiveTree = gitAdvanced || nodeModulesSwapped || distSwapped;
-      let rolledBack = !touchedLiveTree;
-
-      if (touchedLiveTree) {
-        flushLogs('产物切换失败，正在回退并校验旧版本完整性...');
-        let distRestored = true;
-        let nmRestored = true;
-        let gitRestored = true;
-
+      let rolledBack = !pointerSwitched;
+      if (pointerSwitched) {
+        flushLogs('发布切换异常，正在安全回退激活发布指针...');
+        let pointerRestored = false;
         try {
-          if (fs.existsSync(distBackupDir)) {
-            fs.rmSync(liveDistDir, { recursive: true, force: true });
-            moveDirSafe(distBackupDir, liveDistDir);
+          const curPtrRaw = fs.existsSync(pointerPath)
+            ? (JSON.parse(fs.readFileSync(pointerPath, 'utf8')) as Partial<ActiveReleasePointer>)
+            : null;
+          const stillOwnedPointer = Boolean(
+            curPtrRaw && curPtrRaw.releaseDirName === releaseDirName && curPtrRaw.targetHead === targetHead
+          );
+          if (!stillOwnedPointer) {
+            logs.push('[rollback aborted] 激活发布指针已不再归属当前任务，已停止自动回退以避免覆盖其他任务。');
+          } else if (prevRelease) {
+            writeJsonFileAtomic(pointerPath, prevRelease);
+            const verifiedPrev = inspectActiveReleasePointer(projectRoot);
+            pointerRestored = Boolean(
+              verifiedPrev.valid &&
+                verifiedPrev.pointer?.releaseDirName === prevRelease.releaseDirName &&
+                verifiedPrev.pointer?.targetHead === prevRelease.targetHead
+            );
+          } else {
+            fs.rmSync(pointerPath, { force: true });
+            const baseClientIntact =
+              !hadDistBefore || fs.existsSync(path.join(projectRoot, 'dist', 'client', 'index.html'));
+            const baseServerIntact =
+              !hadServerDistBefore || fs.existsSync(path.join(projectRoot, 'dist', 'server', 'server', 'index.js'));
+            pointerRestored = !fs.existsSync(pointerPath) && baseClientIntact && baseServerIntact;
           }
         } catch (rbErr) {
-          distRestored = false;
-          logs.push(`[rollback dist failed] ${extractCommandErrorLogs(rbErr)}`);
+          pointerRestored = false;
+          logs.push(`[rollback pointer failed] ${extractCommandErrorLogs(rbErr)}`);
         }
 
-        try {
-          if (fs.existsSync(nmBackupDir)) {
-            fs.rmSync(liveNodeModulesDir, { recursive: true, force: true });
-            moveDirSafe(nmBackupDir, liveNodeModulesDir);
-          }
-        } catch (rbErr) {
-          nmRestored = false;
-          logs.push(`[rollback node_modules failed] ${extractCommandErrorLogs(rbErr)}`);
-        }
-
-        if (gitAdvanced && prevHead) {
-          try {
-            const stRes = await this.runCommand('git', ['status', '--porcelain', '--untracked-files=no'], {
-              cwd: projectRoot,
-              env: gitEnv,
-              timeoutMs: 8_000,
-            });
-            const unexpectedDirty = parseGitStatusDirtySummary(stRes.stdout).files;
-            if (unexpectedDirty.length > 0) {
-              gitRestored = false;
-              logs.push(
-                `[rollback skipped git reset] 检测到本地跟踪文件有未提交改动（${unexpectedDirty.slice(0, 5).join(', ')}），为避免丢失修改未执行 git reset --hard。`
-              );
-            } else {
-              logs.push(`$ git reset --hard ${prevHead} (rollback)`);
-              await this.runCommand('git', ['reset', '--hard', prevHead], {
-                cwd: projectRoot,
-                env: gitEnv,
-                timeoutMs: 15_000,
-              });
-            }
-          } catch (rbErr) {
-            gitRestored = false;
-            logs.push(`[rollback git failed] ${extractCommandErrorLogs(rbErr)}`);
-          }
-        }
-
-        const oldClientIntact = !hadDistBefore || fs.existsSync(path.join(liveDistDir, 'client', 'index.html'));
-        const oldServerIntact =
-          !hadServerDistBefore || fs.existsSync(path.join(liveDistDir, 'server', 'server', 'index.js'));
-        const oldNmIntact = !hadNodeModulesBefore || fs.existsSync(liveNodeModulesDir);
-        rolledBack = distRestored && nmRestored && gitRestored && oldClientIntact && oldServerIntact && oldNmIntact;
+        rolledBack = pointerRestored;
         if (rolledBack) {
-          logs.push('[rollback] 已完整恢复旧版本源码、依赖与 dist 产物，并通过启动产物校验。');
+          logs.push('[rollback] 已完整恢复旧版本激活指针并校验运行产物完好（主仓库 Git 未受影响）。');
         } else {
-          preserveBackupForManualRecovery = true;
-          logs.push(`[rollback incomplete] 备份目录已保留在 ${path.basename(backupRoot)}，请在终端检查后手动恢复。`);
+          preserveForManualRecovery = true;
+          this.unrecoveredSwapError = `上次 WebUI 发布指针切换未完成且自动回滚失败（发布目录 ${RELEASES_DIR_NAME}/${releaseDirName} 已保留），请在终端核对 ${ACTIVE_RELEASE_POINTER_FILE} 与 ${PENDING_UPDATE_MARKER_FILE} 后再重试。`;
+          if (ownedPendingMarker && targetHead) {
+            try {
+              updateOwnedPendingMarker(projectRoot, jobId, restartToken, {
+                protocolVersion: SELF_UPDATE_PROTOCOL_VERSION,
+                storageMode: 'release',
+                phase: 'rollback_failed',
+                jobId,
+                restartToken,
+                ownerPid: process.pid,
+                fromBootId: this.bootId,
+                expectedBranch,
+                prevHead,
+                targetHead,
+                releaseDirName,
+                prevRelease,
+                hadDistBefore,
+                hadNodeModulesBefore,
+                restartMode,
+                createdAt: new Date().toISOString(),
+                error: detail || (err instanceof Error ? err.message : String(err)),
+              });
+            } catch {
+              // Pre-written `phase: 'swapping'` marker remains on disk as fail-closed fallback
+            }
+          }
+          logs.push(`[rollback incomplete] 已保留 ${RELEASES_DIR_NAME}/${releaseDirName} 与 ${PENDING_UPDATE_MARKER_FILE} 待人工检查。`);
         }
       } else {
-        logs.push('[staging] 隔离构建阶段已中止，运行中的旧版本源码、依赖与 dist 产物均未被修改。');
+        logs.push('[staging] 更新已中止，运行中的旧版本、主仓库 Git 与本地文件均未受影响。');
       }
 
       const summaryReason = detail || (err instanceof Error ? err.message : String(err));
       const npmHint = npmInstallAttempted ? '；如依赖安装中途中断，可稍后重试或在终端手动执行 npm ci' : '';
-      const errorMessage = !touchedLiveTree
+      const errorMessage = !pointerSwitched
         ? `WebUI 隔离构建未通过（运行中的旧版本、依赖与本地文件均未受影响${npmHint}）：${summaryReason}`
         : rolledBack
-          ? `WebUI 切换失败，已完整回退至更新前版本并校验旧产物完好（可稍后重试${npmHint}）：${summaryReason}`
-          : `WebUI 更新失败且回滚未完全通过完整性校验，请在终端检查仓库、node_modules 与 dist 状态：${summaryReason}`;
+          ? `WebUI 发布切换失败，已完整回退至更新前版本并校验旧产物完好（可稍后重试${npmHint}）：${summaryReason}`
+          : `WebUI 更新失败且发布指针回滚未通过完整性校验，请在终端检查 ${ACTIVE_RELEASE_POINTER_FILE} 与 ${RELEASES_DIR_NAME}/ 状态：${summaryReason}`;
 
       this.cachedCheck = null;
-      this.currentJob = {
+      finalJobState = {
         ...this.currentJob,
         state: 'failed',
-        phase: !touchedLiveTree ? '隔离构建失败（旧版本未受影响）' : rolledBack ? '更新失败（已完整回退）' : '更新失败（需人工检查）',
+        phase: !pointerSwitched ? '隔离构建失败（旧版本未受影响）' : rolledBack ? '更新失败（已完整回退）' : '更新失败（需人工检查）',
         finishedAt: new Date().toISOString(),
         updated: false,
         restarting: false,
@@ -1812,41 +1886,98 @@ export class UpdateService {
         output: clampLogOutput(logs.join('\n')),
         error: errorMessage,
       };
+      flushLogs('正在清理隔离构建工作区...');
     } finally {
-      if (linkedStagedNodeModules) {
+      // Remove the entire staging worktree strictly via our own lstatSync-guarded no-traversal
+      // remover (NEVER handing a mutable directory to `git worktree remove --force`), then prune
+      // only Git's stale worktree registration metadata via `git worktree prune` (R18-02 / R19-01 / R20-02).
+      let stagingCleanupWarning: string | null = null;
+      let cleanupError: string | null = null;
+      try {
+        removeDirectoryTreeSafelySync(stagedNodeModulesDir);
+      } catch (cleanupErr) {
+        cleanupError = cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr);
+      }
+      if (!cleanupError) {
         try {
-          fs.unlinkSync(path.join(stagingDir, 'node_modules'));
-        } catch {
-          // Best-effort junction/symlink unlink before removing staging worktree
+          unlinkAllSymlinksInTreeSync(stagingDir);
+        } catch (cleanupErr) {
+          cleanupError = cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr);
         }
       }
-      if (worktreeAdded) {
+      const verifyLinks = verifyNoSymlinksRemainSync(stagingDir);
+
+      if (cleanupError || !verifyLinks.clean) {
+        const reason = cleanupError || verifyLinks.error || 'unknown symlink check failure';
+        stagingCleanupWarning = `未能确认隔离构建目录内的符号链接已完全拆除（${reason}），已跳过工作树清理并保留临时目录供人工排查：${stagingDir}`;
+        logs.push(`[staging cleanup blocked] ${stagingCleanupWarning}`);
+        console.error(`[update] ${stagingCleanupWarning}`);
+      } else {
+        let stagingRemoved = false;
         try {
-          await this.runCommand('git', ['worktree', 'remove', '--force', stagingDir], {
-            cwd: projectRoot,
-            env: gitEnv,
-            timeoutMs: 15_000,
-          });
-        } catch {
-          // Fallback to direct rmSync below
+          removeDirectoryTreeSafelySync(stagingDir);
+          try {
+            fs.lstatSync(stagingDir);
+          } catch (statErr) {
+            if ((statErr as NodeJS.ErrnoException)?.code === 'ENOENT') {
+              stagingRemoved = true;
+            }
+          }
+        } catch (cleanupErr) {
+          const reason = cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr);
+          stagingCleanupWarning = `隔离构建目录清理未完全完成（${reason}），临时目录保留在：${stagingDir}`;
+          logs.push(`[staging cleanup warning] ${stagingCleanupWarning}`);
+          console.error(`[update] ${stagingCleanupWarning}`);
+        }
+        if (worktreeAdded && stagingRemoved) {
+          try {
+            await this.runCommand('git', ['worktree', 'prune'], {
+              cwd: projectRoot,
+              env: gitEnv,
+              timeoutMs: 15_000,
+            });
+          } catch {
+            // Best-effort metadata prune only (never deletes working tree files)
+          }
         }
       }
-      if (fs.existsSync(stagingDir)) {
+      try {
+        removeDirectoryTreeSafelySync(noHooksDir);
+      } catch {
+        // Best-effort cleanup of empty hooks directory
+      }
+      if (!releaseCommitted && !preserveReleaseUntilBoot && !preserveForManualRecovery) {
         try {
-          fs.rmSync(stagingDir, { recursive: true, force: true });
+          removeDirectoryTreeSafelySync(releaseDir);
         } catch {
-          // Best-effort staging cleanup
+          // Best-effort cleanup of ONLY our own failed/aborted release directory
+        }
+        if (ownedPendingMarker) {
+          try {
+            removeOwnedPendingMarker(projectRoot, jobId, restartToken);
+          } catch {
+            // Best-effort cleanup of ONLY our own owned WAL marker
+          }
         }
       }
-      if (!preserveBackupForManualRecovery && !preserveBackupUntilBoot && fs.existsSync(backupRoot)) {
-        try {
-          fs.rmSync(backupRoot, { recursive: true, force: true });
-        } catch {
-          // Best-effort backup cleanup
-        }
+      if (finalJobState && stagingCleanupWarning) {
+        finalJobState = {
+          ...finalJobState,
+          warning: finalJobState.warning ? `${finalJobState.warning}；${stagingCleanupWarning}` : stagingCleanupWarning,
+          output: clampLogOutput(logs.join('\n')),
+        };
       }
+      // Release updateInFlight BEFORE publishing terminal failed/succeeded state so immediate retries never race 409 (R11-07)
       if (!restartScheduled) {
         this.updateInFlight = false;
+      }
+      if (finalJobState) {
+        this.currentJob = finalJobState;
+      }
+      if (restartScheduled && restartContext && this.onRestart) {
+        const restartFn = this.onRestart;
+        const ctx = restartContext;
+        setTimeout(() => restartFn(restartMode, ctx), this.restartDelayMs).unref();
       }
     }
   }

@@ -28,6 +28,8 @@ export interface AcpClientOptions {
 export class AcpClient extends EventEmitter {
   private readonly options: AcpClientOptions;
   private proc: ChildProcessWithoutNullStreams | null = null;
+  private pendingStopProc: ChildProcessWithoutNullStreams | null = null;
+  private pendingStopPidAliveProbe?: (pid: number) => boolean;
   private rl: readline.Interface | null = null;
   private nextId = 1;
   private readonly pending = new Map<number, PendingRpc>();
@@ -59,6 +61,9 @@ export class AcpClient extends EventEmitter {
     if (this.maintenancePaused) {
       throw new Error('ACP client is paused during CLI update');
     }
+    if (this.isPendingStopProcAlive()) {
+      throw new Error('旧 agy acp 进程尚未确认退出，已阻止拉起重复进程');
+    }
     if (this.connected && this.proc && !this.proc.killed) return;
     if (this.startPromise) return this.startPromise;
     const current = this.spawnAndInitialize().finally(() => {
@@ -70,9 +75,35 @@ export class AcpClient extends EventEmitter {
     return current;
   }
 
+  private isPendingStopProcAlive(isPidAliveOverride?: (pid: number) => boolean): boolean {
+    const child = this.pendingStopProc;
+    if (!child) return false;
+    const probe =
+      isPidAliveOverride ??
+      this.pendingStopPidAliveProbe ??
+      ((pid: number) => {
+        try {
+          process.kill(pid, 0);
+          return true;
+        } catch {
+          return false;
+        }
+      });
+    const exited = child.exitCode !== null || child.signalCode !== null;
+    const pidAlive = child.pid ? probe(child.pid) : false;
+    if (exited && !pidAlive) {
+      this.pendingStopProc = null;
+      this.pendingStopPidAliveProbe = undefined;
+      return false;
+    }
+    return !exited || pidAlive;
+  }
+
   /**
    * Temporarily stops the `agy acp` subprocess without disposing the client so `agy update`
    * can safely replace `agy.exe` on Windows without hitting a running-binary file lock.
+   * Retains `pendingStopProc` if exit cannot be confirmed so retries and resume never lose
+   * track of a still-alive old process (R11-06).
    */
   async stopForMaintenance(options?: {
     graceTimeoutMs?: number;
@@ -108,8 +139,12 @@ export class AcpClient extends EventEmitter {
     }
     this.connected = false;
     this.rejectAllPending(new Error('ACP client paused for CLI update'));
-    const child = this.proc;
+    const child = this.proc ?? this.pendingStopProc;
     this.proc = null;
+    if (child) {
+      this.pendingStopProc = child;
+      this.pendingStopPidAliveProbe = options?.isPidAlive;
+    }
     if (this.rl) {
       this.rl.removeAllListeners();
       this.rl.close();
@@ -118,10 +153,21 @@ export class AcpClient extends EventEmitter {
     let exitWait: Promise<void> = Promise.resolve();
     if (child) {
       this.detachProcessStreams(child);
-      if (child.exitCode === null && child.signalCode === null) {
-        let exited = false;
+      const clearIfMatching = () => {
+        if (this.pendingStopProc === child) {
+          this.pendingStopProc = null;
+          this.pendingStopPidAliveProbe = undefined;
+        }
+      };
+      const alreadyExited =
+        (child.exitCode !== null || child.signalCode !== null) && !(child.pid ? isPidAlive(child.pid) : false);
+      if (alreadyExited) {
+        clearIfMatching();
+      } else {
+        let exited = child.exitCode !== null || child.signalCode !== null;
         child.once('exit', () => {
           exited = true;
+          clearIfMatching();
         });
         const waitForExit = (ms: number) =>
           new Promise<boolean>((resolve) => {
@@ -146,7 +192,7 @@ export class AcpClient extends EventEmitter {
         }
         exitWait = (async () => {
           const stopped = await waitForExit(graceTimeoutMs);
-          if (!stopped && child.exitCode === null && child.signalCode === null) {
+          if (!stopped || (child.pid ? isPidAlive(child.pid) : false)) {
             if (process.platform === 'win32' && child.pid) {
               await forceKillTree(child.pid);
             }
@@ -163,6 +209,7 @@ export class AcpClient extends EventEmitter {
               );
             }
           }
+          clearIfMatching();
         })();
       }
     }
@@ -173,9 +220,14 @@ export class AcpClient extends EventEmitter {
 
   /**
    * Resumes `agy acp` after maintenance (e.g. CLI update) and refreshes detected CLI version.
+   * Clears `maintenancePaused` immediately (maintenance has ended) while continuing to guard
+   * against spawning a duplicate `agy acp` until any lingering `pendingStopProc` exits (R11-06, R12-05).
    */
   async resumeAfterMaintenance(): Promise<void> {
     this.maintenancePaused = false;
+    if (this.isPendingStopProcAlive()) {
+      throw new Error('旧 agy acp 进程尚未确认退出，已阻止拉起重复进程，请先等待旧进程退出或手动清理后重试');
+    }
     if (this.disposed) return;
     await this.ensureStarted();
   }
@@ -188,6 +240,9 @@ export class AcpClient extends EventEmitter {
   async recycle(): Promise<void> {
     if (this.disposed) throw new Error('ACP client disposed');
     if (this.maintenancePaused) throw new Error('ACP client is paused during CLI update');
+    if (this.isPendingStopProcAlive()) {
+      throw new Error('旧 agy acp 进程尚未确认退出，已阻止拉起重复进程');
+    }
     if (this.restartTimer) {
       clearTimeout(this.restartTimer);
       this.restartTimer = null;
@@ -207,6 +262,9 @@ export class AcpClient extends EventEmitter {
   private async spawnAndInitialize(): Promise<void> {
     if (this.disposed) throw new Error('ACP client disposed');
     if (this.maintenancePaused) throw new Error('ACP client is paused during CLI update');
+    if (this.isPendingStopProcAlive()) {
+      throw new Error('旧 agy acp 进程尚未确认退出，已阻止拉起重复进程');
+    }
     this.cleanupProcess();
 
     const args = ['acp'];
@@ -315,12 +373,12 @@ export class AcpClient extends EventEmitter {
   }
 
   private scheduleRestart(): void {
-    if (this.disposed || this.maintenancePaused || this.restartTimer) return;
+    if (this.disposed || this.maintenancePaused || this.isPendingStopProcAlive() || this.restartTimer) return;
     const delayMs = Math.min(1000 * 2 ** this.restartAttempt, 10_000);
     this.restartAttempt += 1;
     this.restartTimer = setTimeout(() => {
       this.restartTimer = null;
-      if (this.disposed || this.maintenancePaused) return;
+      if (this.disposed || this.maintenancePaused || this.isPendingStopProcAlive()) return;
       this.ensureStarted().catch(() => {
         // Error already surfaced via status event
       });
@@ -477,6 +535,16 @@ export class AcpClient extends EventEmitter {
         // ignore
       }
       this.proc = null;
+    }
+    if (this.pendingStopProc) {
+      this.detachProcessStreams(this.pendingStopProc);
+      try {
+        this.pendingStopProc.kill();
+      } catch {
+        // ignore
+      }
+      this.pendingStopProc = null;
+      this.pendingStopPidAliveProbe = undefined;
     }
   }
 

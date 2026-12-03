@@ -117,7 +117,22 @@ export class WorkspaceService {
         this.getGitRepoPrefix(ws.path),
         execFileAsync(
           'git',
-          ['-c', 'core.quotepath=false', '-C', ws.path, 'status', '--porcelain=v1', '-z', '-b', '--', '.'],
+          [
+            '-c',
+            'core.quotepath=false',
+            '-c',
+            'status.relativePaths=false',
+            '-c',
+            'diff.renames=copies',
+            '-C',
+            ws.path,
+            'status',
+            '--porcelain=v1',
+            '-z',
+            '-b',
+            '--',
+            '.',
+          ],
           { timeout: 8_000, maxBuffer: 2 * 1024 * 1024, windowsHide: true, encoding: 'utf8' }
         ),
         fs.realpath(ws.path).catch(() => ws.path),
@@ -223,7 +238,21 @@ export class WorkspaceService {
       const batchSize = 150;
       for (let i = 0; i < safeRelPaths.length; i += batchSize) {
         const batch = safeRelPaths.slice(i, i + batchSize);
-        const args = ['-c', 'core.quotepath=false', '-C', ws.path, 'diff', '--no-color', '--relative'];
+        const args = [
+          '-c',
+          'core.quotepath=false',
+          '-c',
+          'diff.relative=false',
+          '-c',
+          'diff.renames=copies',
+          '-C',
+          ws.path,
+          'diff',
+          '--no-ext-diff',
+          '--no-textconv',
+          '--no-color',
+          '--relative',
+        ];
         if (staged) args.push('--cached');
         args.push('--', ...batch.map((p) => `:(literal)${p.replace(/\\/g, '/')}`));
         const { stdout } = await execFileAsync('git', args, {
@@ -251,11 +280,30 @@ export class WorkspaceService {
       unsafeReasonPath?: string;
     }
 
-    // Enumerate repo-wide changes (WITHOUT `--relative` or pathspec narrowing) so cross-subdirectory
-    // rename/copy sources (e.g. `git mv ../secret.env sub/safe.txt`) are ALWAYS inspected before diffing.
-    // Fail closed on timeout, maxBuffer overflow, or git error (R08-01).
+    // Enumerate repo-wide changes with explicit config overrides (`diff.relative=false`,
+    // `diff.renames=copies`, `--no-ext-diff`, `--no-textconv`, `-M -C`) so repo-local `.git/config`
+    // cannot skew repo-root path coordinates, run textconv drivers, or disable rename/copy source
+    // detection (R08-01, R11-04, R12-06). Fail closed on timeout, maxBuffer overflow, or git error.
     const enumerateWorkspaceEntries = async (staged: boolean): Promise<EvaluatedDiffEntry[]> => {
-      const args = ['-c', 'core.quotepath=false', '-C', ws.path, 'diff', '--name-status', '-z'];
+      const args = [
+        '-c',
+        'core.quotepath=false',
+        '-c',
+        'diff.relative=false',
+        '-c',
+        'diff.renames=copies',
+        '-c',
+        'diff.renameLimit=5000',
+        '-C',
+        ws.path,
+        'diff',
+        '--no-ext-diff',
+        '--no-textconv',
+        '-M',
+        '-C',
+        '--name-status',
+        '-z',
+      ];
       if (staged) args.push('--cached');
       let stdout: string;
       try {
@@ -507,8 +555,8 @@ export class WorkspaceService {
       throw new WorkspaceError(`出于安全保护，禁止远程预览敏感文件：${path.basename(realTarget)}`, 403);
     }
 
-    const stat = await fs.stat(realTarget);
-    if (!stat.isFile()) {
+    const preStat = await fs.stat(realTarget);
+    if (!preStat.isFile()) {
       throw new WorkspaceError('目标路径不是普通文件', 400);
     }
 
@@ -523,12 +571,22 @@ export class WorkspaceService {
     const maxBytes = 512 * 1024;
     const handle = await fs.open(realTarget, 'r');
     let buf: Buffer;
+    let truncated: boolean;
     try {
-      const readLen = Math.min(stat.size, maxBytes);
-      buf = Buffer.alloc(readLen);
-      if (readLen > 0) {
-        await handle.read(buf, 0, readLen, 0);
+      const stat = await handle.stat();
+      if (!stat.isFile()) {
+        throw new WorkspaceError('目标路径不是普通文件', 400);
       }
+      const probeCap = Math.min(Math.max(stat.size, 0), maxBytes + 1);
+      const rawBuf = Buffer.alloc(probeCap);
+      let totalRead = 0;
+      while (totalRead < probeCap) {
+        const { bytesRead } = await handle.read(rawBuf, totalRead, probeCap - totalRead, totalRead);
+        if (bytesRead <= 0) break;
+        totalRead += bytesRead;
+      }
+      truncated = totalRead > maxBytes;
+      buf = rawBuf.subarray(0, Math.min(totalRead, maxBytes));
     } finally {
       await handle.close();
     }
@@ -548,7 +606,7 @@ export class WorkspaceService {
       workspaceName: allowed.workspaceName,
       content,
       totalLines,
-      truncated: stat.size > maxBytes,
+      truncated,
       isMarkdown: ext === '.md' || ext === '.markdown' || ext === '.mdx',
     };
   }

@@ -49,7 +49,7 @@ interface ChatAreaProps {
   onFocusComposer: () => void;
   onOpenSession: (sessionId: string, cwd: string) => void;
   onLoadOlderMessages: () => Promise<boolean> | void;
-  onOpenFile: (req: FilePreviewRequest) => void;
+  onOpenFile: (req: FilePreviewRequest, sourceEl?: HTMLElement) => void;
   onPreviewImage: (img: ImagePreviewTarget) => void;
 }
 
@@ -517,7 +517,7 @@ const MessageBubble = React.memo(function MessageBubble({
   sessionId: string;
   message: ChatMessage;
   cwd: string;
-  onOpenFile: (req: FilePreviewRequest) => void;
+  onOpenFile: (req: FilePreviewRequest, sourceEl?: HTMLElement) => void;
   onPreviewImage: (img: ImagePreviewTarget) => void;
 }) {
   if (message.role === 'user') {
@@ -578,7 +578,7 @@ const MessageBubble = React.memo(function MessageBubble({
                   <button
                     key={block.id}
                     type="button"
-                    onClick={() => onOpenFile({ path: block.name, attachmentId: block.attachmentId })}
+                    onClick={(e) => onOpenFile({ path: block.name, attachmentId: block.attachmentId }, e.currentTarget)}
                     className="flex w-full max-w-xs items-center gap-2.5 rounded-xl border border-[#c7dffb] bg-white/80 px-3 py-2 text-left text-xs text-slate-800 transition hover:bg-white active:scale-[0.99] dark:border-[#2e456b] dark:bg-slate-900/65 dark:text-slate-100 dark:hover:bg-slate-900"
                     title="点击懒加载预览文件内容"
                   >
@@ -670,7 +670,7 @@ const AssistantTextCard = React.memo(function AssistantTextCard({
   onOpenFile,
 }: {
   text: string;
-  onOpenFile: (req: FilePreviewRequest) => void;
+  onOpenFile: (req: FilePreviewRequest, sourceEl?: HTMLElement) => void;
 }) {
   const [copied, setCopied] = useState(false);
   const handleCopy = () => {
@@ -737,7 +737,7 @@ const ToolCard = React.memo(function ToolCard({
   sessionId: string;
   tool: ToolCallItem;
   cwd: string;
-  onOpenFile: (req: FilePreviewRequest) => void;
+  onOpenFile: (req: FilePreviewRequest, sourceEl?: HTMLElement) => void;
 }) {
   const [expanded, setExpanded] = useState(false);
   const [detailTool, setDetailTool] = useState<ToolCallItem | null>(null);
@@ -850,7 +850,7 @@ const ToolCard = React.memo(function ToolCard({
                 <button
                   key={idx}
                   type="button"
-                  onClick={() => onOpenFile({ path: loc.path, cwd, startLine: loc.line, endLine: loc.line })}
+                  onClick={(e) => onOpenFile({ path: loc.path, cwd, startLine: loc.line, endLine: loc.line }, e.currentTarget)}
                   className="rounded bg-indigo-500/10 px-1.5 py-0.5 font-mono text-[10px] text-indigo-600 transition hover:bg-indigo-500/20 dark:text-indigo-300"
                   title={loc.path}
                 >

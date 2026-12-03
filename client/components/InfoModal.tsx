@@ -155,6 +155,7 @@ export function InfoModal({
   const [activeJob, setActiveJob] = useState<UpdateJobStatus | null>(null);
   const [cliStarting, setCliStarting] = useState(false);
   const [webuiStarting, setWebuiStarting] = useState(false);
+  const [confirmingPending, setConfirmingPending] = useState(false);
   const [cliStartError, setCliStartError] = useState<{ message: string; logs?: string } | null>(null);
   const [webuiStartError, setWebuiStartError] = useState<{ message: string; logs?: string } | null>(null);
   const [restartState, setRestartState] = useState<'idle' | 'waiting' | 'ready' | 'reauth' | 'timeout'>('idle');
@@ -565,6 +566,30 @@ export function InfoModal({
     }
   }, [anyUpdating, loadTabData, startJobPoll, startWaitingForRestart]);
 
+  const handleConfirmPendingCleanup = useCallback(async () => {
+    if (confirmingPending || anyUpdating) return;
+    const marker = updateInfo?.webui.pendingMarker;
+    setConfirmingPending(true);
+    setWebuiStartError(null);
+    try {
+      await api.confirmPendingWebuiCleanup({
+        jobId: marker?.jobId || undefined,
+        backupDirName: marker?.backupDirName || undefined,
+      });
+      if (!mountedRef.current) return;
+      onRefreshStatusRef.current?.();
+      loadTabData('updates', true);
+    } catch (err) {
+      if (!mountedRef.current) return;
+      setWebuiStartError({
+        message: err instanceof Error ? err.message : String(err),
+        logs: err instanceof ApiError ? err.logs : undefined,
+      });
+    } finally {
+      if (mountedRef.current) setConfirmingPending(false);
+    }
+  }, [anyUpdating, confirmingPending, loadTabData, updateInfo?.webui.pendingMarker]);
+
   const handleCopyManualCmd = (target: 'webui' | 'cli') => {
     const cmd = target === 'webui' ? MANUAL_WEBUI_UPDATE_CMD : MANUAL_CLI_UPDATE_CMD;
     void copyText(cmd).then((ok) => {
@@ -920,6 +945,30 @@ export function InfoModal({
                       )}
                     </div>
 
+                    {updateInfo.webui.pendingWarning && (
+                      <div className="space-y-2 rounded-lg border border-amber-500/30 bg-amber-500/10 p-2.5 text-xs break-words text-amber-700 dark:text-amber-300">
+                        <div>{updateInfo.webui.pendingWarning}</div>
+                        {updateInfo.webui.pendingMarker?.canConfirmCleanup && updateInfo.webui.selfUpdateEnabled && (
+                          <div className="flex flex-wrap items-center gap-2">
+                            <button
+                              type="button"
+                              disabled={confirmingPending || anyUpdating}
+                              onClick={() => void handleConfirmPendingCleanup()}
+                              className="inline-flex items-center gap-1.5 rounded-lg bg-amber-600 px-2.5 py-1 text-xs font-medium text-white transition hover:bg-amber-500 disabled:cursor-not-allowed disabled:opacity-50"
+                            >
+                              {confirmingPending && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                              <span>确认当前新版运行正常并清理旧备份</span>
+                            </button>
+                            {updateInfo.webui.pendingMarker.backupDirName && (
+                              <span className="font-mono text-[11px] opacity-85">
+                                {updateInfo.webui.pendingMarker.backupDirName}
+                              </span>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    )}
+
                     {!updateInfo.webui.workingTreeClean && (
                       <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-2.5 text-xs text-amber-700 dark:text-amber-300">
                         <div className="font-medium">检测到本地源码存在未提交改动，已锁定自动更新：</div>
@@ -981,13 +1030,15 @@ export function InfoModal({
                         title={
                           !updateInfo.webui.selfUpdateEnabled
                             ? '需在 .env 配置 ENABLE_SELF_UPDATE=true 启用'
-                            : !updateInfo.webui.hasUpdate
-                              ? '当前已是最新版本'
-                              : !updateInfo.webui.workingTreeClean
-                                ? '本地源码有未提交修改'
-                                : updateInfo.webui.aheadCount > 0
-                                  ? '本地存在未推送提交，无法快进更新'
-                                  : '拉取代码、构建并重启服务'
+                            : updateInfo.webui.pendingWarning
+                              ? updateInfo.webui.pendingWarning
+                              : !updateInfo.webui.hasUpdate
+                                ? '当前已是最新版本'
+                                : !updateInfo.webui.workingTreeClean
+                                  ? '本地源码有未提交修改'
+                                  : updateInfo.webui.aheadCount > 0
+                                    ? '本地存在未推送提交，无法快进更新'
+                                    : '拉取代码、构建并重启服务'
                         }
                       >
                         {webuiUpdating ? (

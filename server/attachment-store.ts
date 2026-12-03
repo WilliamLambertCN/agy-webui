@@ -129,6 +129,8 @@ export interface StoredAttachment extends AttachmentMeta {
   diskPath: string;
   owned: boolean; // Only temp files created by AttachmentStore may be unlinked on eviction/shutdown
   createdAt: number;
+  workspacePath?: string; // Workspace trust boundary for session-scoped/historical read-only references (R12-07)
+  sessionId?: string;
 }
 
 export class AttachmentError extends Error {
@@ -400,9 +402,15 @@ export class AttachmentStore {
   /**
    * Registers an existing read-only image file on disk (e.g. historical Antigravity `.user_uploaded/` media)
    * without copying or reading its bytes until lazily requested. Marked `owned: false` so eviction/shutdown
-   * NEVER unlinks the original file.
+   * NEVER unlinks the original file. Records workspace/session ownership so trust revocation can invalidate
+   * and block future reads (R12-07).
    */
-  registerReadOnlyImage(realDiskPath: string, size: number, rawName?: string): StoredAttachment | null {
+  registerReadOnlyImage(
+    realDiskPath: string,
+    size: number,
+    rawName?: string,
+    owner?: { workspacePath?: string; sessionId?: string }
+  ): StoredAttachment | null {
     if (!realDiskPath || size <= 0 || size > MAX_ATTACHMENT_BYTES) return null;
     const ext = path.extname(realDiskPath).toLowerCase();
     const mimeType = EXT_TO_SAFE_IMAGE_MIME[ext];
@@ -411,6 +419,8 @@ export class AttachmentStore {
     const id = crypto.createHash('sha256').update(`ro-img:${realDiskPath}`).digest('hex').slice(0, 24);
     const existing = this.items.get(id);
     if (existing) {
+      if (owner?.workspacePath) existing.workspacePath = owner.workspacePath;
+      if (owner?.sessionId) existing.sessionId = owner.sessionId;
       this.items.delete(id);
       this.items.set(id, existing);
       return existing;
@@ -432,6 +442,8 @@ export class AttachmentStore {
       diskPath: realDiskPath,
       owned: false,
       createdAt: Date.now(),
+      workspacePath: owner?.workspacePath,
+      sessionId: owner?.sessionId,
     };
     this.registerRecord(record);
     return record;
@@ -546,6 +558,42 @@ export class AttachmentStore {
         void fsp.unlink(victim.diskPath).catch(() => {});
       }
     }
+  }
+
+  /**
+   * Revokes a registered attachment by ID. Only unlinks disk files when `owned === true`.
+   */
+  revoke(id: string): boolean {
+    if (!isValidAttachmentId(id)) return false;
+    const item = this.items.get(id);
+    if (!item) return false;
+    this.items.delete(id);
+    this.pinnedCounts.delete(id);
+    if (item.owned) {
+      this.totalBytes = Math.max(0, this.totalBytes - item.size);
+      void fsp.unlink(item.diskPath).catch(() => {});
+    }
+    return true;
+  }
+
+  /**
+   * Revokes all registered attachments owned by a specific session (e.g. after workspace trust revocation).
+   * Never unlinks `owned: false` read-only historical disk files (R12-07).
+   */
+  revokeBySession(sessionId: string): number {
+    if (!sessionId) return 0;
+    let removed = 0;
+    for (const [id, item] of Array.from(this.items.entries())) {
+      if (item.sessionId !== sessionId) continue;
+      this.items.delete(id);
+      this.pinnedCounts.delete(id);
+      if (item.owned) {
+        this.totalBytes = Math.max(0, this.totalBytes - item.size);
+        void fsp.unlink(item.diskPath).catch(() => {});
+      }
+      removed += 1;
+    }
+    return removed;
   }
 
   get(id: string): StoredAttachment | undefined {

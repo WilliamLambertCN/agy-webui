@@ -14,6 +14,7 @@ interface GitDrawerProps {
 export function GitDrawer({ open, cwd, gitStatus, onRefreshStatus, onClose }: GitDrawerProps) {
   const [selectedFile, setSelectedFile] = useState<string | undefined>(undefined);
   const [diffData, setDiffData] = useState<{ diff: string; stagedDiff: string }>({ diff: '', stagedDiff: '' });
+  const [diffError, setDiffError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [refreshTick, setRefreshTick] = useState(0);
   const [entered, setEntered] = useState(false);
@@ -50,13 +51,20 @@ export function GitDrawer({ open, cwd, gitStatus, onRefreshStatus, onClose }: Gi
     if (!open || !cwd) return;
     let cancelled = false;
     setLoading(true);
+    setDiffError(null);
     void api
       .getGitDiff(cwd, selectedFile)
       .then((res) => {
-        if (!cancelled) setDiffData(res);
+        if (!cancelled) {
+          setDiffData(res);
+          setDiffError(null);
+        }
       })
-      .catch(() => {
-        if (!cancelled) setDiffData({ diff: '', stagedDiff: '' });
+      .catch((err) => {
+        if (!cancelled) {
+          setDiffData({ diff: '', stagedDiff: '' });
+          setDiffError(err instanceof Error ? err.message : '读取 Git 差异失败');
+        }
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
@@ -173,6 +181,10 @@ export function GitDrawer({ open, cwd, gitStatus, onRefreshStatus, onClose }: Gi
             <div className="flex items-center gap-2 p-3 text-slate-500 dark:text-slate-400">
               <Loader2 className="h-4 w-4 animate-spin" />
               正在加载 Diff...
+            </div>
+          ) : diffError ? (
+            <div className="m-3 rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 font-sans text-xs text-rose-700 dark:text-rose-300">
+              {diffError}
             </div>
           ) : !combinedDiff ? (
             <div className="p-3 text-slate-500 dark:text-slate-400">当前无已追踪文件的文本差异（未追踪的新文件可在文件列表中查看）。</div>

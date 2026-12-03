@@ -5,6 +5,8 @@ dist/
 .agy-webui.token
 .agy-webui.epoch
 .agy-update-*
+.agy-build-stage-*
+.agy-build-backup-*
 *.log
 .DS_Store
 Thumbs.db

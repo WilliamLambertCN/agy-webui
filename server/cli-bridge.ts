@@ -54,6 +54,7 @@ export class CliBridge {
   private inFlightUsage: Promise<UsageSummary> | null = null;
   private inFlightUsageIncludesCredits = false;
   private inFlightCredits: Promise<{
+    ok: boolean;
     value: { remaining: number; upgradeUri?: string } | undefined;
     error?: string;
   }> | null = null;
@@ -508,18 +509,30 @@ export class CliBridge {
    */
   private async ensureCredits(
     forceRefresh: boolean
-  ): Promise<{ value: { remaining: number; upgradeUri?: string } | undefined; error?: string }> {
+  ): Promise<{ ok: boolean; value: { remaining: number; upgradeUri?: string } | undefined; error?: string }> {
     const now = Date.now();
     if (this.cachedCredits) {
       if (!forceRefresh && now < this.cachedCredits.expiresAt) {
-        return { value: this.cachedCredits.value, error: this.cachedCredits.error };
+        return {
+          ok: !this.cachedCredits.isError,
+          value: this.cachedCredits.value,
+          error: this.cachedCredits.error,
+        };
       }
       if (this.cachedCredits.isError && now < this.cachedCredits.expiresAt) {
-        return { value: this.cachedCredits.value, error: this.cachedCredits.error };
+        return {
+          ok: false,
+          value: this.cachedCredits.value,
+          error: this.cachedCredits.error,
+        };
       }
       const ageMs = now - this.cachedCredits.fetchedAt;
       if (forceRefresh && !this.cachedCredits.isError && ageMs >= 0 && ageMs < QUOTA_MANUAL_COOLDOWN_MS) {
-        return { value: this.cachedCredits.value, error: this.cachedCredits.error };
+        return {
+          ok: true,
+          value: this.cachedCredits.value,
+          error: this.cachedCredits.error,
+        };
       }
     }
     if (this.inFlightCredits) return this.inFlightCredits;
@@ -537,7 +550,7 @@ export class CliBridge {
             expiresAt: ts + this.config.quotaCacheTtlMs,
             isError: false,
           };
-          return { value: parsed };
+          return { ok: true, value: parsed };
         }
         const errMsg = res.error || 'Failed to read /credits';
         const preserved = this.cachedCredits?.value;
@@ -548,7 +561,7 @@ export class CliBridge {
           expiresAt: ts + 15_000,
           isError: true,
         };
-        return { value: preserved, error: errMsg };
+        return { ok: false, value: preserved, error: errMsg };
       })
       .catch((err) => {
         const ts = Date.now();
@@ -561,7 +574,7 @@ export class CliBridge {
           expiresAt: ts + 15_000,
           isError: true,
         };
-        return { value: preserved, error: errMsg };
+        return { ok: false, value: preserved, error: errMsg };
       })
       .finally(() => {
         if (this.inFlightCredits === task) {
@@ -575,27 +588,44 @@ export class CliBridge {
 
   private mergeCreditsIntoCache(
     summary: UsageSummary,
-    creditsResult: { value: { remaining: number; upgradeUri?: string } | undefined; error?: string }
+    creditsResult: { ok: boolean; value: { remaining: number; upgradeUri?: string } | undefined; error?: string }
   ): UsageSummary {
-    const nextCredits = creditsResult.value ?? summary.credits;
     const merged: UsageSummary = { ...summary };
-    if (nextCredits) {
-      merged.credits = nextCredits;
-    }
-    if (creditsResult.error) {
-      merged.creditsError = creditsResult.error;
-    } else {
+    if (creditsResult.ok) {
+      // Authoritative success: update or explicitly clear old stale balance when account has no remaining_credits (R11-09)
+      if (creditsResult.value) {
+        merged.credits = creditsResult.value;
+      } else {
+        delete merged.credits;
+      }
       delete merged.creditsError;
-    }
-    if (this.cachedUsage && !this.cachedUsage.value.error) {
-      const updatedCached: UsageSummary = { ...this.cachedUsage.value };
-      if (nextCredits) {
-        updatedCached.credits = nextCredits;
+    } else {
+      const preserved = creditsResult.value ?? summary.credits;
+      if (preserved) {
+        merged.credits = preserved;
       }
       if (creditsResult.error) {
-        updatedCached.creditsError = creditsResult.error;
-      } else {
+        merged.creditsError = creditsResult.error;
+      }
+    }
+
+    if (this.cachedUsage && !this.cachedUsage.value.error) {
+      const updatedCached: UsageSummary = { ...this.cachedUsage.value };
+      if (creditsResult.ok) {
+        if (creditsResult.value) {
+          updatedCached.credits = creditsResult.value;
+        } else {
+          delete updatedCached.credits;
+        }
         delete updatedCached.creditsError;
+      } else {
+        const preserved = creditsResult.value ?? updatedCached.credits;
+        if (preserved) {
+          updatedCached.credits = preserved;
+        }
+        if (creditsResult.error) {
+          updatedCached.creditsError = creditsResult.error;
+        }
       }
       this.cachedUsage = {
         ...this.cachedUsage,
@@ -676,7 +706,11 @@ export class CliBridge {
             isError: hasCreditsErr,
           };
         }
-        const attachedCredits = summary.credits ?? this.cachedCredits?.value ?? prevValid?.credits;
+        const authoritativeNoCredits =
+          includeCredits && Boolean(this.cachedCredits && !this.cachedCredits.isError && !summary.credits && !this.cachedCredits.value);
+        const attachedCredits = authoritativeNoCredits
+          ? undefined
+          : summary.credits ?? this.cachedCredits?.value ?? prevValid?.credits;
         const activeCreditsError =
           includeCredits
             ? summary.creditsError ?? (this.cachedCredits?.isError ? this.cachedCredits.error : undefined)
@@ -684,7 +718,9 @@ export class CliBridge {
               ? this.cachedCredits.error
               : undefined;
         const mergedSuccess: UsageSummary = { ...summary };
-        if (!mergedSuccess.credits && attachedCredits) {
+        if (authoritativeNoCredits) {
+          delete mergedSuccess.credits;
+        } else if (!mergedSuccess.credits && attachedCredits) {
           mergedSuccess.credits = attachedCredits;
         }
         if (activeCreditsError) {

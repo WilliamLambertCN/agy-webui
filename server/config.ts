@@ -30,6 +30,7 @@ export interface ServerConfig {
   enableSelfUpdate?: boolean;
   selfUpdateRestartMode?: SelfUpdateRestartMode;
   projectRoot: string;
+  runtimeRoot?: string;
   childEnv: NodeJS.ProcessEnv;
   proxySummary: string;
 }
@@ -114,19 +115,22 @@ function parseCliArgs(argv: string[]): { host?: string; port?: number } {
   return result;
 }
 
+function isAgyWebuiRoot(dir: string): boolean {
+  const pkgPath = path.join(dir, 'package.json');
+  if (!fs.existsSync(pkgPath)) return false;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as { name?: string };
+    return parsed.name === 'agy-webui';
+  } catch {
+    return false;
+  }
+}
+
 export function resolveProjectRoot(startDir: string = import.meta.dirname): string {
   // Walk upward from compiled/source module dir looking for this project's package.json
   let dir = path.resolve(startDir);
   for (let i = 0; i < 6; i++) {
-    const pkgPath = path.join(dir, 'package.json');
-    if (fs.existsSync(pkgPath)) {
-      try {
-        const parsed = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as { name?: string };
-        if (parsed.name === 'agy-webui') return dir;
-      } catch {
-        // continue walking
-      }
-    }
+    if (isAgyWebuiRoot(dir)) return dir;
     const parent = path.dirname(dir);
     if (parent === dir) break;
     dir = parent;
@@ -190,7 +194,13 @@ function resolveOrCreateAuthToken(projectRoot: string): { token: string; generat
 }
 
 export function loadServerConfig(argv: string[] = process.argv.slice(2)): ServerConfig {
-  const projectRoot = resolveProjectRoot();
+  const detectedRoot = resolveProjectRoot();
+  const envDataRoot = process.env.AGY_WEBUI_DATA_ROOT?.trim();
+  const projectRoot =
+    envDataRoot && isAgyWebuiRoot(path.resolve(envDataRoot)) ? path.resolve(envDataRoot) : detectedRoot;
+  const envRuntimeRoot = process.env.AGY_WEBUI_RUNTIME_ROOT?.trim();
+  const runtimeRoot =
+    envRuntimeRoot && isAgyWebuiRoot(path.resolve(envRuntimeRoot)) ? path.resolve(envRuntimeRoot) : detectedRoot;
   dotenv.config({ path: path.join(projectRoot, '.env') });
 
   const cli = parseCliArgs(argv);
@@ -283,6 +293,7 @@ export function loadServerConfig(argv: string[] = process.argv.slice(2)): Server
     enableSelfUpdate,
     selfUpdateRestartMode,
     projectRoot,
+    runtimeRoot,
     childEnv,
     proxySummary,
   };

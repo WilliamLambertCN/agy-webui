@@ -293,6 +293,8 @@ export interface SessionMessagesPage {
   totalMessages: number;
   hasMoreMessages: boolean;
   cursorExpired?: boolean;
+  stateVersion?: number;
+  bootId?: string;
 }
 
 export type ClientWsMessage =
@@ -334,8 +336,8 @@ export type ClientWsMessage =
 
 export type ServerWsMessage =
   | { type: 'pong' }
-  | { type: 'session_snapshot'; snapshot: SessionSnapshot }
-  | { type: 'session_delta'; sessionId: string; patch: SessionDeltaPatch }
+  | { type: 'session_snapshot'; snapshot: SessionSnapshot; bootId?: string }
+  | { type: 'session_delta'; sessionId: string; patch: SessionDeltaPatch; bootId?: string }
   | { type: 'permission_requested'; permission: PendingPermission }
   | { type: 'permission_resolved'; sessionId: string; requestId: string }
   | { type: 'elicitation_requested'; elicitation: PendingElicitation }
@@ -369,6 +371,24 @@ export interface UpdateCommitItem {
   subject: string;
 }
 
+export interface PendingUpdateMarkerInfo {
+  valid: boolean;
+  protocolVersion: number;
+  storageMode?: 'legacy' | 'release';
+  phase: 'swapping' | 'restarting' | 'rollback_failed' | 'legacy';
+  restartMode: SelfUpdateRestartMode | null;
+  jobId: string | null;
+  ownerPid?: number | null;
+  ownerAlive?: boolean | null;
+  backupDirName: string | null;
+  releaseDirName?: string | null;
+  backupExists: boolean;
+  targetHead: string | null;
+  prevHead: string | null;
+  currentHeadMatchesTarget: boolean;
+  canConfirmCleanup: boolean;
+}
+
 export interface WebuiUpdateCheckInfo {
   currentVersion: string;
   latestVersion: string | null;
@@ -391,6 +411,8 @@ export interface WebuiUpdateCheckInfo {
   releaseVersion?: string | null;
   publishedAt?: string | null;
   releaseNotes?: string | null;
+  pendingWarning?: string;
+  pendingMarker?: PendingUpdateMarkerInfo | null;
   error?: string;
 }
 
@@ -444,11 +466,24 @@ export interface UpdateStartResponse {
 export class SessionStateVersionTracker {
   private bootId: string | null = null;
   private readonly versions = new Map<string, number>();
+  private readonly retiredBootIds = new Set<string>();
 
+  /**
+   * Advances or initializes the active server generation from an authoritative source
+   * (live WebSocket `acp_status` handshake or non-stale `GET /api/status`).
+   * Previously retired generations are rejected so delayed responses from an older server
+   * can never roll back a newer confirmed generation (R11-05).
+   */
   syncBootId(incomingBootId?: string): boolean {
     if (!incomingBootId) return false;
+    if (this.retiredBootIds.has(incomingBootId)) return false;
     const changed = Boolean(this.bootId && this.bootId !== incomingBootId);
-    if (changed) {
+    if (changed && this.bootId) {
+      this.retiredBootIds.add(this.bootId);
+      if (this.retiredBootIds.size > 50) {
+        const oldest = this.retiredBootIds.values().next().value;
+        if (oldest !== undefined) this.retiredBootIds.delete(oldest);
+      }
       this.versions.clear();
     }
     this.bootId = incomingBootId;
@@ -463,17 +498,27 @@ export class SessionStateVersionTracker {
     return this.versions.get(sessionId) ?? -1;
   }
 
-  applySnapshot(sessionId: string, stateVersion?: number, incomingBootId?: string): void {
-    this.syncBootId(incomingBootId);
-    if (typeof stateVersion !== 'number') return;
-    const prev = this.versions.get(sessionId) ?? -1;
-    if (stateVersion >= prev) {
-      this.versions.set(sessionId, stateVersion);
+  private matchesActiveGeneration(incomingBootId?: string): boolean {
+    if (!incomingBootId) return true;
+    if (this.retiredBootIds.has(incomingBootId)) return false;
+    if (!this.bootId) {
+      this.bootId = incomingBootId;
+      return true;
     }
+    return incomingBootId === this.bootId;
+  }
+
+  shouldApplySnapshot(sessionId: string, stateVersion?: number, incomingBootId?: string): boolean {
+    if (!this.matchesActiveGeneration(incomingBootId)) return false;
+    if (typeof stateVersion !== 'number') return true;
+    const prev = this.versions.get(sessionId) ?? -1;
+    if (stateVersion < prev) return false;
+    this.versions.set(sessionId, stateVersion);
+    return true;
   }
 
   shouldApplyDelta(sessionId: string, stateVersion?: number, incomingBootId?: string): boolean {
-    this.syncBootId(incomingBootId);
+    if (!this.matchesActiveGeneration(incomingBootId)) return false;
     if (typeof stateVersion !== 'number') return true;
     const prev = this.versions.get(sessionId) ?? -1;
     if (stateVersion < prev) return false;
@@ -482,7 +527,7 @@ export class SessionStateVersionTracker {
   }
 
   shouldApplyPromptAck(sessionId: string, stateVersion?: number, incomingBootId?: string): boolean {
-    this.syncBootId(incomingBootId);
+    if (!this.matchesActiveGeneration(incomingBootId)) return false;
     if (typeof stateVersion !== 'number' || stateVersion < 0) return true;
     const prev = this.versions.get(sessionId) ?? -1;
     if (stateVersion <= prev) return false;
@@ -493,6 +538,7 @@ export class SessionStateVersionTracker {
   reset(): void {
     this.bootId = null;
     this.versions.clear();
+    this.retiredBootIds.clear();
   }
 }
 

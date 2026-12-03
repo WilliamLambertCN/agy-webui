@@ -54,7 +54,9 @@ export class AuthService {
 
   constructor(authToken: string, trustProxy: TrustProxyMode = 'loopback', options: AuthServiceOptions = {}) {
     this.tokenDigest = crypto.createHash('sha256').update(authToken, 'utf8').digest();
-    this.signingKey = crypto.createHash('sha256').update(`agy-webui-cookie-v1:${authToken}`, 'utf8').digest();
+    // Use a fresh per-startup 256-bit random signing key so NO session cookie can ever survive a server
+    // restart even if logout disk persistence fails or the filesystem becomes read-only/full (R11-01).
+    this.signingKey = crypto.randomBytes(32);
     this.trustProxy = trustProxy;
     this.epochFile = options.epochFile?.trim() || undefined;
     this.globalMaxFailures =
@@ -68,13 +70,9 @@ export class AuthService {
     if (this.epochFile) {
       const loaded = readPersistedSessionEpoch(this.epochFile);
       if (loaded.corrupted) {
-        // Fail closed: corrupted/unreadable epoch file rotates to an ephemeral per-process signing key
-        // AND advances sessionEpoch to a monotonic high-water mark so any later logout write cannot
-        // wrap back to an earlier sequential epoch (1, 2, 3...) on subsequent restarts (R08-03, R09-01).
         console.error(
-          `[auth] Session epoch file is unreadable or corrupted (${loaded.error || this.epochFile}); using ephemeral signing key to invalidate prior cookies.`
+          `[auth] Session epoch file is unreadable or corrupted (${loaded.error || this.epochFile}); advancing sessionEpoch high-water mark.`
         );
-        this.signingKey = crypto.randomBytes(32);
         this.sessionEpoch = Math.max(2, Date.now());
       } else {
         this.sessionEpoch = loaded.epoch;

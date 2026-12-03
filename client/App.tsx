@@ -15,6 +15,57 @@ import { TopBar } from './components/TopBar';
 import { useAgyWebUI } from './hooks/useAgyWebUI';
 import { applyDocumentTheme, readStoredDarkTheme } from './lib/theme';
 
+function isElementClippedOutsideView(el: HTMLElement): boolean {
+  const rect = el.getBoundingClientRect();
+  if (rect.width <= 0 && rect.height <= 0) return false;
+
+  let visibleTop = 0;
+  let visibleBottom = window.innerHeight;
+  let visibleLeft = 0;
+  let visibleRight = window.innerWidth;
+
+  let parent = el.parentElement;
+  while (parent && parent !== document.documentElement) {
+    const style = window.getComputedStyle(parent);
+    const clipsY =
+      style.overflowY === 'auto' ||
+      style.overflowY === 'scroll' ||
+      style.overflowY === 'hidden' ||
+      style.overflowY === 'clip';
+    const clipsX =
+      style.overflowX === 'auto' ||
+      style.overflowX === 'scroll' ||
+      style.overflowX === 'hidden' ||
+      style.overflowX === 'clip';
+    if (clipsY || clipsX) {
+      const parentRect = parent.getBoundingClientRect();
+      if (clipsY) {
+        visibleTop = Math.max(visibleTop, parentRect.top);
+        visibleBottom = Math.min(visibleBottom, parentRect.bottom);
+      }
+      if (clipsX) {
+        visibleLeft = Math.max(visibleLeft, parentRect.left);
+        visibleRight = Math.min(visibleRight, parentRect.right);
+      }
+    }
+    parent = parent.parentElement;
+  }
+
+  const visibleHeight = visibleBottom - visibleTop;
+  const visibleWidth = visibleRight - visibleLeft;
+  if (visibleHeight <= 0 || visibleWidth <= 0) return true;
+
+  const clippedY =
+    rect.height <= visibleHeight
+      ? rect.top < visibleTop - 2 || rect.bottom > visibleBottom + 2
+      : rect.bottom <= visibleTop + 4 || rect.top >= visibleBottom - 4;
+  const clippedX =
+    rect.width <= visibleWidth
+      ? rect.left < visibleLeft - 2 || rect.right > visibleRight + 2
+      : rect.right <= visibleLeft + 4 || rect.left >= visibleRight - 4;
+  return clippedY || clippedX;
+}
+
 export default function App() {
   const ui = useAgyWebUI();
   const [sidebarOpen, setSidebarOpen] = useState(false);
@@ -24,21 +75,68 @@ export default function App() {
   const [fileDrawerMounted, setFileDrawerMounted] = useState(false);
   const [previewImage, setPreviewImage] = useState<ImagePreviewTarget | null>(null);
   const activeCwdRef = useRef<string>('');
+  const fileReturnTargetRef = useRef<HTMLElement | null>(null);
+  const flashedFileSourceRef = useRef<HTMLElement | null>(null);
+  const fileReturnDelayTimerRef = useRef<number | null>(null);
+  const fileReturnFlashTimerRef = useRef<number | null>(null);
   const currentActiveCwd = ui.activeSession?.cwd || ui.selectedWorkspace || '';
   useEffect(() => {
     activeCwdRef.current = currentActiveCwd;
   }, [currentActiveCwd]);
 
-  const openFilePreview = React.useCallback((req: FilePreviewRequest) => {
-    setFileDrawerMounted(true);
-    setFilePreviewReq({ ...req, cwd: req.cwd || activeCwdRef.current || undefined });
+  const clearFileReturnFlash = React.useCallback(() => {
+    if (fileReturnDelayTimerRef.current !== null) {
+      window.clearTimeout(fileReturnDelayTimerRef.current);
+      fileReturnDelayTimerRef.current = null;
+    }
+    if (fileReturnFlashTimerRef.current !== null) {
+      window.clearTimeout(fileReturnFlashTimerRef.current);
+      fileReturnFlashTimerRef.current = null;
+    }
+    if (flashedFileSourceRef.current) {
+      flashedFileSourceRef.current.classList.remove('agy-return-flash');
+      flashedFileSourceRef.current = null;
+    }
   }, []);
+
+  useEffect(() => clearFileReturnFlash, [clearFileReturnFlash]);
+
+  const openFilePreview = React.useCallback(
+    (req: FilePreviewRequest, sourceEl?: HTMLElement) => {
+      clearFileReturnFlash();
+      fileReturnTargetRef.current = sourceEl ?? null;
+      setFileDrawerMounted(true);
+      setFilePreviewReq({ ...req, cwd: req.cwd || activeCwdRef.current || undefined });
+    },
+    [clearFileReturnFlash]
+  );
   const closeGitDrawer = React.useCallback(() => {
     setGitDrawerOpen(false);
   }, []);
   const closeFilePreview = React.useCallback(() => {
     setFilePreviewReq(null);
-  }, []);
+    const targetEl = fileReturnTargetRef.current;
+    fileReturnTargetRef.current = null;
+    if (!targetEl || !targetEl.isConnected) return;
+    clearFileReturnFlash();
+    // Wait for drawer fade-out transition so the full two-pulse amber flash is clearly visible
+    fileReturnDelayTimerRef.current = window.setTimeout(() => {
+      fileReturnDelayTimerRef.current = null;
+      if (!targetEl.isConnected) return;
+      if (isElementClippedOutsideView(targetEl)) {
+        targetEl.scrollIntoView({ block: 'center', inline: 'nearest' });
+      }
+      targetEl.classList.remove('agy-return-flash');
+      void targetEl.offsetWidth;
+      targetEl.classList.add('agy-return-flash');
+      flashedFileSourceRef.current = targetEl;
+      fileReturnFlashTimerRef.current = window.setTimeout(() => {
+        targetEl.classList.remove('agy-return-flash');
+        if (flashedFileSourceRef.current === targetEl) flashedFileSourceRef.current = null;
+        fileReturnFlashTimerRef.current = null;
+      }, 1550);
+    }, 180);
+  }, [clearFileReturnFlash]);
   const closeImagePreview = React.useCallback(() => {
     setPreviewImage(null);
   }, []);
@@ -64,7 +162,15 @@ export default function App() {
   }
 
   if (!ui.authenticated) {
-    return <LoginScreen onLogin={ui.login} dark={dark} onToggleDark={() => setDark((v) => !v)} />;
+    return (
+      <LoginScreen
+        onLogin={ui.login}
+        dark={dark}
+        onToggleDark={() => setDark((v) => !v)}
+        notice={ui.toastError}
+        onDismissNotice={ui.dismissError}
+      />
+    );
   }
 
   const workspaces = ui.status?.workspaces || [];

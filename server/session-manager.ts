@@ -151,6 +151,7 @@ export interface SessionManagerOptions {
   applyCliPermissions?: boolean;
   attachments?: AttachmentStore;
   brainRoots?: string[];
+  bootId?: string;
   onTurnFinished?: (sessionId: string) => void;
 }
 
@@ -583,6 +584,7 @@ export class SessionManager {
   private readonly applyCliPermissions: boolean;
   private readonly attachments?: AttachmentStore;
   private readonly brainRoots: string[];
+  private readonly bootId?: string;
   private readonly onTurnFinished?: (sessionId: string) => void;
   private readonly sessions = new Map<string, ManagedSessionState>();
   private readonly loadedInCurrentAcp = new Set<string>();
@@ -590,6 +592,7 @@ export class SessionManager {
   private readonly rehydratePromises = new Map<string, Promise<void>>();
   private readonly closingPromises = new Map<string, Promise<void>>();
   private readonly alignPromises = new Map<string, Promise<void>>();
+  private activeCreateSessionCount = 0;
   private readonly knownTitles = new Map<string, string>();
   private readonly knownSessionCwds = new Map<string, string>();
   private readonly lastSessionStateVersion = new Map<string, number>();
@@ -652,6 +655,7 @@ export class SessionManager {
       path.join(os.homedir(), '.gemini', 'antigravity-cli', 'brain'),
       path.join(os.homedir(), '.gemini', 'antigravity', 'brain'),
     ];
+    this.bootId = options.bootId;
     this.onTurnFinished = options.onTurnFinished;
 
     this.acp.on('notification', (evt: { method: string; params: Record<string, unknown> }) => {
@@ -774,6 +778,7 @@ export class SessionManager {
   private revokeUntrustedSession(state: ManagedSessionState): void {
     this.detachRevokedSessionSubscribers(state);
     this.cancelSessionPendingInteractions(state);
+    this.attachments?.revokeBySession(state.sessionId);
   }
 
   private assertSessionTrusted(state: ManagedSessionState) {
@@ -1000,65 +1005,70 @@ export class SessionManager {
     wsPath: string,
     initialPrefs?: { model?: string; thoughtLevel?: string; mode?: string }
   ): Promise<SessionSnapshot> {
-    const resp = await this.acp.request<{
-      sessionId: string;
-      modes?: AcpModesState;
-      configOptions?: unknown[];
-    }>('session/new', {
-      cwd: wsPath,
-      mcpServers: [],
-    });
-
-    const sessionId = resp.sessionId;
-    const existing = this.sessions.get(sessionId);
-    const prevHighest = this.lastSessionStateVersion.get(sessionId);
-    const state = existing || this.createEmptyState(sessionId, wsPath, prevHighest !== undefined ? prevHighest + 1 : 0);
-    state.cwd = wsPath;
-    this.knownSessionCwds.set(sessionId, wsPath);
-    this.recordSessionStateVersion(sessionId, state.stateVersion);
-    state.modes = resp.modes || state.modes;
-    state.configOptions = normalizeConfigOptions(resp.configOptions);
-    if (state.configOptions.length > 0 && !this.lastKnownConfigOptions) {
-      this.lastKnownConfigOptions = state.configOptions.map((o) => ({ ...o, options: [...o.options] }));
-    }
-    if (state.modes && !this.lastKnownModes) {
-      this.lastKnownModes = { ...state.modes, availableModes: [...state.modes.availableModes] };
-    }
-    this.loadedInCurrentAcp.add(sessionId);
-    state.lastActiveAt = Date.now();
-    this.sessions.set(sessionId, state);
-    this.evictIdleSessionsIfNeeded(sessionId);
-
-    await this.waitForInitialMeta(state, this.initialMetaWaitMs);
-
-    // Apply user-selected draft preferences (or settings.json defaults) for this new session only
-    await this.applyPreferredConfigOptions(
-      state,
-      { model: initialPrefs?.model, thoughtLevel: initialPrefs?.thoughtLevel },
-      true
-    );
-    if (initialPrefs?.model || initialPrefs?.thoughtLevel) {
-      const m = state.configOptions.find((o) => o.id === 'model' || o.category === 'model');
-      const t = state.configOptions.find((o) => o.id === 'thought_level' || o.category === 'thought_level');
-      this.recordSessionPref(sessionId, {
-        model: initialPrefs?.model && m?.currentValue === initialPrefs.model ? m.currentValue : undefined,
-        thoughtLevel:
-          initialPrefs?.thoughtLevel && t?.currentValue === initialPrefs.thoughtLevel ? t.currentValue : undefined,
+    this.activeCreateSessionCount += 1;
+    try {
+      const resp = await this.acp.request<{
+        sessionId: string;
+        modes?: AcpModesState;
+        configOptions?: unknown[];
+      }>('session/new', {
+        cwd: wsPath,
+        mcpServers: [],
       });
-    }
-    if (initialPrefs?.mode) {
-      if (state.modes && state.modes.currentModeId !== initialPrefs.mode) {
-        await this.applyModeOnAcp(state, initialPrefs.mode, false).catch(() => {});
-      }
-    } else {
-      await this.syncSessionModeFromSettings(state);
-    }
 
-    return this.buildSnapshot(state);
+      const sessionId = resp.sessionId;
+      const existing = this.sessions.get(sessionId);
+      const prevHighest = this.lastSessionStateVersion.get(sessionId);
+      const state = existing || this.createEmptyState(sessionId, wsPath, prevHighest !== undefined ? prevHighest + 1 : 0);
+      state.cwd = wsPath;
+      this.knownSessionCwds.set(sessionId, wsPath);
+      this.recordSessionStateVersion(sessionId, state.stateVersion);
+      state.modes = resp.modes || state.modes;
+      state.configOptions = normalizeConfigOptions(resp.configOptions);
+      if (state.configOptions.length > 0 && !this.lastKnownConfigOptions) {
+        this.lastKnownConfigOptions = state.configOptions.map((o) => ({ ...o, options: [...o.options] }));
+      }
+      if (state.modes && !this.lastKnownModes) {
+        this.lastKnownModes = { ...state.modes, availableModes: [...state.modes.availableModes] };
+      }
+      this.loadedInCurrentAcp.add(sessionId);
+      state.lastActiveAt = Date.now();
+      this.sessions.set(sessionId, state);
+      this.evictIdleSessionsIfNeeded(sessionId);
+
+      await this.waitForInitialMeta(state, this.initialMetaWaitMs);
+
+      // Apply user-selected draft preferences (or settings.json defaults) for this new session only
+      await this.applyPreferredConfigOptions(
+        state,
+        { model: initialPrefs?.model, thoughtLevel: initialPrefs?.thoughtLevel },
+        true
+      );
+      if (initialPrefs?.model || initialPrefs?.thoughtLevel) {
+        const m = state.configOptions.find((o) => o.id === 'model' || o.category === 'model');
+        const t = state.configOptions.find((o) => o.id === 'thought_level' || o.category === 'thought_level');
+        this.recordSessionPref(sessionId, {
+          model: initialPrefs?.model && m?.currentValue === initialPrefs.model ? m.currentValue : undefined,
+          thoughtLevel:
+            initialPrefs?.thoughtLevel && t?.currentValue === initialPrefs.thoughtLevel ? t.currentValue : undefined,
+        });
+      }
+      if (initialPrefs?.mode) {
+        if (state.modes && state.modes.currentModeId !== initialPrefs.mode) {
+          await this.applyModeOnAcp(state, initialPrefs.mode, false).catch(() => {});
+        }
+      } else {
+        await this.syncSessionModeFromSettings(state);
+      }
+
+      return this.buildSnapshot(state);
+    } finally {
+      this.activeCreateSessionCount = Math.max(0, this.activeCreateSessionCount - 1);
+    }
   }
 
   hasAnyActiveWork(excludeSessionId?: string): boolean {
-    if (this.rehydratePromises.size > 0) return true;
+    if (this.activeCreateSessionCount > 0 || this.rehydratePromises.size > 0) return true;
     for (const id of this.loadingPromises.keys()) {
       if (id !== excludeSessionId) return true;
     }
@@ -1142,12 +1152,17 @@ export class SessionManager {
     state.lastActiveAt = Date.now();
     const safeLimit = Math.max(1, Math.min(200, Math.floor(limit || DEFAULT_SESSION_PAGE_LIMIT)));
     const idx = beforeMessageId ? state.messages.findIndex((m) => m.id === beforeMessageId) : -1;
+    const versionMeta = {
+      stateVersion: state.stateVersion,
+      ...(this.bootId ? { bootId: this.bootId } : {}),
+    };
     if (idx === -1) {
       return {
         messages: [],
         totalMessages: state.messages.length,
         hasMoreMessages: state.messages.length > 0,
         cursorExpired: true,
+        ...versionMeta,
       };
     }
     if (idx === 0) {
@@ -1155,6 +1170,7 @@ export class SessionManager {
         messages: [],
         totalMessages: state.messages.length,
         hasMoreMessages: false,
+        ...versionMeta,
       };
     }
     const start = Math.max(0, idx - safeLimit);
@@ -1162,6 +1178,7 @@ export class SessionManager {
       messages: state.messages.slice(start, idx).map((m) => cloneMessage(m, true)),
       totalMessages: state.messages.length,
       hasMoreMessages: start > 0,
+      ...versionMeta,
     };
   }
 
@@ -1487,6 +1504,7 @@ export class SessionManager {
             serialized = JSON.stringify({
               type: 'session_snapshot',
               snapshot: this.buildSnapshot(state, limit),
+              ...(this.bootId ? { bootId: this.bootId } : {}),
             } satisfies ServerWsMessage);
             snapshotCache.set(cacheKey, serialized);
           }
@@ -2605,7 +2623,10 @@ export class SessionManager {
               const st = await fsp.stat(realImg);
               if (!st.isFile()) continue;
 
-              const stored = this.attachments.registerReadOnlyImage(realImg, st.size, path.basename(realImg));
+              const stored = this.attachments.registerReadOnlyImage(realImg, st.size, path.basename(realImg), {
+                workspacePath: state.cwd,
+                sessionId: state.sessionId,
+              });
               if (!stored) continue;
 
               const alreadyAttached = targetMsg.blocks.some(
@@ -2684,6 +2705,7 @@ export class SessionManager {
       title: state.title,
       isRunning: state.isRunning,
       stateVersion: state.stateVersion,
+      ...(this.bootId ? { bootId: this.bootId } : {}),
       usage: state.usage,
       configOptions: state.configOptions,
       modes: state.modes,
@@ -2697,13 +2719,21 @@ export class SessionManager {
     };
   }
 
+  private attachBootId(payload: ServerWsMessage): ServerWsMessage {
+    if (!this.bootId) return payload;
+    if (payload.type === 'session_delta' || payload.type === 'session_snapshot') {
+      return { ...payload, bootId: payload.bootId ?? this.bootId };
+    }
+    return payload;
+  }
+
   private broadcastSession(state: ManagedSessionState, payload: ServerWsMessage): void {
     if (state.subscribers.size === 0) return;
     if (!this.isCwdCurrentlyTrusted(state.cwd)) {
       this.revokeUntrustedSession(state);
       return;
     }
-    const serialized = JSON.stringify(payload);
+    const serialized = JSON.stringify(this.attachBootId(payload));
     for (const ws of state.subscribers) {
       if (ws.readyState === ws.OPEN) {
         ws.send(serialized);
@@ -2712,7 +2742,7 @@ export class SessionManager {
   }
 
   broadcastGlobal(payload: ServerWsMessage): void {
-    const serialized = JSON.stringify(payload);
+    const serialized = JSON.stringify(this.attachBootId(payload));
     for (const ws of this.allSockets) {
       if (ws.readyState === ws.OPEN) {
         ws.send(serialized);
@@ -2722,7 +2752,7 @@ export class SessionManager {
 
   private sendWs(ws: WebSocket, payload: ServerWsMessage): void {
     if (ws.readyState === ws.OPEN) {
-      ws.send(JSON.stringify(payload));
+      ws.send(JSON.stringify(this.attachBootId(payload)));
     }
   }
 }

@@ -363,6 +363,30 @@ export const api = {
       window.clearTimeout(timer);
     }
   },
+  confirmPendingWebuiCleanup: async (
+    payload?: { jobId?: string; backupDirName?: string },
+    timeoutMs = 15_000
+  ): Promise<{ ok: true; cleaned: boolean; backupDirName?: string }> => {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      return await fetchJson<{ ok: true; cleaned: boolean; backupDirName?: string }>(
+        '/api/updates/webui/confirm-pending',
+        {
+          method: 'POST',
+          body: JSON.stringify(payload ?? {}),
+          signal: controller.signal,
+        }
+      );
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        throw new Error('确认清理待处理备份超时，请稍后重试', { cause: err });
+      }
+      throw err;
+    } finally {
+      window.clearTimeout(timer);
+    }
+  },
 };
 
 export class ReconnectingWsClient {

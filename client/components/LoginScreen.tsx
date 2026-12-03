@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Eye, EyeOff, KeyRound, Moon, Sun } from 'lucide-react';
+import { Eye, EyeOff, KeyRound, Moon, Sun, X } from 'lucide-react';
 
 const GITHUB_REPO_URL = 'https://github.com/kjqg-cn/agy-webui';
 
@@ -15,9 +15,11 @@ interface LoginScreenProps {
   onLogin: (token: string) => Promise<void>;
   dark: boolean;
   onToggleDark: () => void;
+  notice?: string | null;
+  onDismissNotice?: () => void;
 }
 
-export function LoginScreen({ onLogin, dark, onToggleDark }: LoginScreenProps) {
+export function LoginScreen({ onLogin, dark, onToggleDark, notice, onDismissNotice }: LoginScreenProps) {
   const [token, setToken] = useState('');
   const [show, setShow] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -67,6 +69,22 @@ export function LoginScreen({ onLogin, dark, onToggleDark }: LoginScreenProps) {
             {dark ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
           </button>
         </div>
+
+        {notice && (
+          <div className="mb-4 flex items-start justify-between gap-2 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200">
+            <span className="leading-relaxed">{notice}</span>
+            {onDismissNotice && (
+              <button
+                type="button"
+                onClick={onDismissNotice}
+                className="shrink-0 rounded p-0.5 text-amber-700 hover:bg-amber-500/20 dark:text-amber-200"
+                aria-label="关闭提示"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            )}
+          </div>
+        )}
 
         <form onSubmit={handleSubmit} className="space-y-4">
           <div>

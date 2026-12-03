@@ -16,14 +16,14 @@
   "scripts": {
     "dev": "tsx watch server/index.ts",
     "dev:client": "vite",
-    "build:client": "vite build",
-    "build:server": "tsc -p tsconfig.server.json",
-    "build": "npm run build:client && npm run build:server",
+    "build:client": "node scripts/build.mjs client",
+    "build:server": "node scripts/build.mjs server",
+    "build": "node scripts/build.mjs",
     "start": "node dist/server/server/index.js",
     "start:lan": "node dist/server/server/index.js --host 0.0.0.0",
     "lint": "eslint .",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.server.json --noEmit && tsc -p tsconfig.test.json --noEmit",
-    "test": "node --import tsx --test tests/core.test.ts"
+    "test": "node --import tsx --test tests/core.test.ts tests/acp-and-sessions.test.ts tests/update-service.test.ts tests/update-release.test.ts tests/update-build-isolation.test.ts"
   },
   "engines": {
     "node": "^20.19.0 || ^22.13.0 || >=24.0.0"

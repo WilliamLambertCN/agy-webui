@@ -36,7 +36,7 @@ interface ComposerProps {
   onSetMode: (modeId: string) => void;
   onOpenResume: () => void;
   onPreviewImage: (img: ImagePreviewTarget) => void;
-  onOpenFile: (req: FilePreviewRequest) => void;
+  onOpenFile: (req: FilePreviewRequest, sourceEl?: HTMLElement) => void;
   onError?: (msg: string) => void;
   inputRef?: React.RefObject<HTMLTextAreaElement | null>;
 }
@@ -446,7 +446,7 @@ export function Composer({
     ref.current?.click();
   };
 
-  const previewPendingFile = async (file: File) => {
+  const previewPendingFile = async (file: File, sourceEl?: HTMLElement) => {
     const maxPreviewBytes = 512 * 1024;
     try {
       const slice = file.slice(0, maxPreviewBytes);
@@ -459,14 +459,17 @@ export function Composer({
         }
       }
       const content = new TextDecoder('utf-8', { fatal: false }).decode(buf);
-      onOpenFile({
-        path: file.name,
-        localContent: {
-          content,
-          truncated: file.size > maxPreviewBytes,
-          isMarkdown: /\.(md|markdown|mdx)$/i.test(file.name),
+      onOpenFile(
+        {
+          path: file.name,
+          localContent: {
+            content,
+            truncated: file.size > maxPreviewBytes,
+            isMarkdown: /\.(md|markdown|mdx)$/i.test(file.name),
+          },
         },
-      });
+        sourceEl
+      );
     } catch {
       onError?.(`无法预览文件「${file.name}」`);
     }
@@ -672,7 +675,7 @@ export function Composer({
                 >
                   <button
                     type="button"
-                    onClick={() => void previewPendingFile(att.file)}
+                    onClick={(e) => void previewPendingFile(att.file, e.currentTarget.parentElement ?? e.currentTarget)}
                     className="flex min-w-0 flex-1 items-center gap-1.5 text-left hover:text-indigo-600 dark:hover:text-indigo-300"
                     title="点击预览文本附件"
                   >

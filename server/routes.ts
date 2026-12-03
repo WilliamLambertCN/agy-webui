@@ -35,7 +35,7 @@ export function createApiRouter(deps: RouteDeps): Router {
   const router = Router();
   const { config, auth, acp, cli, workspaces, sessions, attachments, updates, disconnectAllSockets } = deps;
   const bootId = deps.bootId || crypto.randomBytes(6).toString('hex');
-  const runningWebuiVersion = deps.webuiVersion || readWebuiVersion(config.projectRoot || undefined);
+  const runningWebuiVersion = deps.webuiVersion || readWebuiVersion(config.runtimeRoot || config.projectRoot || undefined);
 
   const rejectIfUpdating = (res: Response): boolean => {
     if (updates?.isUpdating()) {
@@ -457,21 +457,38 @@ export function createApiRouter(deps: RouteDeps): Router {
         return;
       }
       const id = req.params.id;
+      const meta = attachments.get(id);
+      if (!meta) {
+        res.status(404).json({ error: '附件不存在或已过期清理' });
+        return;
+      }
+      if (meta.workspacePath) {
+        try {
+          workspaces.assertTrusted(meta.workspacePath);
+        } catch (trustErr) {
+          if (meta.sessionId) {
+            attachments.revokeBySession(meta.sessionId);
+          } else {
+            attachments.revoke(id);
+          }
+          throw trustErr;
+        }
+      }
+
+      const isWorkspaceScoped = Boolean(meta.workspacePath || !meta.owned);
       if (req.query.preview === '1' || req.query.preview === 'true') {
         const preview = await attachments.readTextPreview(id);
         if (!preview) {
           res.status(404).json({ error: '附件不存在或已过期清理' });
           return;
         }
+        if (isWorkspaceScoped) {
+          res.setHeader('Cache-Control', 'private, no-store');
+        }
         res.json(preview);
         return;
       }
 
-      const meta = attachments.get(id);
-      if (!meta) {
-        res.status(404).json({ error: '附件不存在或已过期清理' });
-        return;
-      }
       const buf = await attachments.readBuffer(id);
       if (!buf) {
         res.status(404).json({ error: '附件文件不存在或已过期清理' });
@@ -482,7 +499,7 @@ export function createApiRouter(deps: RouteDeps): Router {
       const allowInline = !forceDownload && isSafeInlineImageMime(meta.mimeType);
       const encodedName = encodeURIComponent(meta.name);
       res.setHeader('X-Content-Type-Options', 'nosniff');
-      res.setHeader('Cache-Control', 'private, max-age=3600');
+      res.setHeader('Cache-Control', isWorkspaceScoped ? 'private, no-store' : 'private, max-age=3600');
       res.setHeader('Content-Type', meta.mimeType || 'application/octet-stream');
       if (allowInline) {
         res.setHeader('Content-Disposition', `inline; filename*=UTF-8''${encodedName}`);
@@ -597,6 +614,26 @@ export function createApiRouter(deps: RouteDeps): Router {
       }
       const job = await updates.startWebuiUpdate();
       res.status(job.state === 'running' ? 202 : 200).json({ ok: true, job });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  router.post('/updates/webui/confirm-pending', async (req: Request, res: Response) => {
+    try {
+      if (!updates) {
+        res.status(503).json({ error: 'Update service is not enabled' });
+        return;
+      }
+      const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+        jobId?: unknown;
+        backupDirName?: unknown;
+      };
+      const result = await updates.confirmPendingWebuiCleanup({
+        jobId: typeof body.jobId === 'string' ? body.jobId : undefined,
+        backupDirName: typeof body.backupDirName === 'string' ? body.backupDirName : undefined,
+      });
+      res.json(result);
     } catch (err) {
       handleRouteError(res, err);
     }
