@@ -14,6 +14,7 @@ import { createJsonGzipMiddleware } from './compression.js';
 import { getAccessibleUrls, loadServerConfig, readWebuiVersion, resolveProjectRoot } from './config.js';
 import { createApiRouter } from './routes.js';
 import { SessionManager } from './session-manager.js';
+import { TURN_METRICS_FILE_NAME, TurnMetricsStore } from './turn-metrics-store.js';
 import {
   reportSelfUpdateListening,
   resolveProcessReleaseIdentity,
@@ -62,6 +63,9 @@ const auth = new AuthService(config.authToken, config.trustProxy, {
 });
 const workspaces = new WorkspaceService(config);
 const attachments = new AttachmentStore();
+const turnMetrics = new TurnMetricsStore({
+  filePath: path.join(config.projectRoot, TURN_METRICS_FILE_NAME),
+});
 const cli = new CliBridge(config);
 const acp = new AcpClient({
   agyBin: config.agyBin,
@@ -74,6 +78,7 @@ const sessions = new SessionManager(acp, workspaces, {
   agySettingsPath: config.agySettingsPath,
   applyCliPermissions: config.applyCliPermissions,
   attachments,
+  turnMetrics,
   bootId,
   onTurnFinished: () => {
     if (updates.isCliMaintenanceActive()) return;

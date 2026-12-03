@@ -17,6 +17,56 @@ export function formatRelativeTime(iso: string): string {
   return new Date(ts).toLocaleDateString('zh-CN', { month: 'short', day: 'numeric' });
 }
 
+function pad2(n: number): string {
+  return String(n).padStart(2, '0');
+}
+
+export function formatFullLocalTime(iso: string | undefined): string {
+  if (!iso) return '';
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return '';
+  const d = new Date(ts);
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+}
+
+export function formatMessageTime(iso: string | undefined, nowMs = Date.now()): string {
+  if (!iso) return '';
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return '';
+  const d = new Date(ts);
+  const now = new Date(nowMs);
+  const hms = `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+  if (
+    d.getFullYear() === now.getFullYear() &&
+    d.getMonth() === now.getMonth() &&
+    d.getDate() === now.getDate()
+  ) {
+    return hms;
+  }
+  if (d.getFullYear() === now.getFullYear()) {
+    return `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${hms}`;
+  }
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${hms}`;
+}
+
+export function formatDuration(ms: number | undefined): string {
+  if (typeof ms !== 'number' || !Number.isFinite(ms) || ms < 0) return '';
+  if (ms < 1000) return '<1s';
+  const totalSec = Math.floor(ms / 1000);
+  if (totalSec < 60) return `${totalSec}s`;
+  const totalMin = Math.floor(totalSec / 60);
+  const sec = totalSec % 60;
+  if (totalMin < 60) return `${totalMin}m ${pad2(sec)}s`;
+  const hours = Math.floor(totalMin / 60);
+  const min = totalMin % 60;
+  return `${hours}h ${pad2(min)}m ${pad2(sec)}s`;
+}
+
+export function formatLiveDuration(ms: number): string {
+  if (!Number.isFinite(ms) || ms < 1000) return '0s';
+  return formatDuration(ms);
+}
+
 export function formatResetCountdown(resetIso: string | undefined): string {
   if (!resetIso || resetIso.startsWith('1970-')) return '未消耗';
   const target = Date.parse(resetIso);

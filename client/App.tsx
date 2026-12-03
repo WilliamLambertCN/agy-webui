@@ -276,6 +276,7 @@ export default function App() {
             session={ui.activeSession}
             sessionLoading={ui.sessionLoading}
             loadingOlderMessages={ui.loadingOlderMessages}
+            clockOffsetMs={ui.clockOffsetMs}
             selectedWorkspaceName={selectedWorkspaceName}
             recentSessions={ui.sessions}
             onFocusComposer={handleFocusComposer}

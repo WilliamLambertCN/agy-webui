@@ -24,6 +24,7 @@ import {
   type SessionSnapshot,
   type SessionSummary,
   type ToolCallItem,
+  type TurnFinishStatus,
 } from '../shared/protocol.js';
 import type { AcpClient, AcpServerRequestEvent } from './acp-client.js';
 import {
@@ -39,6 +40,14 @@ import {
   extractCliPermissionRules,
   mapApprovalModeToAcpModeId,
 } from './permission-policy.js';
+import {
+  hashPromptText,
+  TurnMetricsStore,
+  type StoredSteeringPromptMetric,
+  type StoredTextBlockMetric,
+  type StoredToolMetric,
+  type StoredTurnMetric,
+} from './turn-metrics-store.js';
 import { WorkspaceError, type WorkspaceService } from './workspace-service.js';
 
 export { WEBUI_BRIDGED_COMMANDS };
@@ -122,11 +131,29 @@ interface PendingElicitationEntry {
   respond: (result: unknown) => void;
 }
 
+export interface ActiveTurnTiming {
+  startedAtMs: number;
+  startedAtIso: string;
+  userMessageIds: string[];
+  userTurnIndices: number[];
+  userTextHashes: string[];
+  userSentAts: string[];
+  assistantMessageIds: string[];
+  waitMsAccumulated: number;
+  waitingSinceMs: number | null;
+  wasCancelled: boolean;
+  hadError: boolean;
+  lastStopReason: string | null;
+  lastOpenTextBlock: { messageId: string; blockId: string } | null;
+}
+
 export interface ManagedSessionState {
   sessionId: string;
   cwd: string;
   title: string;
   isRunning: boolean;
+  turnStartedAt?: string | null;
+  activeTurn?: ActiveTurnTiming | null;
   stateVersion: number;
   activePromptCount: number;
   isReplaying: boolean;
@@ -150,6 +177,7 @@ export interface SessionManagerOptions {
   agySettingsPath?: string;
   applyCliPermissions?: boolean;
   attachments?: AttachmentStore;
+  turnMetrics?: TurnMetricsStore;
   brainRoots?: string[];
   bootId?: string;
   onTurnFinished?: (sessionId: string) => void;
@@ -281,6 +309,64 @@ export function mergeSlashCommands(acpCommands: AcpSlashCommand[]): AcpSlashComm
   return out;
 }
 
+function isTerminalToolStatus(status: string | undefined): boolean {
+  const s = (status || '').toLowerCase();
+  return s === 'completed' || s === 'done' || s === 'failed' || s === 'error' || s === 'cancelled' || s === 'canceled';
+}
+
+function syncWaitTimer(state: ManagedSessionState, nowMs = Date.now()): void {
+  const turn = state.activeTurn;
+  if (!turn) return;
+  const totalPending = state.pendingPermissions.size + state.pendingElicitations.size;
+  if (totalPending > 0 && turn.waitingSinceMs === null) {
+    turn.waitingSinceMs = nowMs;
+  } else if (totalPending === 0 && turn.waitingSinceMs !== null) {
+    turn.waitMsAccumulated += Math.max(0, nowMs - turn.waitingSinceMs);
+    turn.waitingSinceMs = null;
+  }
+}
+
+function getCurrentWaitMs(turn: ActiveTurnTiming, nowMs: number): number {
+  const elapsed = Math.max(0, nowMs - turn.startedAtMs);
+  const activeWait = turn.waitingSinceMs !== null ? Math.max(0, nowMs - turn.waitingSinceMs) : 0;
+  return Math.min(elapsed, turn.waitMsAccumulated + activeWait);
+}
+
+function finalizeOpenTextBlock(
+  state: ManagedSessionState,
+  patches: SessionDeltaPatch[],
+  nowMs = Date.now()
+): void {
+  const turn = state.activeTurn;
+  if (!turn || !turn.lastOpenTextBlock) return;
+  const { messageId, blockId } = turn.lastOpenTextBlock;
+  turn.lastOpenTextBlock = null;
+  const msg = state.messages.find((m) => m.id === messageId);
+  if (!msg) return;
+  const blk = msg.blocks.find((b): b is Extract<ChatBlock, { kind: 'text' }> => b.kind === 'text' && b.id === blockId);
+  if (!blk) return;
+  const timestamp = new Date(nowMs).toISOString();
+  const elapsedMs = Math.max(0, nowMs - turn.startedAtMs);
+  const waitMs = getCurrentWaitMs(turn, nowMs);
+  blk.timestamp = timestamp;
+  blk.elapsedMs = elapsedMs;
+  blk.waitMs = waitMs;
+  blk.isTurnFinal = false;
+  blk.timingSource = 'live';
+  patches.push({
+    kind: 'message_meta_update',
+    messageId: msg.id,
+    blockMeta: {
+      blockId: blk.id,
+      timestamp,
+      elapsedMs,
+      waitMs,
+      isTurnFinal: false,
+      timingSource: 'live',
+    },
+  });
+}
+
 /**
  * Pure reducer applying a single ACP `session/update` payload onto a session state.
  * Returns any delta patches to broadcast to live subscribers.
@@ -295,26 +381,42 @@ export function applyAcpSessionUpdate(
 
   const ensureMessage = (role: 'user' | 'assistant'): ChatMessage => {
     const last = state.messages[state.messages.length - 1];
-    if (last && last.role === role) return last;
+    if (last && last.role === role) {
+      if (role === 'assistant' && !state.isReplaying && state.activeTurn) {
+        if (!state.activeTurn.assistantMessageIds.includes(last.id)) {
+          state.activeTurn.assistantMessageIds.push(last.id);
+        }
+      }
+      return last;
+    }
     const msg: ChatMessage = {
       id: state.isReplaying
         ? `msg_r_${state.sessionId.slice(0, 8)}_${state.messages.length}`
         : `msg_${crypto.randomBytes(6).toString('hex')}`,
       role,
-      timestamp: new Date().toISOString(),
+      ...(state.isReplaying ? {} : { timestamp: new Date().toISOString(), timingSource: 'live' as const }),
       blocks: [],
     };
     state.messages.push(msg);
+    if (role === 'assistant' && !state.isReplaying && state.activeTurn) {
+      state.activeTurn.assistantMessageIds.push(msg.id);
+    }
     patches.push({ kind: 'message_append', message: cloneMessage(msg) });
     return msg;
   };
 
   const appendTextBlock = (role: 'user' | 'assistant', blockKind: 'text' | 'thought', text: string) => {
     if (!text) return;
+    if (!state.isReplaying && (role === 'user' || blockKind === 'thought')) {
+      finalizeOpenTextBlock(state, patches);
+    }
     const msg = ensureMessage(role);
     const lastBlock = msg.blocks[msg.blocks.length - 1];
     if (lastBlock && lastBlock.kind === blockKind) {
       lastBlock.text += text;
+      if (!state.isReplaying && role === 'assistant' && blockKind === 'text' && state.activeTurn) {
+        state.activeTurn.lastOpenTextBlock = { messageId: msg.id, blockId: lastBlock.id };
+      }
       patches.push({
         kind: 'block_text_delta',
         messageId: msg.id,
@@ -326,6 +428,9 @@ export function applyAcpSessionUpdate(
       const blockId = `blk_${crypto.randomBytes(5).toString('hex')}`;
       const block: ChatBlock = { id: blockId, kind: blockKind, text };
       msg.blocks.push(block);
+      if (!state.isReplaying && role === 'assistant' && blockKind === 'text' && state.activeTurn) {
+        state.activeTurn.lastOpenTextBlock = { messageId: msg.id, blockId };
+      }
       patches.push({
         kind: 'block_text_delta',
         messageId: msg.id,
@@ -471,12 +576,28 @@ export function applyAcpSessionUpdate(
 
     if (existingBlock && targetMsg) {
       const prev = existingBlock.tool;
+      const nextStatus = incoming.status || prev.status;
+      let completedAt = prev.completedAt;
+      let durationMs = prev.durationMs;
+      if (!state.isReplaying && !completedAt && isTerminalToolStatus(nextStatus)) {
+        const endMs = Date.now();
+        completedAt = new Date(endMs).toISOString();
+        if (prev.startedAt) {
+          const startMs = Date.parse(prev.startedAt);
+          if (Number.isFinite(startMs)) {
+            durationMs = Math.max(0, endMs - startMs);
+          }
+        }
+      }
       const merged: ToolCallItem = {
         toolCallId,
         name: incoming.name || prev.name,
         title: incoming.title || prev.title,
         kind: incoming.kind || prev.kind,
-        status: incoming.status || prev.status,
+        status: nextStatus,
+        ...(prev.startedAt ? { startedAt: prev.startedAt } : {}),
+        ...(completedAt ? { completedAt } : {}),
+        ...(durationMs !== undefined ? { durationMs } : {}),
         rawInput: incoming.rawInput !== undefined ? incoming.rawInput : prev.rawInput,
         rawOutput: incoming.rawOutput !== undefined ? incoming.rawOutput : prev.rawOutput,
         content: incoming.content !== undefined ? incoming.content : prev.content,
@@ -485,13 +606,21 @@ export function applyAcpSessionUpdate(
       existingBlock.tool = merged;
       patches.push({ kind: 'tool_upsert', messageId: targetMsg.id, tool: merged });
     } else {
+      if (!state.isReplaying) {
+        finalizeOpenTextBlock(state, patches);
+      }
       const msg = ensureMessage('assistant');
+      const initialStatus = incoming.status || 'in_progress';
+      const nowIso = !state.isReplaying ? new Date().toISOString() : undefined;
+      const alreadyDone = Boolean(nowIso && isTerminalToolStatus(initialStatus));
       const tool: ToolCallItem = {
         toolCallId,
         name: incoming.name || incoming.kind || 'tool',
         title: incoming.title || incoming.name || 'Tool call',
         kind: incoming.kind,
-        status: incoming.status || 'in_progress',
+        status: initialStatus,
+        ...(nowIso ? { startedAt: nowIso } : {}),
+        ...(alreadyDone && nowIso ? { completedAt: nowIso, durationMs: 0 } : {}),
         rawInput: incoming.rawInput,
         rawOutput: incoming.rawOutput,
         content: incoming.content,
@@ -504,6 +633,9 @@ export function applyAcpSessionUpdate(
   }
 
   if (updateType === 'plan') {
+    if (!state.isReplaying) {
+      finalizeOpenTextBlock(state, patches);
+    }
     const entries = Array.isArray(update.entries)
       ? (update.entries as Array<{ content?: string; status?: string; priority?: string }>).map(
           (e): PlanEntry => ({
@@ -583,6 +715,7 @@ export class SessionManager {
   private readonly agySettingsPath?: string;
   private readonly applyCliPermissions: boolean;
   private readonly attachments?: AttachmentStore;
+  private readonly turnMetrics?: TurnMetricsStore;
   private readonly brainRoots: string[];
   private readonly bootId?: string;
   private readonly onTurnFinished?: (sessionId: string) => void;
@@ -651,6 +784,7 @@ export class SessionManager {
     this.agySettingsPath = options.agySettingsPath;
     this.applyCliPermissions = options.applyCliPermissions ?? Boolean(options.agySettingsPath);
     this.attachments = options.attachments;
+    this.turnMetrics = options.turnMetrics;
     this.brainRoots = options.brainRoots ?? [
       path.join(os.homedir(), '.gemini', 'antigravity-cli', 'brain'),
       path.join(os.homedir(), '.gemini', 'antigravity', 'brain'),
@@ -678,10 +812,21 @@ export class SessionManager {
       if (!status.connected) {
         this.loadedInCurrentAcp.clear();
         for (const s of this.sessions.values()) {
+          for (const [reqId] of s.pendingPermissions) {
+            s.pendingPermissions.delete(reqId);
+            this.broadcastGlobal({ type: 'permission_resolved', sessionId: s.sessionId, requestId: reqId });
+          }
+          for (const [reqId] of s.pendingElicitations) {
+            s.pendingElicitations.delete(reqId);
+            this.broadcastGlobal({ type: 'elicitation_resolved', sessionId: s.sessionId, requestId: reqId });
+          }
+          syncWaitTimer(s);
           if (s.isRunning) {
-            s.isRunning = false;
-            s.activePromptCount = 0;
             s.lastError = status.error || 'ACP process disconnected';
+            this.finalizeActiveTurn(s, 'failed');
+            s.isRunning = false;
+            s.turnStartedAt = null;
+            s.activePromptCount = 0;
             s.stateVersion += 1;
             this.recordSessionStateVersion(s.sessionId, s.stateVersion);
             this.broadcastSession(s, {
@@ -692,16 +837,10 @@ export class SessionManager {
                 isRunning: false,
                 lastError: s.lastError,
                 stateVersion: s.stateVersion,
+                turnStartedAt: null,
+                serverNow: new Date().toISOString(),
               },
             });
-          }
-          for (const [reqId] of s.pendingPermissions) {
-            s.pendingPermissions.delete(reqId);
-            this.broadcastGlobal({ type: 'permission_resolved', sessionId: s.sessionId, requestId: reqId });
-          }
-          for (const [reqId] of s.pendingElicitations) {
-            s.pendingElicitations.delete(reqId);
-            this.broadcastGlobal({ type: 'elicitation_resolved', sessionId: s.sessionId, requestId: reqId });
           }
         }
       }
@@ -773,6 +912,7 @@ export class SessionManager {
         this.broadcastGlobal({ type: 'elicitation_resolved', sessionId: state.sessionId, requestId: reqId });
       }
     }
+    syncWaitTimer(state);
   }
 
   private revokeUntrustedSession(state: ManagedSessionState): void {
@@ -1467,6 +1607,7 @@ export class SessionManager {
       await Promise.all([
         this.waitForInitialMeta(state, this.initialMetaWaitMs),
         this.hydrateHistoricalUploadedImages(state),
+        this.hydrateSessionTiming(state),
       ]);
       await this.applyPreferredConfigOptions(state, preferredConfig, callerTakesPrecedence);
       if (
@@ -2002,17 +2143,56 @@ export class SessionManager {
       }
 
       // Record user message immediately so HTTP 202 ACK and WS subscribers share the exact message id
+      const promptStartMs = Date.now();
+      const promptStartIso = new Date(promptStartMs).toISOString();
+      if (state.activeTurn) {
+        const preSteerPatches: SessionDeltaPatch[] = [];
+        finalizeOpenTextBlock(state, preSteerPatches, promptStartMs);
+        for (const patch of preSteerPatches) {
+          this.broadcastSession(state, {
+            type: 'session_delta',
+            sessionId,
+            patch,
+          });
+        }
+      }
+      const userTurnIndex = state.messages.filter((m) => m.role === 'user').length;
       const userMsg: ChatMessage = {
         id: `msg_${crypto.randomBytes(6).toString('hex')}`,
         role: 'user',
-        timestamp: new Date().toISOString(),
+        timestamp: promptStartIso,
+        timingSource: 'live',
         blocks: uiBlocks,
       };
+      const userTextHash = hashPromptText(getUserMessageText(userMsg));
       state.messages.push(userMsg);
+      if (!state.activeTurn) {
+        state.activeTurn = {
+          startedAtMs: promptStartMs,
+          startedAtIso: promptStartIso,
+          userMessageIds: [userMsg.id],
+          userTurnIndices: [userTurnIndex],
+          userTextHashes: [userTextHash],
+          userSentAts: [promptStartIso],
+          assistantMessageIds: [],
+          waitMsAccumulated: 0,
+          waitingSinceMs: null,
+          wasCancelled: false,
+          hadError: false,
+          lastStopReason: null,
+          lastOpenTextBlock: null,
+        };
+        state.turnStartedAt = promptStartIso;
+      } else {
+        state.activeTurn.userMessageIds.push(userMsg.id);
+        state.activeTurn.userTurnIndices.push(userTurnIndex);
+        state.activeTurn.userTextHashes.push(userTextHash);
+        state.activeTurn.userSentAts.push(promptStartIso);
+      }
       for (const localText of localTextsToSuppress) {
         state.pendingLocalPromptTexts.push(localText);
       }
-      state.lastActiveAt = Date.now();
+      state.lastActiveAt = promptStartMs;
       state.lastError = null;
       state.activePromptCount += 1;
       state.isRunning = true;
@@ -2029,27 +2209,49 @@ export class SessionManager {
       this.broadcastSession(state, {
         type: 'session_delta',
         sessionId,
-        patch: { kind: 'running_state', isRunning: true, lastError: null, stateVersion: acceptedStateVersion },
+        patch: {
+          kind: 'running_state',
+          isRunning: true,
+          lastError: null,
+          stateVersion: acceptedStateVersion,
+          turnStartedAt: state.turnStartedAt ?? promptStartIso,
+          serverNow: promptStartIso,
+        },
       });
 
       const completion = (async () => {
         try {
           // No timeout: long-running agent tasks can run for tens of minutes
-          await this.acp.request('session/prompt', { sessionId, prompt: promptBlocks }, 0);
+          const promptRes = await this.acp.request<{ stopReason?: unknown } | undefined>(
+            'session/prompt',
+            { sessionId, prompt: promptBlocks },
+            0
+          );
+          if (state.activeTurn) {
+            const rawStopReason =
+              promptRes && typeof promptRes === 'object' && typeof promptRes.stopReason === 'string'
+                ? promptRes.stopReason.trim().toLowerCase()
+                : '';
+            state.activeTurn.lastStopReason = rawStopReason || null;
+          }
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           state.lastError = msg;
+          if (state.activeTurn) {
+            state.activeTurn.hadError = true;
+          }
           this.broadcastSession(state, { type: 'error', sessionId, message: msg });
         } finally {
           unpinAttachments();
           state.activePromptCount = Math.max(0, state.activePromptCount - 1);
           state.isRunning = state.activePromptCount > 0;
           state.lastActiveAt = Date.now();
-          state.stateVersion += 1;
-          this.recordSessionStateVersion(sessionId, state.stateVersion);
           if (!state.isRunning) {
             state.pendingLocalPromptTexts.length = 0;
+            this.finalizeActiveTurn(state);
           }
+          state.stateVersion += 1;
+          this.recordSessionStateVersion(sessionId, state.stateVersion);
           this.broadcastSession(state, {
             type: 'session_delta',
             sessionId,
@@ -2058,6 +2260,8 @@ export class SessionManager {
               isRunning: state.isRunning,
               lastError: state.lastError,
               stateVersion: state.stateVersion,
+              turnStartedAt: state.isRunning ? (state.turnStartedAt ?? null) : null,
+              serverNow: new Date().toISOString(),
             },
           });
           if (!state.isRunning && !state.lastError) {
@@ -2079,8 +2283,20 @@ export class SessionManager {
     if (!this.isCwdCurrentlyTrusted(state.cwd)) {
       this.detachRevokedSessionSubscribers(state);
     }
+    const turn = state.activeTurn;
+    const prevCancelled = turn?.wasCancelled ?? false;
+    if (turn) {
+      turn.wasCancelled = true;
+    }
     this.cancelSessionPendingInteractions(state);
-    await this.acp.notify('session/cancel', { sessionId });
+    try {
+      await this.acp.notify('session/cancel', { sessionId });
+    } catch (err) {
+      if (turn && state.activeTurn === turn) {
+        turn.wasCancelled = prevCancelled;
+      }
+      throw err;
+    }
   }
 
   async setConfigOption(sessionId: string, configId: string, value: string): Promise<void> {
@@ -2282,6 +2498,7 @@ export class SessionManager {
     if (!entry) return false;
 
     state.pendingPermissions.delete(requestId);
+    syncWaitTimer(state);
     try {
       if (outcome === 'selected' && optionId) {
         entry.respond({
@@ -2318,6 +2535,7 @@ export class SessionManager {
     if (!entry) return false;
 
     state.pendingElicitations.delete(requestId);
+    syncWaitTimer(state);
     try {
       if (action === 'accept') {
         entry.respond({ action: 'accept', content: content || {} });
@@ -2401,6 +2619,7 @@ export class SessionManager {
       };
 
       state.pendingElicitations.set(requestId, { elicitation, respond: evt.respond });
+      syncWaitTimer(state);
       this.broadcastGlobal({ type: 'elicitation_requested', elicitation });
       return;
     }
@@ -2511,6 +2730,7 @@ export class SessionManager {
     };
 
     state.pendingPermissions.set(requestId, { permission, respond: evt.respond });
+    syncWaitTimer(state);
     // Broadcast globally so even a device currently viewing another tab gets alerted
     this.broadcastGlobal({ type: 'permission_requested', permission });
   }
@@ -2654,6 +2874,449 @@ export class SessionManager {
     }
   }
 
+  private finalizeActiveTurn(state: ManagedSessionState, forcedStatus?: TurnFinishStatus): void {
+    const turn = state.activeTurn;
+    if (!turn) return;
+    const endMs = Date.now();
+    const endIso = new Date(endMs).toISOString();
+    syncWaitTimer(state, endMs);
+    const durationMs = Math.max(0, endMs - turn.startedAtMs);
+    const waitMs = getCurrentWaitMs(turn, endMs);
+    const isCancelledStopReason =
+      turn.lastStopReason === 'cancelled' || turn.lastStopReason === 'canceled';
+    const turnStatus: TurnFinishStatus =
+      forcedStatus ??
+      (isCancelledStopReason
+        ? 'cancelled'
+        : turn.hadError || state.lastError
+          ? 'failed'
+          : turn.lastStopReason
+            ? 'completed'
+            : turn.wasCancelled
+              ? 'cancelled'
+              : 'completed');
+
+    const turnAssistantMsgs: ChatMessage[] = [];
+    for (const msgId of turn.assistantMessageIds) {
+      const m = state.messages.find((item) => item.id === msgId);
+      if (m) turnAssistantMsgs.push(m);
+    }
+
+    // Freeze any still-open tool timers in this turn so aborted/disconnected tools don't spin forever
+    for (const msg of turnAssistantMsgs) {
+      for (const blk of msg.blocks) {
+        if (blk.kind !== 'tool') continue;
+        const t = blk.tool;
+        if (!t.completedAt && t.startedAt) {
+          const startMs = Date.parse(t.startedAt);
+          const toolDur = Number.isFinite(startMs) ? Math.max(0, endMs - startMs) : 0;
+          const nextStatus =
+            isTerminalToolStatus(t.status)
+              ? t.status
+              : turnStatus === 'cancelled'
+                ? 'cancelled'
+                : turnStatus === 'failed'
+                  ? 'failed'
+                  : 'completed';
+          blk.tool = {
+            ...t,
+            status: nextStatus,
+            completedAt: endIso,
+            durationMs: toolDur,
+          };
+          this.broadcastSession(state, {
+            type: 'session_delta',
+            sessionId: state.sessionId,
+            patch: { kind: 'tool_upsert', messageId: msg.id, tool: blk.tool },
+          });
+        }
+      }
+    }
+
+    const lastAssistantMsg = turnAssistantMsgs[turnAssistantMsgs.length - 1];
+    if (lastAssistantMsg) {
+      lastAssistantMsg.completedAt = endIso;
+      lastAssistantMsg.durationMs = durationMs;
+      lastAssistantMsg.waitMs = waitMs;
+      lastAssistantMsg.timingSource = 'live';
+      lastAssistantMsg.turnStatus = turnStatus;
+
+      let lastTextIdx = -1;
+      let lastToolIdx = -1;
+      for (let i = 0; i < lastAssistantMsg.blocks.length; i++) {
+        const b = lastAssistantMsg.blocks[i];
+        if (b.kind === 'text') lastTextIdx = i;
+        else if (b.kind === 'tool') lastToolIdx = i;
+      }
+
+      let finalBlockMeta:
+        | {
+            blockId: string;
+            timestamp: string;
+            elapsedMs: number;
+            waitMs: number;
+            isTurnFinal: boolean;
+            timingSource: 'live';
+          }
+        | undefined;
+
+      if (lastTextIdx !== -1 && lastTextIdx > lastToolIdx) {
+        const finalBlk = lastAssistantMsg.blocks[lastTextIdx] as Extract<ChatBlock, { kind: 'text' }>;
+        finalBlk.timestamp = endIso;
+        finalBlk.elapsedMs = durationMs;
+        finalBlk.waitMs = waitMs;
+        finalBlk.isTurnFinal = true;
+        finalBlk.timingSource = 'live';
+        finalBlockMeta = {
+          blockId: finalBlk.id,
+          timestamp: endIso,
+          elapsedMs: durationMs,
+          waitMs,
+          isTurnFinal: true,
+          timingSource: 'live',
+        };
+      }
+
+      this.broadcastSession(state, {
+        type: 'session_delta',
+        sessionId: state.sessionId,
+        patch: {
+          kind: 'message_meta_update',
+          messageId: lastAssistantMsg.id,
+          messageMeta: {
+            completedAt: endIso,
+            durationMs,
+            waitMs,
+            timingSource: 'live',
+            turnStatus,
+          },
+          ...(finalBlockMeta ? { blockMeta: finalBlockMeta } : {}),
+        },
+      });
+    }
+
+    // Persist zero-plaintext metrics into local LRU cache
+    if (this.turnMetrics && turn.userTurnIndices.length > 0) {
+      const textBlocks: StoredTextBlockMetric[] = [];
+      const tools: StoredToolMetric[] = [];
+      for (const msg of turnAssistantMsgs) {
+        for (const blk of msg.blocks) {
+          if (blk.kind === 'text' && blk.timestamp && blk.elapsedMs !== undefined) {
+            textBlocks.push({
+              timestamp: blk.timestamp,
+              elapsedMs: blk.elapsedMs,
+              waitMs: blk.waitMs ?? 0,
+              ...(blk.isTurnFinal ? { isTurnFinal: true } : {}),
+            });
+          } else if (blk.kind === 'tool' && blk.tool.startedAt) {
+            tools.push({
+              toolCallId: blk.tool.toolCallId,
+              startedAt: blk.tool.startedAt,
+              ...(blk.tool.completedAt ? { completedAt: blk.tool.completedAt } : {}),
+              ...(blk.tool.durationMs !== undefined ? { durationMs: blk.tool.durationMs } : {}),
+            });
+          }
+        }
+      }
+      const steeringPrompts: StoredSteeringPromptMetric[] = [];
+      for (let i = 1; i < turn.userTurnIndices.length; i++) {
+        steeringPrompts.push({
+          userTurnIndex: turn.userTurnIndices[i],
+          textHash: turn.userTextHashes[i],
+          sentAt: turn.userSentAts[i],
+        });
+      }
+      this.turnMetrics.recordTurn({
+        sessionId: state.sessionId,
+        userTurnIndex: turn.userTurnIndices[0],
+        textHash: turn.userTextHashes[0],
+        sentAt: turn.userSentAts[0],
+        ...(steeringPrompts.length > 0 ? { steeringPrompts } : {}),
+        completedAt: endIso,
+        durationMs,
+        waitMs,
+        status: turnStatus,
+        textBlocks,
+        ...(tools.length > 0 ? { tools } : {}),
+      });
+    }
+
+    state.activeTurn = null;
+    state.turnStartedAt = null;
+  }
+
+  private async hydrateSessionTiming(state: ManagedSessionState): Promise<void> {
+    try {
+      const userPositions: number[] = [];
+      for (let i = 0; i < state.messages.length; i++) {
+        if (state.messages[i].role === 'user') userPositions.push(i);
+      }
+      if (userPositions.length === 0) return;
+
+      const userHashes = userPositions.map((pos) => hashPromptText(getUserMessageText(state.messages[pos])));
+
+      // Layer 1: WebUI local exact cache (.agy-webui.turn-metrics.json)
+      const cachedTurns = this.turnMetrics?.getSessionMetrics(state.sessionId) ?? [];
+      const claimedUserTurns = new Set<number>();
+      if (cachedTurns.length > 0) {
+        this.applyCachedMetricsToState(state, userPositions, userHashes, cachedTurns, claimedUserTurns);
+      }
+
+      // Layer 2: CLI transcript.jsonl streaming backfill for any remaining un-hydrated turns
+      const hasUnmatchedUsers = userPositions.some((_, idx) => !claimedUserTurns.has(idx));
+      if (!hasUnmatchedUsers || !SESSION_UUID_RE.test(state.sessionId)) return;
+
+      for (const brainRoot of this.brainRoots) {
+        const logsDir = path.join(brainRoot, state.sessionId, '.system_generated', 'logs');
+        const compactTranscript = path.join(logsDir, 'transcript.jsonl');
+        const fullTranscript = path.join(logsDir, 'transcript_full.jsonl');
+        const transcriptPath = fs.existsSync(compactTranscript)
+          ? compactTranscript
+          : fs.existsSync(fullTranscript)
+            ? fullTranscript
+            : null;
+        if (!transcriptPath) continue;
+
+        const transcriptTurns = await extractTranscriptTimingRecords(transcriptPath);
+        if (transcriptTurns.length > 0) {
+          this.applyTranscriptTimingToState(state, userPositions, transcriptTurns, claimedUserTurns);
+        }
+        return;
+      }
+    } catch {
+      // Never fail session load due to optional timing hydration
+    }
+  }
+
+  private applyCachedMetricsToState(
+    state: ManagedSessionState,
+    userPositions: number[],
+    userHashes: string[],
+    cachedTurns: StoredTurnMetric[],
+    claimedUserTurns: Set<number>
+  ): void {
+    for (const entry of cachedTurns) {
+      let openerIdx = -1;
+      if (
+        entry.userTurnIndex < userPositions.length &&
+        !claimedUserTurns.has(entry.userTurnIndex) &&
+        userHashes[entry.userTurnIndex] === entry.textHash
+      ) {
+        openerIdx = entry.userTurnIndex;
+      } else {
+        let bestDist = Number.POSITIVE_INFINITY;
+        for (let i = 0; i < userPositions.length; i++) {
+          if (claimedUserTurns.has(i)) continue;
+          if (userHashes[i] === entry.textHash) {
+            const dist = Math.abs(i - entry.userTurnIndex);
+            if (dist < bestDist) {
+              bestDist = dist;
+              openerIdx = i;
+            }
+          }
+        }
+      }
+      if (openerIdx === -1) continue;
+
+      claimedUserTurns.add(openerIdx);
+      const openerMsg = state.messages[userPositions[openerIdx]];
+      if (!openerMsg.timestamp) {
+        openerMsg.timestamp = entry.sentAt;
+        openerMsg.timingSource = 'cache';
+      }
+
+      let lastTurnUserIdx = openerIdx;
+      if (entry.steeringPrompts) {
+        for (const sp of entry.steeringPrompts) {
+          const offset = sp.userTurnIndex - entry.userTurnIndex;
+          const candidateIdx = openerIdx + offset;
+          if (
+            candidateIdx > lastTurnUserIdx &&
+            candidateIdx < userPositions.length &&
+            !claimedUserTurns.has(candidateIdx) &&
+            userHashes[candidateIdx] === sp.textHash
+          ) {
+            claimedUserTurns.add(candidateIdx);
+            lastTurnUserIdx = candidateIdx;
+            const steerMsg = state.messages[userPositions[candidateIdx]];
+            if (!steerMsg.timestamp) {
+              steerMsg.timestamp = sp.sentAt;
+              steerMsg.timingSource = 'cache';
+            }
+          }
+        }
+      }
+
+      const startMsgIdx = userPositions[openerIdx] + 1;
+      const endMsgIdx =
+        lastTurnUserIdx + 1 < userPositions.length ? userPositions[lastTurnUserIdx + 1] : state.messages.length;
+      const assistantMsgs: ChatMessage[] = [];
+      for (let mIdx = startMsgIdx; mIdx < endMsgIdx; mIdx++) {
+        if (state.messages[mIdx].role === 'assistant') {
+          assistantMsgs.push(state.messages[mIdx]);
+        }
+      }
+      if (assistantMsgs.length === 0) continue;
+
+      const textBlocks: Array<Extract<ChatBlock, { kind: 'text' }>> = [];
+      const toolMap = new Map<string, StoredToolMetric>();
+      if (entry.tools) {
+        for (const t of entry.tools) {
+          toolMap.set(t.toolCallId, t);
+        }
+      }
+      for (const aMsg of assistantMsgs) {
+        for (const blk of aMsg.blocks) {
+          if (blk.kind === 'text') {
+            textBlocks.push(blk);
+          } else if (blk.kind === 'tool' && toolMap.size > 0) {
+            const tm = toolMap.get(blk.tool.toolCallId);
+            if (tm && !blk.tool.startedAt) {
+              blk.tool.startedAt = tm.startedAt;
+              if (tm.completedAt) blk.tool.completedAt = tm.completedAt;
+              if (tm.durationMs !== undefined) blk.tool.durationMs = tm.durationMs;
+            }
+          }
+        }
+      }
+
+      if (textBlocks.length > 0 && entry.textBlocks.length > 0) {
+        const count = Math.min(textBlocks.length, entry.textBlocks.length);
+        const blockOffset = textBlocks.length - count;
+        const metricOffset = entry.textBlocks.length - count;
+        for (let i = 0; i < count; i++) {
+          const blk = textBlocks[blockOffset + i];
+          const tb = entry.textBlocks[metricOffset + i];
+          if (!blk.timingSource) {
+            blk.timestamp = tb.timestamp;
+            blk.elapsedMs = tb.elapsedMs;
+            blk.waitMs = tb.waitMs;
+            blk.isTurnFinal = Boolean(tb.isTurnFinal);
+            blk.timingSource = 'cache';
+          }
+        }
+      }
+
+      const lastAssistantMsg = assistantMsgs[assistantMsgs.length - 1];
+      if (!lastAssistantMsg.timingSource) {
+        lastAssistantMsg.completedAt = entry.completedAt;
+        lastAssistantMsg.durationMs = entry.durationMs;
+        lastAssistantMsg.waitMs = entry.waitMs;
+        lastAssistantMsg.timingSource = 'cache';
+        lastAssistantMsg.turnStatus = entry.status;
+      }
+    }
+  }
+
+  private applyTranscriptTimingToState(
+    state: ManagedSessionState,
+    userPositions: number[],
+    transcriptTurns: TranscriptTimingRecord[],
+    claimedUserTurns: Set<number>
+  ): void {
+    const userTexts = userPositions.map((pos) => getUserMessageText(state.messages[pos]));
+    let cursor = 0;
+    for (const rec of transcriptTurns) {
+      const reqNorm = normalizePromptText(rec.requestText);
+      let matchIdx = -1;
+
+      let bestExactDist = Number.POSITIVE_INFINITY;
+      for (let i = cursor; i < userPositions.length; i++) {
+        if (userTexts[i] === reqNorm) {
+          const dist = Math.abs(i - rec.userTurnIndex);
+          if (dist < bestExactDist) {
+            bestExactDist = dist;
+            matchIdx = i;
+          }
+        }
+      }
+
+      if (matchIdx === -1 && reqNorm.length >= 24) {
+        const reqPrefix = reqNorm.slice(0, 80);
+        for (let i = cursor; i < userPositions.length; i++) {
+          const msgText = userTexts[i];
+          if (msgText.length >= 24 && (msgText.startsWith(reqPrefix) || reqNorm.startsWith(msgText.slice(0, 80)))) {
+            matchIdx = i;
+            break;
+          }
+        }
+      }
+
+      if (matchIdx === -1) continue;
+      cursor = matchIdx + 1;
+      if (claimedUserTurns.has(matchIdx)) continue;
+
+      const userMsg = state.messages[userPositions[matchIdx]];
+      const sentMs = Date.parse(rec.sentAt);
+      if (!Number.isFinite(sentMs)) continue;
+      if (!userMsg.timestamp) {
+        userMsg.timestamp = rec.sentAt;
+        userMsg.timingSource = 'transcript';
+      }
+
+      const startMsgIdx = userPositions[matchIdx] + 1;
+      const endMsgIdx = matchIdx + 1 < userPositions.length ? userPositions[matchIdx + 1] : state.messages.length;
+      const assistantMsgs: ChatMessage[] = [];
+      for (let mIdx = startMsgIdx; mIdx < endMsgIdx; mIdx++) {
+        if (state.messages[mIdx].role === 'assistant') {
+          assistantMsgs.push(state.messages[mIdx]);
+        }
+      }
+      if (assistantMsgs.length === 0) continue;
+
+      const lastAssistantMsg = assistantMsgs[assistantMsgs.length - 1];
+      if (lastAssistantMsg.timingSource) continue;
+
+      const textBlocks: Array<Extract<ChatBlock, { kind: 'text' }>> = [];
+      for (const aMsg of assistantMsgs) {
+        for (const blk of aMsg.blocks) {
+          if (blk.kind === 'text') textBlocks.push(blk);
+        }
+      }
+
+      let lastTextIdx = -1;
+      let lastToolIdx = -1;
+      for (let i = 0; i < lastAssistantMsg.blocks.length; i++) {
+        const b = lastAssistantMsg.blocks[i];
+        if (b.kind === 'text') lastTextIdx = i;
+        else if (b.kind === 'tool') lastToolIdx = i;
+      }
+      const closesWithText = lastTextIdx !== -1 && lastTextIdx > lastToolIdx;
+
+      if (textBlocks.length > 0 && rec.plannerTextTimes.length > 0) {
+        const count = Math.min(textBlocks.length, rec.plannerTextTimes.length);
+        const blockOffset = textBlocks.length - count;
+        const timeOffset = rec.plannerTextTimes.length - count;
+        for (let i = 0; i < count; i++) {
+          const blk = textBlocks[blockOffset + i];
+          const ts = rec.plannerTextTimes[timeOffset + i];
+          const tsMs = Date.parse(ts);
+          if (!Number.isFinite(tsMs)) continue;
+          const isFinal = closesWithText && blockOffset + i === textBlocks.length - 1;
+          blk.timestamp = ts;
+          blk.elapsedMs = Math.max(0, tsMs - sentMs);
+          blk.isTurnFinal = isFinal;
+          blk.timingSource = 'transcript';
+        }
+        const endIso = rec.lastPlannerAt || rec.plannerTextTimes[rec.plannerTextTimes.length - 1];
+        const endMs = Date.parse(endIso);
+        if (Number.isFinite(endMs)) {
+          lastAssistantMsg.completedAt = endIso;
+          lastAssistantMsg.durationMs = Math.max(0, endMs - sentMs);
+          lastAssistantMsg.timingSource = 'transcript';
+          lastAssistantMsg.turnStatus = 'completed';
+        }
+      } else if (rec.lastPlannerAt) {
+        const endMs = Date.parse(rec.lastPlannerAt);
+        if (Number.isFinite(endMs)) {
+          lastAssistantMsg.completedAt = rec.lastPlannerAt;
+          lastAssistantMsg.durationMs = Math.max(0, endMs - sentMs);
+          lastAssistantMsg.timingSource = 'transcript';
+        }
+      }
+    }
+  }
+
   private async waitForInitialMeta(state: ManagedSessionState, maxWaitMs: number): Promise<void> {
     const deadline = Date.now() + maxWaitMs;
     while (Date.now() < deadline) {
@@ -2668,6 +3331,8 @@ export class SessionManager {
       cwd,
       title: '',
       isRunning: false,
+      turnStartedAt: null,
+      activeTurn: null,
       stateVersion,
       activePromptCount: 0,
       isReplaying: false,
@@ -2704,6 +3369,8 @@ export class SessionManager {
       cwd: state.cwd,
       title: state.title,
       isRunning: state.isRunning,
+      turnStartedAt: state.isRunning ? (state.turnStartedAt ?? null) : null,
+      serverNow: new Date().toISOString(),
       stateVersion: state.stateVersion,
       ...(this.bootId ? { bootId: this.bootId } : {}),
       usage: state.usage,
@@ -2799,6 +3466,9 @@ function cloneMessage(msg: ChatMessage, stripToolDetails = false): ChatMessage {
             title: t.title,
             kind: t.kind,
             status: t.status,
+            ...(t.startedAt ? { startedAt: t.startedAt } : {}),
+            ...(t.completedAt ? { completedAt: t.completedAt } : {}),
+            ...(t.durationMs !== undefined ? { durationMs: t.durationMs } : {}),
             ...(hasDetail ? { detailOmitted: true } : {}),
           },
         };
@@ -2877,6 +3547,69 @@ async function extractTranscriptImageRecords(
         imagePaths,
         userTurnIndex: turnIdx,
       });
+    }
+  } finally {
+    rl.close();
+    stream.destroy();
+  }
+  return out;
+}
+
+interface TranscriptTimingRecord {
+  userTurnIndex: number;
+  requestText: string;
+  sentAt: string;
+  plannerTextTimes: string[];
+  lastPlannerAt?: string;
+}
+
+async function extractTranscriptTimingRecords(transcriptPath: string): Promise<TranscriptTimingRecord[]> {
+  const out: TranscriptTimingRecord[] = [];
+  const stream = fs.createReadStream(transcriptPath, { encoding: 'utf8' });
+  const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
+  let seenUserTurns = 0;
+  let current: TranscriptTimingRecord | null = null;
+  try {
+    for await (const line of rl) {
+      // Fast substring pre-filter skips bulky GENERIC tool-output lines without JSON.parse
+      const isUserLine = line.includes('"USER_INPUT"');
+      const isPlannerLine = !isUserLine && line.includes('"PLANNER_RESPONSE"');
+      if (!isUserLine && !isPlannerLine) continue;
+
+      let parsed: { type?: string; source?: string; created_at?: string; content?: string };
+      try {
+        parsed = JSON.parse(line) as { type?: string; source?: string; created_at?: string; content?: string };
+      } catch {
+        continue;
+      }
+
+      if (parsed.type === 'USER_INPUT' && typeof parsed.content === 'string') {
+        const hasRequestTag = parsed.content.includes('<USER_REQUEST>');
+        const isExplicit = parsed.source === 'USER_EXPLICIT' || hasRequestTag;
+        if (!isExplicit) continue;
+        const turnIdx = seenUserTurns;
+        seenUserTurns += 1;
+        if (typeof parsed.created_at !== 'string' || !Number.isFinite(Date.parse(parsed.created_at))) {
+          current = null;
+          continue;
+        }
+        const reqMatch = parsed.content.match(/<USER_REQUEST>\r?\n([\s\S]*?)\r?\n<\/USER_REQUEST>/);
+        const requestText = normalizePromptText(reqMatch ? reqMatch[1] : parsed.content);
+        current = {
+          userTurnIndex: turnIdx,
+          requestText,
+          sentAt: parsed.created_at,
+          plannerTextTimes: [],
+        };
+        out.push(current);
+      } else if (parsed.type === 'PLANNER_RESPONSE' && current) {
+        if (typeof parsed.created_at === 'string' && Number.isFinite(Date.parse(parsed.created_at))) {
+          current.lastPlannerAt = parsed.created_at;
+          if (typeof parsed.content === 'string' && parsed.content.trim().length > 0) {
+            current.plannerTextTimes.push(parsed.created_at);
+          }
+        }
+      }
     }
   } finally {
     rl.close();

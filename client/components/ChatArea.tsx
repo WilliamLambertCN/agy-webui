@@ -8,6 +8,7 @@ import {
   ChevronDown,
   ChevronRight,
   Circle,
+  Clock,
   Copy,
   Download,
   FileText,
@@ -24,12 +25,20 @@ import type {
   PlanEntry,
   SessionSnapshot,
   SessionSummary,
+  TimingSource,
   ToolCallItem,
+  TurnFinishStatus,
 } from '@shared/protocol';
 import { api } from '../lib/api';
 import { copyText } from '../lib/clipboard';
 import { formatToolCardTitle, toDisplayRelativePath } from '../lib/fileLinks';
-import { formatRelativeTime } from '../lib/format';
+import {
+  formatDuration,
+  formatFullLocalTime,
+  formatLiveDuration,
+  formatMessageTime,
+  formatRelativeTime,
+} from '../lib/format';
 import type { ImagePreviewTarget } from './ImageLightbox';
 import { MarkdownContent } from './MarkdownContent';
 
@@ -40,10 +49,217 @@ function formatAttachmentSize(bytes: number | undefined): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+function formatTurnStatusSuffix(status: TurnFinishStatus | undefined): string {
+  if (status === 'cancelled') return '（已中止）';
+  if (status === 'failed') return '（异常）';
+  return '';
+}
+
+function formatAssistantTimingLabel(opts: {
+  timestamp?: string;
+  durationMs?: number;
+  isTurnFinal?: boolean;
+  turnStatus?: TurnFinishStatus;
+}): string {
+  const timeText = formatMessageTime(opts.timestamp);
+  const durText = formatDuration(opts.durationMs);
+  const parts: string[] = [];
+  if (timeText) parts.push(timeText);
+  if (durText) {
+    const prefix = opts.isTurnFinal ? '总耗时' : '已耗时';
+    const suffix = opts.isTurnFinal ? formatTurnStatusSuffix(opts.turnStatus) : '';
+    parts.push(`${prefix} ${durText}${suffix}`);
+  }
+  return parts.join(' · ');
+}
+
+function LiveElapsed({ startedAt, clockOffsetMs }: { startedAt: string; clockOffsetMs: number }) {
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    const id = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, []);
+  const startMs = Date.parse(startedAt);
+  if (!Number.isFinite(startMs)) return null;
+  const elapsed = Math.max(0, nowMs - clockOffsetMs - startMs);
+  return <span className="font-mono tabular-nums">{formatLiveDuration(elapsed)}</span>;
+}
+
+interface TimingPopoverProps {
+  label: string;
+  align?: 'left' | 'right';
+  emphasized?: boolean;
+  timestamp?: string;
+  durationMs?: number;
+  waitMs?: number;
+  isTurnFinal?: boolean;
+  timingSource?: TimingSource;
+  turnStatus?: TurnFinishStatus;
+  kind: 'user' | 'assistant';
+}
+
+function TimingPopover({
+  label,
+  align = 'left',
+  emphasized = false,
+  timestamp,
+  durationMs,
+  waitMs,
+  isTurnFinal = false,
+  timingSource,
+  turnStatus,
+  kind,
+}: TimingPopoverProps) {
+  const [pinnedOpen, setPinnedOpen] = useState(false);
+  const [hoverOpen, setHoverOpen] = useState(false);
+  const wrapRef = useRef<HTMLDivElement | null>(null);
+  const open = pinnedOpen || hoverOpen;
+
+  useEffect(() => {
+    if (!pinnedOpen) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) {
+        setPinnedOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setPinnedOpen(false);
+        setHoverOpen(false);
+      }
+    };
+    document.addEventListener('pointerdown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [pinnedOpen]);
+
+  if (!label) return null;
+
+  const fullTime = formatFullLocalTime(timestamp);
+  const durText = formatDuration(durationMs);
+  const hasBreakdown =
+    kind === 'assistant' &&
+    timingSource !== 'transcript' &&
+    typeof durationMs === 'number' &&
+    typeof waitMs === 'number';
+  const netMs = hasBreakdown ? Math.max(0, durationMs - waitMs) : undefined;
+  const statusLabel =
+    turnStatus === 'cancelled' ? '已中止' : turnStatus === 'failed' ? '执行异常' : null;
+
+  return (
+    <div
+      ref={wrapRef}
+      className="relative inline-flex"
+      onPointerEnter={(e) => {
+        if (e.pointerType === 'mouse') setHoverOpen(true);
+      }}
+      onPointerLeave={(e) => {
+        if (e.pointerType === 'mouse') setHoverOpen(false);
+      }}
+    >
+      <button
+        type="button"
+        onClick={(e) => {
+          e.stopPropagation();
+          setPinnedOpen((v) => !v);
+        }}
+        className={`inline-flex items-center gap-1 rounded px-1 py-0.5 text-[11px] tabular-nums transition hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200 ${
+          emphasized
+            ? 'font-medium text-slate-500 dark:text-slate-400'
+            : 'text-slate-400 dark:text-slate-500'
+        }`}
+        aria-expanded={open}
+      >
+        <span>{label}</span>
+      </button>
+
+      {open && (
+        <div
+          role="tooltip"
+          className={`absolute bottom-full z-30 mb-1.5 w-60 rounded-xl border border-slate-200 bg-white/95 p-2.5 text-[11px] text-slate-600 shadow-lg backdrop-blur dark:border-slate-700 dark:bg-slate-900/95 dark:text-slate-300 ${
+            align === 'right' ? 'right-0' : 'left-0'
+          }`}
+        >
+          {kind === 'user' ? (
+            <div className="space-y-1">
+              {fullTime && (
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-slate-400 dark:text-slate-500">发送时间</span>
+                  <span className="font-mono tabular-nums text-slate-700 dark:text-slate-200">{fullTime}</span>
+                </div>
+              )}
+              {timingSource === 'transcript' && (
+                <div className="pt-0.5 text-[10px] text-slate-400 dark:text-slate-500">来自 CLI 历史日志</div>
+              )}
+            </div>
+          ) : (
+            <div className="space-y-1">
+              {durText && (
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-slate-400 dark:text-slate-500">
+                    {isTurnFinal ? '总耗时' : '已耗时'}
+                  </span>
+                  <span className="inline-flex items-center gap-1 font-mono font-medium tabular-nums text-slate-800 dark:text-slate-100">
+                    {durText}
+                    {statusLabel && (
+                      <span
+                        className={`rounded px-1 py-0.2 text-[10px] font-normal ${
+                          turnStatus === 'failed'
+                            ? 'bg-rose-500/15 text-rose-600 dark:text-rose-300'
+                            : 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                        }`}
+                      >
+                        {statusLabel}
+                      </span>
+                    )}
+                  </span>
+                </div>
+              )}
+              {hasBreakdown && (
+                <>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-slate-400 dark:text-slate-500">等待审批/提问</span>
+                    <span className="font-mono tabular-nums text-slate-700 dark:text-slate-200">
+                      {waitMs === 0 ? '0s' : formatDuration(waitMs)}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-slate-400 dark:text-slate-500">净执行耗时</span>
+                    <span className="font-mono tabular-nums text-slate-700 dark:text-slate-200">
+                      {formatDuration(netMs)}
+                    </span>
+                  </div>
+                </>
+              )}
+              {fullTime && (
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-slate-400 dark:text-slate-500">
+                    {isTurnFinal ? '完成时间' : '输出时间'}
+                  </span>
+                  <span className="font-mono tabular-nums text-slate-700 dark:text-slate-200">{fullTime}</span>
+                </div>
+              )}
+              {timingSource === 'transcript' && (
+                <div className="border-t border-slate-100 pt-1 text-[10px] leading-relaxed text-slate-400 dark:border-slate-800 dark:text-slate-500">
+                  来自 CLI 历史日志，不含末段生成与等待拆项
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
 interface ChatAreaProps {
   session: SessionSnapshot | null;
   sessionLoading: boolean;
   loadingOlderMessages: boolean;
+  clockOffsetMs: number;
   selectedWorkspaceName: string;
   recentSessions: SessionSummary[];
   onFocusComposer: () => void;
@@ -57,6 +273,7 @@ export function ChatArea({
   session,
   sessionLoading,
   loadingOlderMessages,
+  clockOffsetMs,
   selectedWorkspaceName,
   recentSessions,
   onFocusComposer,
@@ -466,18 +683,47 @@ export function ChatArea({
                 sessionId={session.sessionId}
                 message={msg}
                 cwd={session.cwd}
+                clockOffsetMs={clockOffsetMs}
                 onOpenFile={onOpenFile}
                 onPreviewImage={onPreviewImage}
               />
             ))
           )}
 
-          {session.isRunning && (
-            <div className="flex items-center gap-2 text-xs text-sky-500 dark:text-sky-400">
-              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              <span>Agent 正在执行中...（可直接发消息插话，或点击下方停止）</span>
-            </div>
-          )}
+          {session.isRunning && (() => {
+            const waitingForUser =
+              (session.pendingPermissions?.length || 0) + (session.pendingElicitations?.length || 0) > 0;
+            return (
+              <div
+                className={`flex flex-wrap items-center gap-x-2 gap-y-1 text-xs ${
+                  waitingForUser
+                    ? 'text-amber-600 dark:text-amber-400'
+                    : 'text-sky-500 dark:text-sky-400'
+                }`}
+              >
+                {waitingForUser ? (
+                  <Clock className="h-3.5 w-3.5 shrink-0" />
+                ) : (
+                  <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+                )}
+                <span>
+                  {waitingForUser
+                    ? '等待你的确认...'
+                    : 'Agent 正在执行中...'}
+                </span>
+                {session.turnStartedAt && (
+                  <span className="inline-flex items-center gap-1 tabular-nums">
+                    <span className="opacity-60">·</span>
+                    <span>已耗时</span>
+                    <LiveElapsed startedAt={session.turnStartedAt} clockOffsetMs={clockOffsetMs} />
+                  </span>
+                )}
+                {!waitingForUser && (
+                  <span className="text-[11px] opacity-75">（可直接发消息插话，或点击下方停止）</span>
+                )}
+              </div>
+            );
+          })()}
 
           {session.lastError && (
             <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-600 dark:text-rose-300">
@@ -511,18 +757,21 @@ const MessageBubble = React.memo(function MessageBubble({
   sessionId,
   message,
   cwd,
+  clockOffsetMs,
   onOpenFile,
   onPreviewImage,
 }: {
   sessionId: string;
   message: ChatMessage;
   cwd: string;
+  clockOffsetMs: number;
   onOpenFile: (req: FilePreviewRequest, sourceEl?: HTMLElement) => void;
   onPreviewImage: (img: ImagePreviewTarget) => void;
 }) {
   if (message.role === 'user') {
+    const userTimeLabel = formatMessageTime(message.timestamp);
     return (
-      <div className="flex justify-end">
+      <div className="flex flex-col items-end">
         <div className="max-w-[90%] space-y-2 rounded-2xl rounded-tr-sm border border-[#c7dffb] bg-[#e8f3fe] px-4 py-2.5 text-sm text-slate-900 shadow-xs selection:bg-blue-500/30 dark:border-[#2a3f63] dark:bg-[#1a2942] dark:text-slate-100 dark:selection:bg-sky-400/35 sm:max-w-[78%]">
           {message.blocks.map((block) => {
             if (block.kind === 'text') {
@@ -632,9 +881,31 @@ const MessageBubble = React.memo(function MessageBubble({
             return null;
           })}
         </div>
+        {userTimeLabel && (
+          <div className="mt-1 px-1">
+            <TimingPopover
+              kind="user"
+              align="right"
+              label={userTimeLabel}
+              timestamp={message.timestamp}
+              timingSource={message.timingSource}
+            />
+          </div>
+        )}
       </div>
     );
   }
+
+  const hasFinalTextCard = message.blocks.some((b) => b.kind === 'text' && b.isTurnFinal);
+  const turnSummaryLabel =
+    !hasFinalTextCard && message.durationMs !== undefined
+      ? formatAssistantTimingLabel({
+          timestamp: message.completedAt || message.timestamp,
+          durationMs: message.durationMs,
+          isTurnFinal: true,
+          turnStatus: message.turnStatus,
+        })
+      : '';
 
   return (
     <div className="space-y-2.5">
@@ -649,6 +920,7 @@ const MessageBubble = React.memo(function MessageBubble({
               sessionId={sessionId}
               tool={block.tool}
               cwd={cwd}
+              clockOffsetMs={clockOffsetMs}
               onOpenFile={onOpenFile}
             />
           );
@@ -657,19 +929,59 @@ const MessageBubble = React.memo(function MessageBubble({
           return <PlanCard key={block.id} entries={block.entries} />;
         }
         if (block.kind === 'text') {
-          return <AssistantTextCard key={block.id} text={block.text} onOpenFile={onOpenFile} />;
+          return (
+            <AssistantTextCard
+              key={block.id}
+              text={block.text}
+              timestamp={block.timestamp}
+              elapsedMs={block.elapsedMs}
+              waitMs={block.waitMs}
+              isTurnFinal={block.isTurnFinal}
+              timingSource={block.timingSource}
+              turnStatus={block.isTurnFinal ? message.turnStatus : undefined}
+              onOpenFile={onOpenFile}
+            />
+          );
         }
         return null;
       })}
+      {turnSummaryLabel && (
+        <div className="flex items-center px-1 pt-0.5">
+          <TimingPopover
+            kind="assistant"
+            align="left"
+            emphasized
+            label={turnSummaryLabel}
+            timestamp={message.completedAt || message.timestamp}
+            durationMs={message.durationMs}
+            waitMs={message.waitMs}
+            isTurnFinal
+            timingSource={message.timingSource}
+            turnStatus={message.turnStatus}
+          />
+        </div>
+      )}
     </div>
   );
 });
 
 const AssistantTextCard = React.memo(function AssistantTextCard({
   text,
+  timestamp,
+  elapsedMs,
+  waitMs,
+  isTurnFinal,
+  timingSource,
+  turnStatus,
   onOpenFile,
 }: {
   text: string;
+  timestamp?: string;
+  elapsedMs?: number;
+  waitMs?: number;
+  isTurnFinal?: boolean;
+  timingSource?: TimingSource;
+  turnStatus?: TurnFinishStatus;
   onOpenFile: (req: FilePreviewRequest, sourceEl?: HTMLElement) => void;
 }) {
   const [copied, setCopied] = useState(false);
@@ -681,12 +993,35 @@ const AssistantTextCard = React.memo(function AssistantTextCard({
     });
   };
 
+  const timingLabel = formatAssistantTimingLabel({
+    timestamp,
+    durationMs: elapsedMs,
+    isTurnFinal,
+    turnStatus,
+  });
+
   return (
     <div className="group rounded-2xl border border-slate-200/80 bg-white px-4 py-3 text-sm text-slate-800 shadow-xs dark:border-slate-800/80 dark:bg-slate-900/75 dark:text-slate-100">
       <div className="agy-md">
         <MarkdownContent text={text} onOpenFile={onOpenFile} />
       </div>
-      <div className="mt-2 flex justify-end border-t border-slate-100 pt-1.5 dark:border-slate-800/70">
+      <div className="mt-2 flex items-center justify-between gap-2 border-t border-slate-100 pt-1.5 dark:border-slate-800/70">
+        <div>
+          {timingLabel && (
+            <TimingPopover
+              kind="assistant"
+              align="left"
+              emphasized={Boolean(isTurnFinal)}
+              label={timingLabel}
+              timestamp={timestamp}
+              durationMs={elapsedMs}
+              waitMs={waitMs}
+              isTurnFinal={Boolean(isTurnFinal)}
+              timingSource={timingSource}
+              turnStatus={turnStatus}
+            />
+          )}
+        </div>
         <button
           type="button"
           onClick={handleCopy}
@@ -732,11 +1067,13 @@ const ToolCard = React.memo(function ToolCard({
   sessionId,
   tool,
   cwd,
+  clockOffsetMs,
   onOpenFile,
 }: {
   sessionId: string;
   tool: ToolCallItem;
   cwd: string;
+  clockOffsetMs: number;
   onOpenFile: (req: FilePreviewRequest, sourceEl?: HTMLElement) => void;
 }) {
   const [expanded, setExpanded] = useState(false);
@@ -785,7 +1122,16 @@ const ToolCard = React.memo(function ToolCard({
 
   const statusLower = (tool.status || '').toLowerCase();
   const isDone = statusLower === 'completed' || statusLower === 'done';
-  const isFailed = statusLower === 'failed' || statusLower === 'error' || statusLower === 'cancelled';
+  const isFailed =
+    statusLower === 'failed' || statusLower === 'error' || statusLower === 'cancelled' || statusLower === 'canceled';
+  const isToolRunning = !isDone && !isFailed && !tool.completedAt;
+  const toolDurationLabel = !isToolRunning ? formatDuration(tool.durationMs) : '';
+  const toolTimingTitle =
+    tool.startedAt && tool.completedAt
+      ? `${formatFullLocalTime(tool.startedAt)} → ${formatFullLocalTime(tool.completedAt)}`
+      : tool.startedAt
+        ? `开始于 ${formatFullLocalTime(tool.startedAt)}`
+        : undefined;
 
   const statusIcon = isDone ? (
     <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-500" />
@@ -815,6 +1161,21 @@ const ToolCard = React.memo(function ToolCard({
         >
           {displayTitle}
         </span>
+        {isToolRunning && tool.startedAt ? (
+          <span
+            className="shrink-0 font-mono text-[11px] tabular-nums text-sky-500 dark:text-sky-400"
+            title={toolTimingTitle}
+          >
+            <LiveElapsed startedAt={tool.startedAt} clockOffsetMs={clockOffsetMs} />
+          </span>
+        ) : toolDurationLabel ? (
+          <span
+            className="shrink-0 font-mono text-[11px] tabular-nums text-slate-400 dark:text-slate-500"
+            title={toolTimingTitle}
+          >
+            {toolDurationLabel}
+          </span>
+        ) : null}
         {expanded ? (
           <ChevronDown className="h-3.5 w-3.5 shrink-0 text-slate-400" />
         ) : (

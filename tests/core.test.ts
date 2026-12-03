@@ -11,6 +11,12 @@ import express from 'express';
 import { WebSocket, WebSocketServer } from 'ws';
 import { buildElicitationContent } from '../client/lib/elicitation.js';
 import { formatToolCardTitle, parseFileLinkHref, toDisplayRelativePath } from '../client/lib/fileLinks.js';
+import {
+  formatDuration,
+  formatFullLocalTime,
+  formatLiveDuration,
+  formatMessageTime,
+} from '../client/lib/format.js';
 import type { AcpClient } from '../server/acp-client.js';
 import {
   AuthService,
@@ -39,6 +45,11 @@ import {
 } from '../server/permission-policy.js';
 import { createApiRouter, sanitizeSettingsForDisplay } from '../server/routes.js';
 import type { SessionManager } from '../server/session-manager.js';
+import {
+  hashPromptText,
+  TURN_METRICS_FILE_NAME,
+  TurnMetricsStore,
+} from '../server/turn-metrics-store.js';
 import {
   isSensitiveFileName,
   isSensitiveFilePath,
@@ -1693,6 +1704,110 @@ test('R22-02: WorkspaceService.readFilePreview slices by actual bytesRead on con
     );
   } finally {
     (fs as unknown as { open: typeof fs.open }).open = origOpen;
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Message timing formatters and TurnMetricsStore (zero-plaintext, LRU eviction, corrupt/unwritable degradation)', async () => {
+  // 1. Duration formatting
+  assert.equal(formatDuration(0), '<1s');
+  assert.equal(formatDuration(999), '<1s');
+  assert.equal(formatDuration(1000), '1s');
+  assert.equal(formatDuration(45_400), '45s');
+  assert.equal(formatDuration(125_000), '2m 05s');
+  assert.equal(formatDuration(3_912_000), '1h 05m 12s');
+  assert.equal(formatDuration(undefined), '');
+  assert.equal(formatLiveDuration(0), '0s');
+  assert.equal(formatLiveDuration(999), '0s');
+  assert.equal(formatLiveDuration(12_300), '12s');
+
+  // 2. Message timestamp formatting (same day, cross-day same year, cross-year)
+  const refNow = new Date(2026, 11, 3, 19, 30, 0).getTime();
+  const sameDay = new Date(2026, 11, 3, 12, 8, 9).toISOString();
+  const prevDay = new Date(2026, 11, 2, 23, 55, 12).toISOString();
+  const prevYear = new Date(2025, 11, 2, 8, 5, 4).toISOString();
+  assert.equal(formatMessageTime(sameDay, refNow), '12:08:09');
+  assert.equal(formatMessageTime(prevDay, refNow), '12-02 23:55:12');
+  assert.equal(formatMessageTime(prevYear, refNow), '2025-12-02 08:05:04');
+  assert.equal(formatFullLocalTime(prevYear), '2025-12-02 08:05:04');
+
+  // 3. TurnMetricsStore persistence, zero plaintext, LRU eviction, & graceful degradation
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-webui-metrics-'));
+  try {
+    const metricsFile = path.join(tmpDir, TURN_METRICS_FILE_NAME);
+    const secretPrompt = 'super-secret-user-prompt-never-written-to-disk';
+    const store = new TurnMetricsStore({ filePath: metricsFile, maxEntries: 2 });
+    store.recordTurn({
+      sessionId: 'sess-a',
+      userTurnIndex: 0,
+      textHash: hashPromptText(secretPrompt),
+      sentAt: '2026-12-03T10:00:00.000Z',
+      completedAt: '2026-12-03T10:00:10.000Z',
+      durationMs: 10_000,
+      waitMs: 15_000, // Deliberately > durationMs -> must be clamped to durationMs
+      status: 'completed',
+      textBlocks: [{ timestamp: '2026-12-03T10:00:10.000Z', elapsedMs: 10_000, waitMs: 12_000, isTurnFinal: true }],
+      tools: [{ toolCallId: 'tool-1', startedAt: '2026-12-03T10:00:01.000Z', completedAt: '2026-12-03T10:00:04.000Z', durationMs: 3000 }],
+      updatedAt: 1000,
+    });
+    store.recordTurn({
+      sessionId: 'sess-a',
+      userTurnIndex: 1,
+      textHash: hashPromptText('second prompt'),
+      sentAt: '2026-12-03T10:01:00.000Z',
+      completedAt: '2026-12-03T10:01:05.000Z',
+      durationMs: 5000,
+      waitMs: 1000,
+      status: 'completed',
+      textBlocks: [],
+      updatedAt: 2000,
+    });
+    // 3rd entry evicts oldest (updatedAt=1000) under maxEntries=2
+    store.recordTurn({
+      sessionId: 'sess-b',
+      userTurnIndex: 0,
+      textHash: hashPromptText('third prompt'),
+      sentAt: '2026-12-03T10:02:00.000Z',
+      completedAt: '2026-12-03T10:02:08.000Z',
+      durationMs: 8000,
+      waitMs: 2000,
+      status: 'cancelled',
+      textBlocks: [],
+      updatedAt: 3000,
+    });
+
+    const rawOnDisk = await fs.readFile(metricsFile, 'utf8');
+    assert.ok(!rawOnDisk.includes(secretPrompt), 'Turn metrics cache must NEVER store plaintext prompts');
+
+    const reloaded = new TurnMetricsStore({ filePath: metricsFile, maxEntries: 2 });
+    assert.equal(reloaded.size(), 2);
+    assert.equal(reloaded.getSessionMetrics('sess-a').length, 1);
+    assert.equal(reloaded.getSessionMetrics('sess-a')[0].userTurnIndex, 1);
+    assert.equal(reloaded.getSessionMetrics('sess-b')[0].status, 'cancelled');
+
+    // Corrupt file degrades gracefully to empty store without throwing
+    const corruptFile = path.join(tmpDir, 'corrupt-metrics.json');
+    await fs.writeFile(corruptFile, '{not valid json', 'utf8');
+    const fromCorrupt = new TurnMetricsStore({ filePath: corruptFile });
+    assert.equal(fromCorrupt.size(), 0);
+
+    // Unwritable file path (directory) degrades to in-memory without throwing
+    const dirAsFile = path.join(tmpDir, 'metrics-is-dir');
+    await fs.mkdir(dirAsFile, { recursive: true });
+    const inMemOnly = new TurnMetricsStore({ filePath: dirAsFile });
+    inMemOnly.recordTurn({
+      sessionId: 'sess-mem',
+      userTurnIndex: 0,
+      textHash: hashPromptText('mem-only'),
+      sentAt: '2026-12-03T10:03:00.000Z',
+      completedAt: '2026-12-03T10:03:02.000Z',
+      durationMs: 2000,
+      waitMs: 500,
+      status: 'completed',
+      textBlocks: [],
+    });
+    assert.equal(inMemOnly.getSessionMetrics('sess-mem').length, 1);
+  } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });

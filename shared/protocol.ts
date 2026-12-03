@@ -155,12 +155,18 @@ export interface ImageAttachment {
   data: string; // base64 without data: prefix
 }
 
+export type TimingSource = 'live' | 'cache' | 'transcript';
+export type TurnFinishStatus = 'completed' | 'cancelled' | 'failed';
+
 export interface ToolCallItem {
   toolCallId: string;
   name: string;
   title: string;
   kind?: string;
   status: string;
+  startedAt?: string;
+  completedAt?: string;
+  durationMs?: number;
   rawInput?: unknown;
   rawOutput?: unknown;
   content?: Array<{
@@ -182,7 +188,16 @@ export interface PlanEntry {
 }
 
 export type ChatBlock =
-  | { id: string; kind: 'text'; text: string }
+  | {
+      id: string;
+      kind: 'text';
+      text: string;
+      timestamp?: string;
+      elapsedMs?: number;
+      waitMs?: number;
+      isTurnFinal?: boolean;
+      timingSource?: TimingSource;
+    }
   | { id: string; kind: 'thought'; text: string }
   | {
       id: string;
@@ -208,7 +223,12 @@ export type ChatBlock =
 export interface ChatMessage {
   id: string;
   role: 'user' | 'assistant' | 'system';
-  timestamp: string;
+  timestamp?: string;
+  completedAt?: string;
+  durationMs?: number;
+  waitMs?: number;
+  timingSource?: TimingSource;
+  turnStatus?: TurnFinishStatus;
   blocks: ChatBlock[];
 }
 
@@ -274,6 +294,8 @@ export interface SessionSnapshot {
   cwd: string;
   title: string;
   isRunning: boolean;
+  turnStartedAt?: string | null;
+  serverNow?: string;
   stateVersion?: number;
   bootId?: string;
   usage: ContextUsage | null;
@@ -353,7 +375,34 @@ export type SessionDeltaPatch =
   | { kind: 'tool_upsert'; messageId: string; tool: ToolCallItem }
   | { kind: 'plan_update'; messageId: string; entries: PlanEntry[] }
   | { kind: 'usage_update'; usage: ContextUsage }
-  | { kind: 'running_state'; isRunning: boolean; lastError?: string | null; stateVersion?: number }
+  | {
+      kind: 'running_state';
+      isRunning: boolean;
+      lastError?: string | null;
+      stateVersion?: number;
+      turnStartedAt?: string | null;
+      serverNow?: string;
+    }
+  | {
+      kind: 'message_meta_update';
+      messageId: string;
+      messageMeta?: {
+        timestamp?: string;
+        completedAt?: string;
+        durationMs?: number;
+        waitMs?: number;
+        timingSource?: TimingSource;
+        turnStatus?: TurnFinishStatus;
+      };
+      blockMeta?: {
+        blockId: string;
+        timestamp?: string;
+        elapsedMs?: number;
+        waitMs?: number;
+        isTurnFinal?: boolean;
+        timingSource?: TimingSource;
+      };
+    }
   | { kind: 'metadata_update'; title?: string; configOptions?: AcpConfigOption[]; modes?: AcpModesState; availableCommands?: AcpSlashCommand[] };
 
 export interface CliCommandResult {

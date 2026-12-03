@@ -127,7 +127,45 @@ function applyDeltaToSnapshot(prev: SessionSnapshot, patch: SessionDeltaPatch): 
         ...prev,
         isRunning: patch.isRunning,
         lastError: patch.lastError !== undefined ? patch.lastError : prev.lastError,
+        turnStartedAt:
+          patch.turnStartedAt !== undefined
+            ? patch.turnStartedAt
+            : patch.isRunning
+              ? (prev.turnStartedAt ?? null)
+              : null,
       };
+
+    case 'message_meta_update': {
+      const messages = prev.messages.map((m) => {
+        if (m.id !== patch.messageId) return m;
+        let nextBlocks = m.blocks;
+        if (patch.blockMeta) {
+          const bm = patch.blockMeta;
+          nextBlocks = m.blocks.map((b) => {
+            if (b.kind !== 'text' || b.id !== bm.blockId) return b;
+            return {
+              ...b,
+              ...(bm.timestamp !== undefined ? { timestamp: bm.timestamp } : {}),
+              ...(bm.elapsedMs !== undefined ? { elapsedMs: bm.elapsedMs } : {}),
+              ...(bm.waitMs !== undefined ? { waitMs: bm.waitMs } : {}),
+              ...(bm.isTurnFinal !== undefined ? { isTurnFinal: bm.isTurnFinal } : {}),
+              ...(bm.timingSource !== undefined ? { timingSource: bm.timingSource } : {}),
+            };
+          });
+        }
+        return {
+          ...m,
+          ...(patch.messageMeta?.timestamp !== undefined ? { timestamp: patch.messageMeta.timestamp } : {}),
+          ...(patch.messageMeta?.completedAt !== undefined ? { completedAt: patch.messageMeta.completedAt } : {}),
+          ...(patch.messageMeta?.durationMs !== undefined ? { durationMs: patch.messageMeta.durationMs } : {}),
+          ...(patch.messageMeta?.waitMs !== undefined ? { waitMs: patch.messageMeta.waitMs } : {}),
+          ...(patch.messageMeta?.timingSource !== undefined ? { timingSource: patch.messageMeta.timingSource } : {}),
+          ...(patch.messageMeta?.turnStatus !== undefined ? { turnStatus: patch.messageMeta.turnStatus } : {}),
+          blocks: nextBlocks,
+        };
+      });
+      return { ...prev, messages };
+    }
 
     case 'metadata_update':
       return {
@@ -283,6 +321,7 @@ export function useAgyWebUI() {
   const [activeSession, setActiveSession] = useState<SessionSnapshot | null>(null);
   const [sessionLoading, setSessionLoading] = useState(false);
   const [loadingOlderMessages, setLoadingOlderMessages] = useState(false);
+  const [clockOffsetMs, setClockOffsetMs] = useState(0);
   const [draftConfigOptions, setDraftConfigOptions] = useState<AcpConfigOption[]>([]);
   const [draftModes, setDraftModes] = useState<AcpModesState | null>(null);
   const [globalPermissions, setGlobalPermissions] = useState<PendingPermission[]>([]);
@@ -311,6 +350,8 @@ export function useAgyWebUI() {
   const gitStatusReqIdRef = useRef(0);
   const loadingOlderRef = useRef(false);
   const olderMessagesReqIdRef = useRef(0);
+  const clockOffsetMsRef = useRef(0);
+  const hasClockCalibrationRef = useRef(false);
   const soundEnabledRef = useRef(soundEnabled);
   const prevRunningRef = useRef(false);
   const versionTrackerRef = useRef<SessionStateVersionTracker>(new SessionStateVersionTracker());
@@ -333,15 +374,30 @@ export function useAgyWebUI() {
     setLoadingOlderMessages(false);
   }, []);
 
+  const updateClockOffset = useCallback((serverNow?: string) => {
+    if (!serverNow) return;
+    const serverMs = Date.parse(serverNow);
+    if (!Number.isFinite(serverMs)) return;
+    const nextOffset = Date.now() - serverMs;
+    if (!hasClockCalibrationRef.current || Math.abs(nextOffset - clockOffsetMsRef.current) >= 500) {
+      hasClockCalibrationRef.current = true;
+      clockOffsetMsRef.current = nextOffset;
+      setClockOffsetMs(nextOffset);
+    }
+  }, []);
+
   const setActiveSessionSync = useCallback(
     (snap: SessionSnapshot | null) => {
       invalidateOlderMessagesLoad();
+      if (snap?.serverNow) {
+        updateClockOffset(snap.serverNow);
+      }
       activeSessionIdRef.current = snap?.sessionId || null;
       activeSessionMetaRef.current = snap ? { title: snap.title, cwd: snap.cwd } : { title: '', cwd: '' };
       activeSessionConfigRef.current = snap?.configOptions || [];
       setActiveSession(snap);
     },
-    [invalidateOlderMessagesLoad]
+    [invalidateOlderMessagesLoad, updateClockOffset]
   );
 
   const syncPendingFromSnapshot = useCallback((snap: SessionSnapshot) => {
@@ -653,6 +709,9 @@ export function useAgyWebUI() {
           ) {
             break;
           }
+          if (msg.snapshot.serverNow) {
+            updateClockOffset(msg.snapshot.serverNow);
+          }
           if (msg.snapshot.sessionId === activeSessionIdRef.current) {
             invalidateOlderMessagesLoad();
             setActiveSession((prev) => {
@@ -715,6 +774,9 @@ export function useAgyWebUI() {
               msg.patch.kind === 'running_state' && prevRunningRef.current && !msg.patch.isRunning;
             if (msg.patch.kind === 'running_state') {
               prevRunningRef.current = msg.patch.isRunning;
+              if (msg.patch.serverNow) {
+                updateClockOffset(msg.patch.serverNow);
+              }
             }
             setActiveSession((prev) => {
               if (!prev || prev.sessionId !== msg.sessionId) return prev;
@@ -900,6 +962,7 @@ export function useAgyWebUI() {
     setActiveSessionSync,
     showError,
     syncPendingFromSnapshot,
+    updateClockOffset,
   ]);
 
   // Reload sessions + git status whenever workspace or filter changes
@@ -1379,6 +1442,7 @@ export function useAgyWebUI() {
             isRunning: true,
             lastError: null,
             stateVersion: ackVer >= 0 ? ackVer : undefined,
+            turnStartedAt: withMsg.turnStartedAt || acceptedMessage.timestamp || new Date().toISOString(),
           });
         });
         // Guarantee WS subscription exists (critical when server auto-loaded an evicted/restarted session)
@@ -1619,6 +1683,7 @@ export function useAgyWebUI() {
     sessionLoading,
     loadingOlderMessages,
     loadOlderMessages,
+    clockOffsetMs,
     draftConfigOptions,
     draftModes,
     draftCommands: WEBUI_BRIDGED_COMMANDS,

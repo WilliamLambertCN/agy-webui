@@ -26,6 +26,7 @@ import {
   selectAdaptiveTailMessages,
   SessionManager,
 } from '../server/session-manager.js';
+import { TURN_METRICS_FILE_NAME, TurnMetricsStore } from '../server/turn-metrics-store.js';
 import { WorkspaceService } from '../server/workspace-service.js';
 import { parseClientWsMessage, validateWsOrigin } from '../server/ws-guard.js';
 import { SessionStateVersionTracker } from '../shared/protocol.js';
@@ -3495,6 +3496,430 @@ test('R22-01: SessionManager.getMessagesBefore attaches stateVersion and bootId 
     assert.equal(expired.cursorExpired, true);
     assert.equal(expired.bootId, 'boot-r2201');
     assert.equal(expired.stateVersion, snap.stateVersion);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Message & tool timing: live multi-card elapsed/total, parallel wait union, steering/cancel, cache recovery, transcript backfill, and no-fake-time fallback', async () => {
+  const { EventEmitter } = await import('node:events');
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-webui-timing-'));
+  try {
+    const wsDir = path.join(tmpDir, 'ws');
+    const brainRoot = path.join(tmpDir, 'brain');
+    await fs.mkdir(wsDir, { recursive: true });
+    await fs.mkdir(brainRoot, { recursive: true });
+    const settingsPath = path.join(tmpDir, 'settings.json');
+    await fs.writeFile(settingsPath, JSON.stringify({ trustedWorkspaces: [wsDir] }), 'utf8');
+    const metricsFile = path.join(tmpDir, TURN_METRICS_FILE_NAME);
+
+    const ws = new WorkspaceService({
+      agySettingsPath: settingsPath,
+      extraWorkspaces: [],
+      projectRoot: wsDir,
+    } as unknown as ServerConfig);
+
+    // --- Part 1: Live multi-card turn + single tool duration + overlapping permission & elicitation wait union + restart cache recovery ---
+    const liveSid = '11111111-1111-4111-8111-111111111111';
+    const emitter1 = new EventEmitter();
+    const promptResolvers: Array<(result?: Record<string, unknown>) => void> = [];
+    const acp1 = Object.assign(emitter1, {
+      async request(method: string, params: Record<string, unknown>) {
+        if (method === 'session/new') {
+          return { sessionId: liveSid, configOptions: [], modes: null };
+        }
+        if (method === 'session/prompt') {
+          const res = await new Promise<Record<string, unknown> | undefined>((resolve) => promptResolvers.push(resolve));
+          return res ?? { stopReason: 'end_turn' };
+        }
+        if (method === 'session/load') {
+          const sid = String(params.sessionId);
+          // Replay the exact two turns (Turn 0 normal multi-card + tool; Turn 1 steered & cancelled mid-tool)
+          emitter1.emit('notification', {
+            method: 'session/update',
+            params: { sessionId: sid, update: { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'Run build check' } } },
+          });
+          emitter1.emit('notification', {
+            method: 'session/update',
+            params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Starting build...' } } },
+          });
+          emitter1.emit('notification', {
+            method: 'session/update',
+            params: { sessionId: sid, update: { sessionUpdate: 'tool_call', toolCallId: 'tc-build-1', name: 'run_command', title: 'npm run build', status: 'completed' } },
+          });
+          emitter1.emit('notification', {
+            method: 'session/update',
+            params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Build succeeded.' } } },
+          });
+          emitter1.emit('notification', {
+            method: 'session/update',
+            params: { sessionId: sid, update: { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'Long task' } } },
+          });
+          emitter1.emit('notification', {
+            method: 'session/update',
+            params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Working...' } } },
+          });
+          emitter1.emit('notification', {
+            method: 'session/update',
+            params: { sessionId: sid, update: { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'Actually stop' } } },
+          });
+          emitter1.emit('notification', {
+            method: 'session/update',
+            params: { sessionId: sid, update: { sessionUpdate: 'tool_call', toolCallId: 'tc-long-2', name: 'run_command', title: 'sleep 99', status: 'cancelled' } },
+          });
+          return { configOptions: [], modes: null };
+        }
+        return {};
+      },
+      async notify() {},
+      getStatus: () => ({ connected: true, serverName: 'ACP', version: '1.5.22', stderrTail: [] }),
+    });
+
+    const store1 = new TurnMetricsStore({ filePath: metricsFile });
+    const mgr1 = new SessionManager(acp1 as unknown as AcpClient, ws, {
+      initialMetaWaitMs: 0,
+      agySettingsPath: settingsPath,
+      applyCliPermissions: false,
+      turnMetrics: store1,
+      brainRoots: [brainRoot],
+      bootId: 'boot-timing-1',
+    });
+
+    await mgr1.createSession(wsDir);
+    const wsEvents: Array<Record<string, unknown>> = [];
+    const fakeWs = {
+      readyState: 1,
+      OPEN: 1,
+      send(raw: string) {
+        wsEvents.push(JSON.parse(raw) as Record<string, unknown>);
+      },
+      on() {},
+    };
+    await mgr1.subscribe(fakeWs as unknown as import('ws').WebSocket, liveSid, true);
+
+    // Start Turn 0
+    const turn0 = await mgr1.acceptAndStartPrompt(liveSid, 'Run build check');
+    assert.ok(turn0.message.timestamp);
+    assert.equal(turn0.message.timingSource, 'live');
+    const runningSnap = mgr1.getCachedSnapshot(liveSid);
+    assert.equal(runningSnap?.isRunning, true);
+    assert.ok(runningSnap?.turnStartedAt);
+    assert.ok(runningSnap?.serverNow);
+
+    await new Promise((r) => setTimeout(r, 25));
+    emitter1.emit('notification', {
+      method: 'session/update',
+      params: { sessionId: liveSid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Starting build...' } } },
+    });
+    await new Promise((r) => setTimeout(r, 25));
+    // Creating tool_call freezes intermediate text card and records tool.startedAt
+    emitter1.emit('notification', {
+      method: 'session/update',
+      params: { sessionId: liveSid, update: { sessionUpdate: 'tool_call', toolCallId: 'tc-build-1', name: 'run_command', title: 'npm run build', status: 'in_progress' } },
+    });
+
+    // Overlapping permission + elicitation wait union (should NOT double count)
+    let permId = '';
+    let elicitId = '';
+    emitter1.emit('serverRequest', {
+      id: 101,
+      method: 'session/request_permission',
+      params: { sessionId: liveSid, toolCall: { toolCallId: 'tc-build-1', title: 'npm run build' }, options: [{ optionId: 'allow_once', name: 'Allow', kind: 'allow_once' }] },
+      respond: () => {},
+      reject: () => {},
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    emitter1.emit('serverRequest', {
+      id: 102,
+      method: 'elicitation/create',
+      params: { sessionId: liveSid, mode: 'form', message: 'Confirm?' },
+      respond: () => {},
+      reject: () => {},
+    });
+    const pendingNow = mgr1.getAllPendingInteractions();
+    permId = pendingNow.permissions[0].requestId;
+    elicitId = pendingNow.elicitations[0].requestId;
+    await new Promise((r) => setTimeout(r, 30));
+    mgr1.respondPermission(liveSid, permId, 'selected', 'allow_once');
+    await new Promise((r) => setTimeout(r, 30));
+    mgr1.respondElicitation(liveSid, elicitId, 'accept', {});
+
+    // Complete tool & emit final text
+    await new Promise((r) => setTimeout(r, 20));
+    emitter1.emit('notification', {
+      method: 'session/update',
+      params: { sessionId: liveSid, update: { sessionUpdate: 'tool_call_update', toolCallId: 'tc-build-1', status: 'completed' } },
+    });
+    emitter1.emit('notification', {
+      method: 'session/update',
+      params: { sessionId: liveSid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Build succeeded.' } } },
+    });
+    promptResolvers.shift()?.();
+    await turn0.completion;
+
+    const afterTurn0 = mgr1.getCachedSnapshot(liveSid);
+    assert.ok(afterTurn0);
+    assert.equal(afterTurn0.isRunning, false);
+    assert.equal(afterTurn0.turnStartedAt, null);
+    const aMsg0 = afterTurn0.messages[1];
+    assert.equal(aMsg0.role, 'assistant');
+    assert.equal(aMsg0.timingSource, 'live');
+    assert.equal(aMsg0.turnStatus, 'completed');
+    assert.ok(typeof aMsg0.durationMs === 'number' && aMsg0.durationMs >= 80);
+    assert.ok(typeof aMsg0.waitMs === 'number' && aMsg0.waitMs >= 50 && aMsg0.waitMs <= aMsg0.durationMs);
+
+    const textBlocks0 = aMsg0.blocks.filter((b): b is Extract<typeof b, { kind: 'text' }> => b.kind === 'text');
+    assert.equal(textBlocks0.length, 2);
+    assert.equal(textBlocks0[0].isTurnFinal, false);
+    assert.ok(typeof textBlocks0[0].elapsedMs === 'number' && textBlocks0[0].elapsedMs < aMsg0.durationMs!);
+    assert.equal(textBlocks0[1].isTurnFinal, true);
+    assert.equal(textBlocks0[1].elapsedMs, aMsg0.durationMs);
+    assert.equal(textBlocks0[1].waitMs, aMsg0.waitMs);
+
+    const toolBlock0 = aMsg0.blocks.find((b) => b.kind === 'tool');
+    assert.ok(toolBlock0 && toolBlock0.kind === 'tool');
+    assert.ok(toolBlock0.tool.startedAt);
+    assert.ok(toolBlock0.tool.completedAt);
+    assert.ok(typeof toolBlock0.tool.durationMs === 'number' && toolBlock0.tool.durationMs >= 60);
+
+    // Confirm message_meta_update deltas were broadcast
+    assert.ok(
+      wsEvents.some((e) => e.type === 'session_delta' && (e.patch as { kind?: string }).kind === 'message_meta_update')
+    );
+
+    // --- Part 2: Mid-turn steering + cancel during tool-only trailing step ---
+    const turn1a = await mgr1.acceptAndStartPrompt(liveSid, 'Long task');
+    await new Promise((r) => setTimeout(r, 20));
+    emitter1.emit('notification', {
+      method: 'session/update',
+      params: { sessionId: liveSid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Working...' } } },
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    const turn1b = await mgr1.acceptAndStartPrompt(liveSid, 'Actually stop');
+    assert.notEqual(turn1a.message.timestamp, undefined);
+    assert.notEqual(turn1b.message.timestamp, undefined);
+    emitter1.emit('notification', {
+      method: 'session/update',
+      params: { sessionId: liveSid, update: { sessionUpdate: 'tool_call', toolCallId: 'tc-long-2', name: 'run_command', title: 'sleep 99', status: 'in_progress' } },
+    });
+    await new Promise((r) => setTimeout(r, 25));
+    await mgr1.cancelTurn(liveSid);
+    while (promptResolvers.length > 0) promptResolvers.shift()?.({ stopReason: 'cancelled' });
+    await Promise.all([turn1a.completion, turn1b.completion]);
+
+    const afterTurn1 = mgr1.getCachedSnapshot(liveSid)!;
+    const lastAssistant1 = afterTurn1.messages[afterTurn1.messages.length - 1];
+    assert.equal(lastAssistant1.role, 'assistant');
+    assert.equal(lastAssistant1.turnStatus, 'cancelled');
+    assert.ok(typeof lastAssistant1.durationMs === 'number' && lastAssistant1.durationMs >= 40);
+    // Final step was a tool -> NO text block is marked isTurnFinal on that message, and running tool is frozen cancelled
+    assert.equal(lastAssistant1.blocks.some((b) => b.kind === 'text' && b.isTurnFinal), false);
+    const cancelledTool = lastAssistant1.blocks.find((b) => b.kind === 'tool');
+    assert.ok(cancelledTool && cancelledTool.kind === 'tool');
+    assert.equal(cancelledTool.tool.status, 'cancelled');
+    assert.ok(typeof cancelledTool.tool.durationMs === 'number' && cancelledTool.tool.durationMs >= 15);
+
+    // --- Part 3: Restart recovery from TurnMetricsStore (.agy-webui.turn-metrics.json) ---
+    const store2 = new TurnMetricsStore({ filePath: metricsFile });
+    const mgr2 = new SessionManager(acp1 as unknown as AcpClient, ws, {
+      initialMetaWaitMs: 0,
+      agySettingsPath: settingsPath,
+      turnMetrics: store2,
+      brainRoots: [brainRoot],
+      bootId: 'boot-timing-2',
+    });
+    const rehydrated = await mgr2.loadOrGetSession(liveSid, wsDir, false, undefined, 20);
+    assert.equal(rehydrated.messages[0].timingSource, 'cache');
+    assert.equal(rehydrated.messages[0].timestamp, turn0.message.timestamp);
+    const rehydratedA0 = rehydrated.messages[1];
+    assert.equal(rehydratedA0.timingSource, 'cache');
+    assert.equal(rehydratedA0.durationMs, aMsg0.durationMs);
+    assert.equal(rehydratedA0.waitMs, aMsg0.waitMs);
+    const rehydratedTool0 = rehydratedA0.blocks.find((b) => b.kind === 'tool');
+    assert.ok(rehydratedTool0 && rehydratedTool0.kind === 'tool');
+    assert.equal(rehydratedTool0.tool.durationMs, toolBlock0.tool.durationMs);
+    // Steered turn both user prompts restored from cache
+    assert.equal(rehydrated.messages[2].timestamp, turn1a.message.timestamp);
+    assert.equal(rehydrated.messages[4].timestamp, turn1b.message.timestamp);
+    assert.equal(rehydrated.messages[5].turnStatus, 'cancelled');
+
+    // --- Part 4: CLI transcript.jsonl streaming backfill & no-fake-time fallback ---
+    const histSid = '22222222-2222-4222-8222-222222222222';
+    const noLogSid = '33333333-3333-4333-8333-333333333333';
+    const histLogsDir = path.join(brainRoot, histSid, '.system_generated', 'logs');
+    await fs.mkdir(histLogsDir, { recursive: true });
+    await fs.writeFile(
+      path.join(histLogsDir, 'transcript.jsonl'),
+      [
+        JSON.stringify({
+          type: 'USER_INPUT',
+          source: 'USER_EXPLICIT',
+          created_at: '2026-12-03T11:00:00Z',
+          content: '<USER_REQUEST>\nAnalyze logs\n</USER_REQUEST>',
+        }),
+        JSON.stringify({ type: 'PLANNER_RESPONSE', source: 'MODEL', created_at: '2026-12-03T11:00:05Z', tool_calls: [{ name: 'read_file' }] }),
+        JSON.stringify({ type: 'GENERIC', content: 'huge tool output skipped by pre-filter' }),
+        JSON.stringify({ type: 'PLANNER_RESPONSE', source: 'MODEL', created_at: '2026-12-03T11:00:18Z', content: 'Checking files...' }),
+        JSON.stringify({ type: 'PLANNER_RESPONSE', source: 'MODEL', created_at: '2026-12-03T11:01:05Z', content: 'All clean!' }),
+      ].join('\n') + '\n',
+      'utf8'
+    );
+
+    const emitterHist = new EventEmitter();
+    const acpHist = Object.assign(emitterHist, {
+      async request(method: string, params: Record<string, unknown>) {
+        if (method === 'session/load') {
+          const sid = String(params.sessionId);
+          emitterHist.emit('notification', {
+            method: 'session/update',
+            params: { sessionId: sid, update: { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'Analyze logs' } } },
+          });
+          emitterHist.emit('notification', {
+            method: 'session/update',
+            params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Checking files...' } } },
+          });
+          emitterHist.emit('notification', {
+            method: 'session/update',
+            params: { sessionId: sid, update: { sessionUpdate: 'tool_call', toolCallId: 'tc-hist-1', name: 'read_file', title: 'app.log', status: 'completed' } },
+          });
+          emitterHist.emit('notification', {
+            method: 'session/update',
+            params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'All clean!' } } },
+          });
+          return { configOptions: [], modes: null };
+        }
+        return {};
+      },
+      getStatus: () => ({ connected: true, serverName: 'ACP', version: '1.5.22', stderrTail: [] }),
+    });
+
+    const mgrHist = new SessionManager(acpHist as unknown as AcpClient, ws, {
+      initialMetaWaitMs: 0,
+      agySettingsPath: settingsPath,
+      turnMetrics: new TurnMetricsStore(),
+      brainRoots: [brainRoot],
+    });
+    const histSnap = await mgrHist.loadOrGetSession(histSid, wsDir, false, undefined, 20);
+    assert.equal(histSnap.messages[0].timestamp, '2026-12-03T11:00:00Z');
+    assert.equal(histSnap.messages[0].timingSource, 'transcript');
+    const histA = histSnap.messages[1];
+    assert.equal(histA.timingSource, 'transcript');
+    assert.equal(histA.durationMs, 65_000);
+    assert.equal(histA.waitMs, undefined, 'Transcript backfill must NEVER fabricate waitMs');
+    const histTexts = histA.blocks.filter((b): b is Extract<typeof b, { kind: 'text' }> => b.kind === 'text');
+    assert.equal(histTexts[0].elapsedMs, 18_000);
+    assert.equal(histTexts[0].isTurnFinal, false);
+    assert.equal(histTexts[1].elapsedMs, 65_000);
+    assert.equal(histTexts[1].isTurnFinal, true);
+    const histTool = histA.blocks.find((b) => b.kind === 'tool');
+    assert.ok(histTool && histTool.kind === 'tool');
+    assert.equal(histTool.tool.startedAt, undefined, 'Historical tool without cache must not fabricate timestamps');
+
+    // No cache & no transcript -> MUST NOT show fake timestamps
+    const noLogSnap = await mgrHist.loadOrGetSession(noLogSid, wsDir, false, undefined, 20);
+    assert.equal(noLogSnap.messages[0].timestamp, undefined);
+    assert.equal(noLogSnap.messages[1].durationMs, undefined);
+    assert.equal(noLogSnap.messages[1].timestamp, undefined);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('R23-01: turnStatus prioritizes ACP stopReason and rolls back local wasCancelled when cancel notify fails', async () => {
+  const { EventEmitter } = await import('node:events');
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-webui-r2301-'));
+  try {
+    const wsDir = path.join(tmpDir, 'ws');
+    await fs.mkdir(wsDir, { recursive: true });
+    const settingsPath = path.join(tmpDir, 'settings.json');
+    await fs.writeFile(settingsPath, JSON.stringify({ trustedWorkspaces: [wsDir] }), 'utf8');
+    const metricsFile = path.join(tmpDir, TURN_METRICS_FILE_NAME);
+    const ws = new WorkspaceService({
+      agySettingsPath: settingsPath,
+      extraWorkspaces: [],
+      projectRoot: wsDir,
+    } as unknown as ServerConfig);
+
+    const sid = '44444444-4444-4444-8444-444444444444';
+    const emitter = new EventEmitter();
+    const promptQueue: Array<(res?: Record<string, unknown>) => void> = [];
+    let failNextCancelNotify = false;
+    const acp = Object.assign(emitter, {
+      async request(method: string) {
+        if (method === 'session/new') return { sessionId: sid, configOptions: [], modes: null };
+        if (method === 'session/prompt') {
+          return new Promise<Record<string, unknown> | undefined>((resolve) => promptQueue.push(resolve));
+        }
+        return {};
+      },
+      async notify(method: string) {
+        if (method === 'session/cancel' && failNextCancelNotify) {
+          failNextCancelNotify = false;
+          throw new Error('cancel transport write failed');
+        }
+      },
+      getStatus: () => ({ connected: true, serverName: 'ACP', version: '1.5.22', stderrTail: [] }),
+    });
+
+    const store = new TurnMetricsStore({ filePath: metricsFile });
+    const mgr = new SessionManager(acp as unknown as AcpClient, ws, {
+      initialMetaWaitMs: 0,
+      agySettingsPath: settingsPath,
+      turnMetrics: store,
+    });
+    await mgr.createSession(wsDir);
+
+    // Case 1: ACP returns stopReason='cancelled' WITHOUT calling local cancelTurn() -> turnStatus MUST be 'cancelled'
+    const t1 = await mgr.acceptAndStartPrompt(sid, 'turn-external-cancel');
+    emitter.emit('notification', {
+      method: 'session/update',
+      params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'partial 1' } } },
+    });
+    promptQueue.shift()?.({ stopReason: 'cancelled' });
+    await t1.completion;
+    const snap1 = mgr.getCachedSnapshot(sid)!;
+    assert.equal(snap1.messages[snap1.messages.length - 1].turnStatus, 'cancelled');
+    assert.equal(store.getSessionMetrics(sid)[0].status, 'cancelled');
+
+    // Case 2: cancelTurn() notify fails -> local wasCancelled MUST be rolled back so normal completion (even without stopReason) is 'completed'
+    const t2 = await mgr.acceptAndStartPrompt(sid, 'turn-cancel-notify-fails');
+    emitter.emit('notification', {
+      method: 'session/update',
+      params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'completed 2' } } },
+    });
+    failNextCancelNotify = true;
+    await assert.rejects(() => mgr.cancelTurn(sid), /cancel transport write failed/);
+    promptQueue.shift()?.({});
+    await t2.completion;
+    const snap2 = mgr.getCachedSnapshot(sid)!;
+    assert.equal(snap2.messages[snap2.messages.length - 1].turnStatus, 'completed');
+    assert.equal(store.getSessionMetrics(sid)[1].status, 'completed');
+
+    // Case 3: cancelTurn() succeeds right as ACP already finishes with authoritative stopReason='end_turn' -> 'completed'
+    const t3 = await mgr.acceptAndStartPrompt(sid, 'turn-late-cancel-race');
+    emitter.emit('notification', {
+      method: 'session/update',
+      params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'completed 3' } } },
+    });
+    await mgr.cancelTurn(sid);
+    promptQueue.shift()?.({ stopReason: 'end_turn' });
+    await t3.completion;
+    const snap3 = mgr.getCachedSnapshot(sid)!;
+    assert.equal(snap3.messages[snap3.messages.length - 1].turnStatus, 'completed');
+    assert.equal(store.getSessionMetrics(sid)[2].status, 'completed');
+
+    // Case 4: cancelTurn() succeeds and ACP omits stopReason -> falls back to local wasCancelled -> 'cancelled'
+    const t4 = await mgr.acceptAndStartPrompt(sid, 'turn-fallback-cancel');
+    emitter.emit('notification', {
+      method: 'session/update',
+      params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'partial 4' } } },
+    });
+    await mgr.cancelTurn(sid);
+    promptQueue.shift()?.({});
+    await t4.completion;
+    const snap4 = mgr.getCachedSnapshot(sid)!;
+    assert.equal(snap4.messages[snap4.messages.length - 1].turnStatus, 'cancelled');
+    assert.equal(store.getSessionMetrics(sid)[3].status, 'cancelled');
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
