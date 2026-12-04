@@ -254,7 +254,7 @@ export default function App() {
           onOpenInfoModal={ui.setInfoModalTab}
           onRefreshUsage={() => void ui.refreshUsage(true)}
           onSyncSession={() => void ui.syncActiveSession()}
-          onLogout={() => void ui.logout()}
+          onLogout={(scope, signal) => ui.logout(scope, signal)}
         />
 
         {ui.toastError && (

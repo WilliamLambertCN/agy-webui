@@ -28,12 +28,24 @@ export interface RouteDeps {
   updates?: UpdateService;
   bootId?: string;
   webuiVersion?: string;
+  disconnectSessionSockets?: (sessionId: string) => void;
   disconnectAllSockets?: () => void;
 }
 
 export function createApiRouter(deps: RouteDeps): Router {
   const router = Router();
-  const { config, auth, acp, cli, workspaces, sessions, attachments, updates, disconnectAllSockets } = deps;
+  const {
+    config,
+    auth,
+    acp,
+    cli,
+    workspaces,
+    sessions,
+    attachments,
+    updates,
+    disconnectSessionSockets,
+    disconnectAllSockets,
+  } = deps;
   const bootId = deps.bootId || crypto.randomBytes(6).toString('hex');
   const runningWebuiVersion = deps.webuiVersion || readWebuiVersion(config.runtimeRoot || config.projectRoot || undefined);
 
@@ -97,6 +109,12 @@ export function createApiRouter(deps: RouteDeps): Router {
   });
 
   router.post('/auth/logout', (req: Request, res: Response) => {
+    const rawScope = req.body?.scope;
+    if (rawScope !== undefined && rawScope !== 'current' && rawScope !== 'all') {
+      res.status(400).json({ error: 'Invalid logout scope' });
+      return;
+    }
+
     const result = auth.authenticateRequest(req);
     if (result.rateLimited) {
       const retryAfter = result.retryAfterSec ?? 60;
@@ -106,14 +124,27 @@ export function createApiRouter(deps: RouteDeps): Router {
       });
       return;
     }
+
+    const effectiveScope: 'current' | 'all' =
+      rawScope === 'all' ? 'all' : rawScope === 'current' ? 'current' : result.sessionId ? 'current' : 'all';
+
     let revokeError: string | undefined;
     if (result.authenticated) {
-      console.log(`[auth] ${new Date().toISOString()} logout ${auth.formatClientLogMeta(req)}`);
-      const revokeRes = auth.revokeAllSessions();
-      if (!revokeRes.persisted) {
-        revokeError = revokeRes.error || 'Failed to persist session revocation epoch';
+      console.log(`[auth] ${new Date().toISOString()} logout scope=${effectiveScope} ${auth.formatClientLogMeta(req)}`);
+      if (effectiveScope === 'all') {
+        const revokeRes = auth.revokeAllSessions();
+        if (!revokeRes.persisted) {
+          revokeError = revokeRes.error || 'Failed to persist session revocation epoch';
+        }
+        disconnectAllSockets?.();
+      } else if (result.sessionId) {
+        auth.revokeSession(result.sessionId);
+        if (disconnectSessionSockets) {
+          disconnectSessionSockets(result.sessionId);
+        } else {
+          disconnectAllSockets?.();
+        }
       }
-      disconnectAllSockets?.();
     }
     auth.clearSessionCookie(res, req);
     if (revokeError) {
@@ -124,7 +155,7 @@ export function createApiRouter(deps: RouteDeps): Router {
       });
       return;
     }
-    res.json({ ok: true });
+    res.json({ ok: true, scope: effectiveScope });
   });
 
   // Everything below requires authentication

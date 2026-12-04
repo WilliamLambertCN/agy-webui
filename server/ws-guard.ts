@@ -1,5 +1,82 @@
+import type { WebSocket, WebSocketServer } from 'ws';
 import type { ClientWsMessage, ImageAttachment } from '../shared/protocol.js';
+import type { AuthService } from './auth.js';
 import { isValidAttachmentId } from './attachment-store.js';
+
+export interface WsSessionGuard {
+  attachSocket(ws: WebSocket, sessionId?: string): void;
+  isSocketAuthorized(ws: WebSocket, nowMs?: number): boolean;
+  ensureSocketAuthorized(ws: WebSocket, nowMs?: number): boolean;
+  disconnectSessionSockets(sessionId: string): void;
+  disconnectAllSockets(): void;
+  dispose(): void;
+}
+
+/**
+ * Unifies WebSocket session authorization across explicit logout, TTL expiry, and capacity eviction (R26-01).
+ * Subscribes to `AuthService` invalidations so expired/evicted/revoked cookie sessions are immediately closed
+ * with `4001 Session revoked`, and re-checks active registry membership on inbound messages & outbound sends.
+ */
+export function createWsSessionGuard(auth: AuthService, wss: WebSocketServer): WsSessionGuard {
+  const socketSessionIds = new WeakMap<WebSocket, string | null>();
+
+  const closeRevokedSocket = (client: WebSocket): void => {
+    if (client.readyState !== client.OPEN && client.readyState !== client.CONNECTING) return;
+    try {
+      client.close(4001, 'Session revoked');
+    } catch {
+      // ignore close errors
+    }
+  };
+
+  const disconnectSessionSockets = (sessionId: string): void => {
+    for (const client of wss.clients) {
+      if (socketSessionIds.get(client) !== sessionId) continue;
+      closeRevokedSocket(client);
+    }
+  };
+
+  const disconnectAllSockets = (): void => {
+    for (const client of wss.clients) {
+      closeRevokedSocket(client);
+    }
+  };
+
+  const isSocketAuthorized = (ws: WebSocket, nowMs?: number): boolean => {
+    const sid = socketSessionIds.get(ws);
+    if (!sid) return true;
+    return auth.isSessionActive(sid, nowMs);
+  };
+
+  const ensureSocketAuthorized = (ws: WebSocket, nowMs?: number): boolean => {
+    if (!isSocketAuthorized(ws, nowMs)) {
+      closeRevokedSocket(ws);
+      return false;
+    }
+    return true;
+  };
+
+  auth.setSessionInvalidationListener((sid) => {
+    if (sid) {
+      disconnectSessionSockets(sid);
+    } else {
+      disconnectAllSockets();
+    }
+  });
+
+  return {
+    attachSocket(ws: WebSocket, sessionId?: string): void {
+      socketSessionIds.set(ws, sessionId ?? null);
+    },
+    isSocketAuthorized,
+    ensureSocketAuthorized,
+    disconnectSessionSockets,
+    disconnectAllSockets,
+    dispose(): void {
+      auth.setSessionInvalidationListener(null);
+    },
+  };
+}
 
 /**
  * Validates the WebSocket Upgrade `Origin` header against the target `Host` header

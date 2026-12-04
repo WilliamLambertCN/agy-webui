@@ -1599,6 +1599,117 @@ test('UpdateService: configurable check cache TTL (default 30m), cache hit reuse
     assert.equal(e3.fromCache, false);
     assert.equal(e3.cacheTtlSec, 15);
     assert.equal(failRemoteFetches, 4);
+
+    // 4. Parallelism check: WebUI `git fetch`, WebUI GitHub Release fetch, and CLI GitHub Release fetch overlap (peak=3)
+    let activeNetworkOps = 0;
+    let peakNetworkOps = 0;
+    const trackOverlap = async <T>(fn: () => Promise<T>): Promise<T> => {
+      activeNetworkOps += 1;
+      peakNetworkOps = Math.max(peakNetworkOps, activeNetworkOps);
+      try {
+        await new Promise((r) => setTimeout(r, 60));
+        return await fn();
+      } finally {
+        activeNetworkOps -= 1;
+      }
+    };
+    const parallelSvc = new UpdateService(
+      {
+        host: '127.0.0.1',
+        port: 3080,
+        agyBin: 'agy',
+        agySettingsPath: '/nonexistent',
+        projectRoot: tmpDir,
+        runtimeRoot: tmpDir,
+        childEnv: process.env,
+        processPerSession: false,
+      } as unknown as ServerConfig,
+      { getStatus: () => ({ connected: true, serverName: 'ACP', version: '1.5.22', stderrTail: [] }) } as unknown as AcpClient,
+      { async getVersion() { return '1.5.22'; } } as unknown as CliBridge,
+      { hasAnyActiveWork: () => false } as unknown as SessionManager,
+      {
+        runCommand: async (cmd, args, opts) => {
+          if (cmd === 'git' && args[0] === 'fetch') {
+            return trackOverlap(() => runner(cmd, args, opts));
+          }
+          return runner(cmd, args, opts);
+        },
+        fetchRemote: async (url, headers, timeoutMs) =>
+          trackOverlap(() => fetchRemote(url, headers, timeoutMs)),
+      }
+    );
+    const parRes = await parallelSvc.checkUpdates(true);
+    assert.equal(parRes.webui.releaseVersion, '1.5.22');
+    assert.equal(parRes.cli.latestVersion, '1.5.22');
+    assert.equal(
+      peakNetworkOps,
+      3,
+      `Expected git fetch + WebUI release + CLI release to run concurrently (peak=3), got ${peakNetworkOps}`
+    );
+
+    // 5. R27-01: If `git fetch` fails early while WebUI release fetch is still pending,
+    //    retrying `checkUpdates(true)` MUST reuse the in-flight WebUI release request instead of firing a duplicate.
+    let webuiReleaseCalls = 0;
+    let releaseWebuiPending: (() => void) | null = null;
+    let failNextGitFetch = true;
+    const dedupSvc = new UpdateService(
+      {
+        host: '127.0.0.1',
+        port: 3080,
+        agyBin: 'agy',
+        agySettingsPath: '/nonexistent',
+        projectRoot: tmpDir,
+        runtimeRoot: tmpDir,
+        childEnv: process.env,
+        processPerSession: false,
+      } as unknown as ServerConfig,
+      { getStatus: () => ({ connected: true, serverName: 'ACP', version: '1.5.22', stderrTail: [] }) } as unknown as AcpClient,
+      { async getVersion() { return '1.5.22'; } } as unknown as CliBridge,
+      { hasAnyActiveWork: () => false } as unknown as SessionManager,
+      {
+        runCommand: async (cmd, args, opts) => {
+          if (cmd === 'git' && args[0] === 'fetch' && failNextGitFetch) {
+            throw new Error('simulated fast git fetch failure');
+          }
+          return runner(cmd, args, opts);
+        },
+        fetchRemote: async (url, headers, timeoutMs) => {
+          if (url.includes('/kjqg-cn/agy-webui/')) {
+            webuiReleaseCalls += 1;
+            if (webuiReleaseCalls === 1) {
+              await new Promise<void>((resolve) => {
+                releaseWebuiPending = resolve;
+              });
+            }
+          }
+          return fetchRemote(url, headers, timeoutMs);
+        },
+      }
+    );
+
+    const r1 = await dedupSvc.checkUpdates(true);
+    assert.ok(r1.webui.error?.includes('git fetch'));
+    assert.equal(webuiReleaseCalls, 1);
+
+    // Immediate retry while first WebUI release request is still hanging must NOT start a 2nd request
+    const r2 = await dedupSvc.checkUpdates(true);
+    assert.ok(r2.webui.error?.includes('git fetch'));
+    assert.equal(webuiReleaseCalls, 1, 'In-flight WebUI release fetch must be reused across retries');
+
+    // Now let `git fetch` succeed and settle the pending first WebUI release request
+    failNextGitFetch = false;
+    const r3Promise = dedupSvc.checkUpdates(true);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(webuiReleaseCalls, 1, 'Successful retry should still attach to the original in-flight WebUI release');
+    (releaseWebuiPending as (() => void) | null)?.();
+    const r3 = await r3Promise;
+    assert.equal(r3.webui.error, undefined);
+    assert.equal(r3.webui.releaseVersion, '1.5.22');
+
+    // After settlement, a subsequent forced check starts a fresh release fetch
+    const r4 = await dedupSvc.checkUpdates(true);
+    assert.equal(r4.webui.releaseVersion, '1.5.22');
+    assert.equal(webuiReleaseCalls, 2);
   } finally {
     Date.now = origDateNow;
     await fs.rm(tmpDir, { recursive: true, force: true });

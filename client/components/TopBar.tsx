@@ -7,10 +7,12 @@ import {
   Copy,
   FolderGit2,
   GitBranch,
+  Loader2,
   LogOut,
   Menu,
   Moon,
   RefreshCw,
+  ShieldAlert,
   Sun,
   X,
 } from 'lucide-react';
@@ -46,7 +48,10 @@ interface TopBarProps {
   onOpenInfoModal: (tab: InfoModalTab) => void;
   onRefreshUsage: () => void;
   onSyncSession: () => void;
-  onLogout: () => void;
+  onLogout: (
+    scope: 'current' | 'all',
+    signal?: AbortSignal
+  ) => Promise<{ ok: boolean; aborted?: boolean; error?: string }> | void;
 }
 
 export function TopBar({
@@ -75,6 +80,10 @@ export function TopBar({
 }: TopBarProps) {
   const [copiedField, setCopiedField] = useState<'id' | 'path' | 'title' | null>(null);
   const [infoPopoverOpen, setInfoPopoverOpen] = useState(false);
+  const [logoutModalOpen, setLogoutModalOpen] = useState(false);
+  const [logoutSubmittingScope, setLogoutSubmittingScope] = useState<'current' | 'all' | null>(null);
+  const [logoutError, setLogoutError] = useState<string | null>(null);
+  const logoutAbortRef = useRef<AbortController | null>(null);
   const [popoverPos, setPopoverPos] = useState<{ top: number; left: number } | null>(null);
   const titleButtonRef = useRef<HTMLButtonElement | null>(null);
   const g5h = usage?.gemini5h;
@@ -119,6 +128,56 @@ export function TopBar({
       window.removeEventListener('resize', onResize);
     };
   }, [infoPopoverOpen, computePopoverPos, closeInfoPopover]);
+
+  const closeLogoutModal = useCallback(() => {
+    logoutAbortRef.current?.abort();
+    logoutAbortRef.current = null;
+    setLogoutSubmittingScope(null);
+    setLogoutError(null);
+    setLogoutModalOpen(false);
+  }, []);
+
+  useEffect(() => () => logoutAbortRef.current?.abort(), []);
+
+  useEffect(() => {
+    if (!logoutModalOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        closeLogoutModal();
+      }
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [logoutModalOpen, closeLogoutModal]);
+
+  const handleConfirmLogout = (scope: 'current' | 'all') => {
+    if (logoutSubmittingScope) return;
+    const controller = new AbortController();
+    logoutAbortRef.current = controller;
+    setLogoutSubmittingScope(scope);
+    setLogoutError(null);
+    void Promise.resolve(onLogout(scope, controller.signal))
+      .then((res) => {
+        if (logoutAbortRef.current !== controller) return;
+        logoutAbortRef.current = null;
+        setLogoutSubmittingScope(null);
+        if (res && !res.ok) {
+          if (res.aborted) {
+            setLogoutModalOpen(false);
+          } else {
+            setLogoutError(res.error || '未能确认服务端已撤销登录凭证，请检查网络后重试');
+          }
+          return;
+        }
+        setLogoutModalOpen(false);
+      })
+      .catch((err) => {
+        if (logoutAbortRef.current !== controller) return;
+        logoutAbortRef.current = null;
+        setLogoutSubmittingScope(null);
+        setLogoutError(err instanceof Error ? err.message : '退出失败，请检查网络后重试');
+      });
+  };
 
   const copyValue = (field: 'id' | 'path' | 'title', val: string) => {
     if (!val) return;
@@ -279,9 +338,14 @@ export function TopBar({
 
           <button
             type="button"
-            onClick={onLogout}
+            onClick={() => {
+              closeInfoPopover();
+              setLogoutError(null);
+              setLogoutModalOpen(true);
+            }}
             className="flex h-8 w-8 items-center justify-center rounded-lg text-slate-500 hover:bg-rose-500/10 hover:text-rose-500 dark:text-slate-400"
             title="退出登录"
+            aria-label="退出登录"
           >
             <LogOut className="h-4 w-4" />
           </button>
@@ -425,6 +489,110 @@ export function TopBar({
                   </div>
                 </>
               )}
+            </div>
+          </div>,
+          document.body
+        )}
+
+      {/* Logout Confirmation Modal (prevents accidental logout & lets user pick current vs all devices) */}
+      {logoutModalOpen &&
+        createPortal(
+          <div
+            className="agy-fade-in fixed inset-0 z-50 flex items-center justify-center p-4"
+            onClick={closeLogoutModal}
+          >
+            <div className="fixed inset-0 bg-slate-950/40 backdrop-blur-[2px]" />
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="agy-logout-dialog-title"
+              onClick={(e) => e.stopPropagation()}
+              className="agy-pop-down relative z-10 w-full max-w-sm space-y-3.5 rounded-2xl border border-slate-300/90 bg-white p-4 text-xs shadow-2xl shadow-slate-900/25 ring-1 ring-slate-900/5 dark:border-slate-700 dark:bg-slate-900 dark:shadow-black/60 dark:ring-white/10"
+            >
+              <div className="flex items-center justify-between border-b border-slate-200 pb-2.5 dark:border-slate-800">
+                <span
+                  id="agy-logout-dialog-title"
+                  className="flex items-center gap-1.5 text-sm font-semibold text-slate-900 dark:text-slate-100"
+                >
+                  <LogOut className="h-4 w-4 text-slate-500 dark:text-slate-400" />
+                  退出登录
+                </span>
+                <button
+                  type="button"
+                  onClick={closeLogoutModal}
+                  className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+                  aria-label="取消退出"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+
+              <p className="text-xs leading-relaxed text-slate-500 dark:text-slate-400">
+                请选择退出范围，避免误触导致其他已连接设备掉线：
+              </p>
+
+              {logoutError && (
+                <div
+                  role="alert"
+                  className="rounded-xl border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-[11px] leading-relaxed text-rose-600 dark:text-rose-300"
+                >
+                  {logoutError}
+                </div>
+              )}
+
+              <div className="space-y-2">
+                <button
+                  type="button"
+                  disabled={logoutSubmittingScope !== null}
+                  onClick={() => handleConfirmLogout('current')}
+                  className="flex w-full items-start gap-2.5 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2.5 text-left transition hover:border-indigo-400/70 hover:bg-indigo-500/5 active:scale-[0.99] disabled:opacity-50 dark:border-slate-700/80 dark:bg-slate-800/70 dark:hover:border-indigo-500/60 dark:hover:bg-indigo-500/10"
+                >
+                  {logoutSubmittingScope === 'current' ? (
+                    <Loader2 className="mt-0.5 h-4 w-4 shrink-0 animate-spin text-indigo-500 dark:text-sky-400" />
+                  ) : (
+                    <LogOut className="mt-0.5 h-4 w-4 shrink-0 text-indigo-500 dark:text-sky-400" />
+                  )}
+                  <div className="min-w-0 flex-1">
+                    <div className="font-semibold text-slate-900 dark:text-slate-100">
+                      {logoutSubmittingScope === 'current' ? '正在退出当前设备...' : '仅退出当前设备'}
+                    </div>
+                    <div className="mt-0.5 text-[11px] leading-snug text-slate-500 dark:text-slate-400">
+                      仅撤销当前浏览器的登录凭证并断开本端连接，不影响手机/电脑等其他已登录设备
+                    </div>
+                  </div>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={logoutSubmittingScope !== null}
+                  onClick={() => handleConfirmLogout('all')}
+                  className="flex w-full items-start gap-2.5 rounded-xl border border-rose-500/30 bg-rose-500/5 px-3 py-2.5 text-left transition hover:border-rose-500/60 hover:bg-rose-500/10 active:scale-[0.99] disabled:opacity-50 dark:border-rose-500/35 dark:bg-rose-500/10 dark:hover:bg-rose-500/15"
+                >
+                  {logoutSubmittingScope === 'all' ? (
+                    <Loader2 className="mt-0.5 h-4 w-4 shrink-0 animate-spin text-rose-500 dark:text-rose-400" />
+                  ) : (
+                    <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-rose-500 dark:text-rose-400" />
+                  )}
+                  <div className="min-w-0 flex-1">
+                    <div className="font-semibold text-rose-600 dark:text-rose-300">
+                      {logoutSubmittingScope === 'all' ? '正在退出所有设备...' : '退出所有设备'}
+                    </div>
+                    <div className="mt-0.5 text-[11px] leading-snug text-slate-500 dark:text-slate-400">
+                      立即作废全部设备的登录凭证并强制断开所有 WebSocket 连接（适用于公共设备或凭证泄露）
+                    </div>
+                  </div>
+                </button>
+              </div>
+
+              <div className="flex justify-end pt-1">
+                <button
+                  type="button"
+                  onClick={closeLogoutModal}
+                  className="rounded-lg px-3 py-1.5 text-xs font-medium text-slate-600 transition hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800"
+                >
+                  {logoutSubmittingScope !== null ? '取消请求' : '取消'}
+                </button>
+              </div>
             </div>
           </div>,
           document.body

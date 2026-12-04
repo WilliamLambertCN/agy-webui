@@ -1017,40 +1017,61 @@ export function useAgyWebUI() {
     setAuthenticated(true);
   }, []);
 
-  const logout = useCallback(async () => {
-    openRequestIdRef.current += 1;
-    sessionsReqIdRef.current += 1;
-    gitStatusReqIdRef.current += 1;
-    setSessionsLoading(false);
-    invalidateOlderMessagesLoad();
-    let logoutError: string | null = null;
-    try {
-      await api.logout();
-    } catch (err) {
-      logoutError = err instanceof Error ? err.message : '服务端退出撤销失败，已清理本机登录状态';
-    }
-    setAuthenticated(false);
-    setActiveSessionSync(null);
-    setStatus(null);
-    setUsage(null);
-    writeStoredUsage(null);
-    setDraftConfigOptions([]);
-    setDraftModes(null);
-    statusDefaultsRef.current = { configOptions: [], modes: null };
-    draftOverridesRef.current = {};
-    setSessions([]);
-    setGlobalPermissions([]);
-    setGlobalElicitations([]);
-    setGitStatus(null);
-    setInfoModalTab(null);
-    prevRunningRef.current = false;
-    versionTrackerRef.current.reset();
-    pendingPromptAttemptRef.current = null;
-    writeSessionIdToHash(null);
-    if (logoutError) {
-      showError(logoutError);
-    }
-  }, [invalidateOlderMessagesLoad, setActiveSessionSync, showError]);
+  const logout = useCallback(
+    async (
+      scope: 'current' | 'all' = 'current',
+      signal?: AbortSignal
+    ): Promise<{ ok: boolean; aborted?: boolean; error?: string }> => {
+      let postLogoutWarning: string | null = null;
+      try {
+        await api.logout(scope, 10_000, signal);
+      } catch (err) {
+        if (signal?.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+          return { ok: false, aborted: true };
+        }
+        if (err instanceof ApiError && err.status === 401) {
+          // Server already treats this session as invalid; proceed to clear local state cleanly
+        } else if (err instanceof ApiError && err.status === 500 && err.persisted === false) {
+          // Server revoked in-process signing key, closed WS, and cleared cookie; surface epoch persistence warning on LoginScreen
+          postLogoutWarning = err.message;
+        } else {
+          const msg =
+            err instanceof Error && err.message
+              ? err.message
+              : '退出请求失败，未能确认服务端已撤销登录凭证（请检查网络后重试）';
+          return { ok: false, error: msg };
+        }
+      }
+      openRequestIdRef.current += 1;
+      sessionsReqIdRef.current += 1;
+      gitStatusReqIdRef.current += 1;
+      setSessionsLoading(false);
+      invalidateOlderMessagesLoad();
+      setAuthenticated(false);
+      setActiveSessionSync(null);
+      setStatus(null);
+      setUsage(null);
+      writeStoredUsage(null);
+      setDraftConfigOptions([]);
+      setDraftModes(null);
+      statusDefaultsRef.current = { configOptions: [], modes: null };
+      draftOverridesRef.current = {};
+      setSessions([]);
+      setGlobalPermissions([]);
+      setGlobalElicitations([]);
+      setGitStatus(null);
+      setInfoModalTab(null);
+      prevRunningRef.current = false;
+      versionTrackerRef.current.reset();
+      pendingPromptAttemptRef.current = null;
+      writeSessionIdToHash(null);
+      if (postLogoutWarning) {
+        showError(postLogoutWarning);
+      }
+      return { ok: true };
+    },
+    [invalidateOlderMessagesLoad, setActiveSessionSync, showError]
+  );
 
   /**
    * Enters a local draft session without calling ACP `session/new` yet,

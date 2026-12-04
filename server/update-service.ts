@@ -184,6 +184,15 @@ export class UpdateService {
 
   private cachedCheck: { value: UpdateCheckResponse; expiresAt: number } | null = null;
   private inFlightCheck: Promise<UpdateCheckResponse> | null = null;
+  private readonly inFlightReleases = new Map<
+    string,
+    Promise<{
+      version: string;
+      releaseUrl: string;
+      publishedAt: string | null;
+      releaseNotes: string | null;
+    }>
+  >();
   private updateInFlight = false;
   private cliMaintenanceActive = false;
   private unrecoveredSwapError: string | null = null;
@@ -452,14 +461,30 @@ export class UpdateService {
       };
     }
 
+    // Validate remote name before starting parallel network I/O
+    let remoteName: string | null = null;
     if (fetchRemote) {
-      const remoteName = upstream.split('/')[0] || 'origin';
+      remoteName = upstream.split('/')[0] || 'origin';
       if (!/^[a-zA-Z0-9._-]+$/.test(remoteName) || remoteName.startsWith('-')) {
         return {
           ...baseInfo,
           error: `远端名称格式无效（${remoteName}），已阻止拉取远端元数据`,
         };
       }
+    }
+
+    // Start WebUI GitHub Release notes fetch in parallel with `git fetch` (and CLI release check)
+    // so independent network RTTs overlap instead of serializing. Always attach `.catch(() => null)`
+    // immediately so early returns on git errors can never produce an unhandled rejection.
+    const webuiReleasePromise = includeReleaseNotes
+      ? this.fetchLatestGitHubRelease(
+          WEBUI_GITHUB_OWNER,
+          WEBUI_GITHUB_REPO,
+          WEBUI_GITHUB_RELEASES_URL
+        ).catch(() => null)
+      : null;
+
+    if (fetchRemote && remoteName) {
       try {
         await this.runCommand('git', ['fetch', '--quiet', '--', remoteName], {
           cwd: projectRoot,
@@ -595,63 +620,59 @@ export class UpdateService {
       };
     }
 
-    try {
-      const pkgRes = await this.runCommand('git', ['show', `${upstream}:package.json`], {
+    const [pkgRes, logRes] = await Promise.all([
+      this.runCommand('git', ['show', `${upstream}:package.json`], {
         cwd: projectRoot,
         env: gitEnv,
         timeoutMs: 8_000,
-      });
-      const parsed = JSON.parse(pkgRes.stdout) as { version?: unknown };
-      if (typeof parsed.version === 'string' && parsed.version.trim()) {
-        baseInfo.latestVersion = parsed.version.trim();
-      }
-    } catch {
-      // Optional metadata; commit counts still work
-    }
+      }).catch(() => null),
+      compareBaseRef && baseInfo.behindCount > 0
+        ? this.runCommand(
+            'git',
+            ['log', '--format=%h\t%s', `${compareBaseRef}..${upstream}`, '-n', '10'],
+            { cwd: projectRoot, env: gitEnv, timeoutMs: 8_000 }
+          ).catch(() => null)
+        : Promise.resolve(null),
+    ]);
 
-    if (compareBaseRef && baseInfo.behindCount > 0) {
+    if (pkgRes) {
       try {
-        const logRes = await this.runCommand(
-          'git',
-          ['log', '--format=%h\t%s', `${compareBaseRef}..${upstream}`, '-n', '10'],
-          { cwd: projectRoot, env: gitEnv, timeoutMs: 8_000 }
-        );
-        const commits: UpdateCommitItem[] = [];
-        for (const line of logRes.stdout.split(/\r?\n/)) {
-          const tabIdx = line.indexOf('\t');
-          if (tabIdx <= 0) continue;
-          commits.push({
-            hash: line.slice(0, tabIdx).trim(),
-            subject: line.slice(tabIdx + 1).trim(),
-          });
+        const parsed = JSON.parse(pkgRes.stdout) as { version?: unknown };
+        if (typeof parsed.version === 'string' && parsed.version.trim()) {
+          baseInfo.latestVersion = parsed.version.trim();
         }
-        baseInfo.commits = commits;
       } catch {
-        // Non-fatal
+        // Optional metadata; commit counts still work
       }
     }
 
-    if (includeReleaseNotes) {
-      // Best-effort fetch of latest GitHub Release notes for AGY WebUI (silent when no releases exist yet)
-      try {
-        const release = await this.fetchLatestGitHubRelease(
-          WEBUI_GITHUB_OWNER,
-          WEBUI_GITHUB_REPO,
-          WEBUI_GITHUB_RELEASES_URL
-        );
+    if (logRes) {
+      const commits: UpdateCommitItem[] = [];
+      for (const line of logRes.stdout.split(/\r?\n/)) {
+        const tabIdx = line.indexOf('\t');
+        if (tabIdx <= 0) continue;
+        commits.push({
+          hash: line.slice(0, tabIdx).trim(),
+          subject: line.slice(tabIdx + 1).trim(),
+        });
+      }
+      baseInfo.commits = commits;
+    }
+
+    if (webuiReleasePromise) {
+      const release = await webuiReleasePromise;
+      if (release) {
         baseInfo.releaseVersion = release.version;
         baseInfo.publishedAt = release.publishedAt;
         baseInfo.releaseNotes = release.releaseNotes;
         baseInfo.releaseUrl = release.releaseUrl;
-      } catch {
-        // Optional metadata (e.g. 404 before first release or offline); Git status remains authoritative
       }
     }
 
     return baseInfo;
   }
 
-  private async fetchLatestGitHubRelease(
+  private fetchLatestGitHubRelease(
     owner: string,
     repo: string,
     fallbackReleasesUrl: string
@@ -661,60 +682,77 @@ export class UpdateService {
     publishedAt: string | null;
     releaseNotes: string | null;
   }> {
-    const apiUrl = `https://api.github.com/repos/${owner}/${repo}/releases/latest`;
-    const apiRes = await this.fetchRemote(
-      apiUrl,
-      {
-        Accept: 'application/vnd.github+json',
-        'X-GitHub-Api-Version': '2022-11-28',
-      },
-      12_000
-    );
-
-    if (apiRes.status === 200) {
-      const parsed = JSON.parse(apiRes.body) as {
-        tag_name?: unknown;
-        html_url?: unknown;
-        published_at?: unknown;
-        body?: unknown;
-      };
-      const version = normalizeSemverTag(typeof parsed.tag_name === 'string' ? parsed.tag_name : null);
-      if (!version) {
-        throw new Error('无法解析远端 Release 版本号');
-      }
-      const htmlUrl =
-        typeof parsed.html_url === 'string' && /^https:\/\/github\.com\//i.test(parsed.html_url)
-          ? parsed.html_url
-          : fallbackReleasesUrl;
-      const publishedAt =
-        typeof parsed.published_at === 'string' && parsed.published_at.trim() ? parsed.published_at.trim() : null;
-      const releaseNotes =
-        typeof parsed.body === 'string' && parsed.body.trim() ? clampReleaseNotes(parsed.body) : null;
-      return { version, releaseUrl: htmlUrl, publishedAt, releaseNotes };
+    // Single-flight deduplication per owner/repo so retries after an early `git fetch` failure
+    // reuse any still-pending Release request instead of stacking duplicate outbound fetches (R27-01).
+    const key = `${owner}/${repo}`;
+    const existing = this.inFlightReleases.get(key);
+    if (existing) {
+      return existing;
     }
 
-    // Fallback to GitHub web latest JSON endpoint when REST API hits per-IP rate limit (403/429)
-    if (apiRes.status === 403 || apiRes.status === 429) {
-      const webUrl = `https://github.com/${owner}/${repo}/releases/latest`;
-      const webRes = await this.fetchRemote(webUrl, { Accept: 'application/json' }, 12_000);
-      if (webRes.status === 200) {
-        const parsed = JSON.parse(webRes.body) as { tag_name?: unknown };
-        const rawTag = typeof parsed.tag_name === 'string' ? parsed.tag_name.trim() : '';
-        const version = normalizeSemverTag(rawTag);
+    const task = (async () => {
+      const apiUrl = `https://api.github.com/repos/${owner}/${repo}/releases/latest`;
+      const apiRes = await this.fetchRemote(
+        apiUrl,
+        {
+          Accept: 'application/vnd.github+json',
+          'X-GitHub-Api-Version': '2022-11-28',
+        },
+        12_000
+      );
+
+      if (apiRes.status === 200) {
+        const parsed = JSON.parse(apiRes.body) as {
+          tag_name?: unknown;
+          html_url?: unknown;
+          published_at?: unknown;
+          body?: unknown;
+        };
+        const version = normalizeSemverTag(typeof parsed.tag_name === 'string' ? parsed.tag_name : null);
         if (!version) {
           throw new Error('无法解析远端 Release 版本号');
         }
-        return {
-          version,
-          releaseUrl: `https://github.com/${owner}/${repo}/releases/tag/${encodeURIComponent(rawTag)}`,
-          publishedAt: null,
-          releaseNotes: null,
-        };
+        const htmlUrl =
+          typeof parsed.html_url === 'string' && /^https:\/\/github\.com\//i.test(parsed.html_url)
+            ? parsed.html_url
+            : fallbackReleasesUrl;
+        const publishedAt =
+          typeof parsed.published_at === 'string' && parsed.published_at.trim() ? parsed.published_at.trim() : null;
+        const releaseNotes =
+          typeof parsed.body === 'string' && parsed.body.trim() ? clampReleaseNotes(parsed.body) : null;
+        return { version, releaseUrl: htmlUrl, publishedAt, releaseNotes };
       }
-      throw new Error(`GitHub Releases 响应异常 (HTTP ${webRes.status})`);
-    }
 
-    throw new Error(`GitHub Releases API 响应异常 (HTTP ${apiRes.status})`);
+      // Fallback to GitHub web latest JSON endpoint when REST API hits per-IP rate limit (403/429)
+      if (apiRes.status === 403 || apiRes.status === 429) {
+        const webUrl = `https://github.com/${owner}/${repo}/releases/latest`;
+        const webRes = await this.fetchRemote(webUrl, { Accept: 'application/json' }, 12_000);
+        if (webRes.status === 200) {
+          const parsed = JSON.parse(webRes.body) as { tag_name?: unknown };
+          const rawTag = typeof parsed.tag_name === 'string' ? parsed.tag_name.trim() : '';
+          const version = normalizeSemverTag(rawTag);
+          if (!version) {
+            throw new Error('无法解析远端 Release 版本号');
+          }
+          return {
+            version,
+            releaseUrl: `https://github.com/${owner}/${repo}/releases/tag/${encodeURIComponent(rawTag)}`,
+            publishedAt: null,
+            releaseNotes: null,
+          };
+        }
+        throw new Error(`GitHub Releases 响应异常 (HTTP ${webRes.status})`);
+      }
+
+      throw new Error(`GitHub Releases API 响应异常 (HTTP ${apiRes.status})`);
+    })().finally(() => {
+      if (this.inFlightReleases.get(key) === task) {
+        this.inFlightReleases.delete(key);
+      }
+    });
+
+    this.inFlightReleases.set(key, task);
+    return task;
   }
 
   private async inspectCliReleaseState(): Promise<CliUpdateCheckInfo> {

@@ -2827,7 +2827,7 @@ test('R08-02 & R08-03: Trust revocation isolates background streams/ACP requests
     const postRecoveryCookie = auth2AfterSecondRestart.createSessionCookieValue();
     assert.equal(auth2AfterSecondRestart.verifySessionCookieValue(postRecoveryCookie), true);
 
-    // R08-03b: Unwritable epochFile (directory path) returns persisted: false, rotates in-process key, and /api/auth/logout returns 500
+    // R08-03b: Unwritable epochFile (directory path) returns persisted: false, rotates in-process key, and /api/auth/logout (scope:'all') returns 500
     const badEpochDir = path.join(tmpDir, 'epoch-is-a-dir');
     await fs.mkdir(badEpochDir, { recursive: true });
     const auth3 = new AuthService(token, 'loopback', { epochFile: badEpochDir });
@@ -2857,7 +2857,8 @@ test('R08-02 & R08-03: Trust revocation isolates background streams/ACP requests
       const { port } = srv.address() as { port: number };
       const res = await fetch(`http://127.0.0.1:${port}/api/auth/logout`, {
         method: 'POST',
-        headers: { Cookie: `agy_webui_session=${cookie3}` },
+        headers: { 'Content-Type': 'application/json', Cookie: `agy_webui_session=${cookie3}` },
+        body: JSON.stringify({ scope: 'all' }),
       });
       assert.equal(res.status, 500);
       const body = (await res.json()) as { ok?: boolean; persisted?: boolean; error?: string };

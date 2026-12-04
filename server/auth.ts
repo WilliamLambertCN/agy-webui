@@ -11,6 +11,8 @@ const LOGIN_WINDOW_MS = 10 * 60 * 1000;
 const MAX_LOGIN_ATTEMPTS = 15;
 const DEFAULT_GLOBAL_AUTH_WINDOW_MS = 60 * 1000;
 const DEFAULT_MAX_GLOBAL_AUTH_FAILURES = 60;
+const MAX_ACTIVE_SESSIONS = 256;
+const SESSION_ID_RE = /^[A-Za-z0-9_-]{16,64}$/;
 
 export type TrustProxyMode = 'off' | 'loopback' | 'cloudflare';
 
@@ -19,11 +21,16 @@ export interface AuthServiceOptions {
   globalWindowMs?: number;
   /** Optional path to persist monotonic sessionEpoch so revoked cookies stay invalid across restarts. */
   epochFile?: string;
+  /** Optional cap on concurrent active cookie sessions (default 256). */
+  maxActiveSessions?: number;
+  /** Optional callback invoked whenever one session (`sid`) or all sessions (`undefined`) are invalidated. */
+  onSessionInvalidated?: (sessionId?: string) => void;
 }
 
 export interface AuthRequestResult {
   authenticated: boolean;
   method?: 'bearer' | 'cookie';
+  sessionId?: string;
   rateLimited?: boolean;
   retryAfterSec?: number;
 }
@@ -47,8 +54,11 @@ export class AuthService {
   private readonly trustProxy: TrustProxyMode;
   private readonly globalMaxFailures: number;
   private readonly globalWindowMs: number;
+  private readonly maxActiveSessions: number;
   private readonly epochFile?: string;
+  private sessionInvalidationListener: ((sessionId?: string) => void) | null = null;
   private readonly loginAttempts = new Map<string, RateRecord>();
+  private readonly activeSessions = new Map<string, number>();
   private globalAuthFailures: RateRecord = { count: 0, resetAt: 0 };
   private sessionEpoch = 1;
 
@@ -59,6 +69,13 @@ export class AuthService {
     this.signingKey = crypto.randomBytes(32);
     this.trustProxy = trustProxy;
     this.epochFile = options.epochFile?.trim() || undefined;
+    this.sessionInvalidationListener = options.onSessionInvalidated ?? null;
+    this.maxActiveSessions =
+      typeof options.maxActiveSessions === 'number' &&
+      Number.isFinite(options.maxActiveSessions) &&
+      options.maxActiveSessions >= 1
+        ? Math.floor(options.maxActiveSessions)
+        : MAX_ACTIVE_SESSIONS;
     this.globalMaxFailures =
       typeof options.globalMaxFailures === 'number' && Number.isFinite(options.globalMaxFailures) && options.globalMaxFailures >= 15
         ? Math.floor(options.globalMaxFailures)
@@ -94,49 +111,116 @@ export class AuthService {
     return crypto.timingSafeEqual(this.tokenDigest, candidateDigest);
   }
 
+  setSessionInvalidationListener(listener: ((sessionId?: string) => void) | null): void {
+    this.sessionInvalidationListener = listener;
+  }
+
+  private notifySessionInvalidated(sessionId?: string): void {
+    try {
+      this.sessionInvalidationListener?.(sessionId);
+    } catch {
+      // Never let socket cleanup failures break auth state transitions
+    }
+  }
+
+  isSessionActive(sessionId: string | undefined, nowMs: number = Date.now()): boolean {
+    if (!sessionId) return false;
+    const expiresAtSec = this.activeSessions.get(sessionId);
+    if (expiresAtSec === undefined) return false;
+    const nowSec = Math.floor(nowMs / 1000);
+    if (nowSec > expiresAtSec) {
+      this.activeSessions.delete(sessionId);
+      this.notifySessionInvalidated(sessionId);
+      return false;
+    }
+    return true;
+  }
+
+  revokeSession(sessionId: string | undefined): boolean {
+    if (!sessionId) return false;
+    const removed = this.activeSessions.delete(sessionId);
+    this.notifySessionInvalidated(sessionId);
+    return removed;
+  }
+
   revokeAllSessions(): { persisted: boolean; error?: string } {
     this.sessionEpoch += 1;
-    if (!this.epochFile) {
-      return { persisted: true };
+    this.activeSessions.clear();
+    let result: { persisted: boolean; error?: string } = { persisted: true };
+    if (this.epochFile) {
+      const writeRes = writePersistedSessionEpoch(this.epochFile, this.sessionEpoch);
+      if (!writeRes.ok) {
+        // Rotate in-process signing material immediately as defense-in-depth and surface persistence error (R08-03)
+        this.signingKey = crypto.randomBytes(32);
+        console.error(`[auth] Failed to persist session epoch (${this.epochFile}): ${writeRes.error}`);
+        result = { persisted: false, error: writeRes.error };
+      }
     }
-    const writeRes = writePersistedSessionEpoch(this.epochFile, this.sessionEpoch);
-    if (!writeRes.ok) {
-      // Rotate in-process signing material immediately as defense-in-depth and surface persistence error (R08-03)
-      this.signingKey = crypto.randomBytes(32);
-      console.error(`[auth] Failed to persist session epoch (${this.epochFile}): ${writeRes.error}`);
-      return { persisted: false, error: writeRes.error };
+    this.notifySessionInvalidated(undefined);
+    return result;
+  }
+
+  private pruneActiveSessions(nowSec: number): void {
+    const invalidated: string[] = [];
+    for (const [sid, expiresAtSec] of this.activeSessions.entries()) {
+      if (expiresAtSec < nowSec) {
+        this.activeSessions.delete(sid);
+        invalidated.push(sid);
+      }
     }
-    return { persisted: true };
+    while (this.activeSessions.size >= this.maxActiveSessions) {
+      const oldestSid = this.activeSessions.keys().next().value;
+      if (oldestSid === undefined) break;
+      this.activeSessions.delete(oldestSid);
+      invalidated.push(oldestSid);
+    }
+    for (const sid of invalidated) {
+      this.notifySessionInvalidated(sid);
+    }
   }
 
   createSessionCookieValue(nowMs: number = Date.now()): string {
     const iat = Math.floor(nowMs / 1000);
-    const payload = `v2.${this.sessionEpoch}.${iat}`;
+    this.pruneActiveSessions(iat);
+    const sid = crypto.randomBytes(16).toString('base64url');
+    this.activeSessions.set(sid, iat + SESSION_MAX_AGE_SEC);
+    const payload = `v3.${this.sessionEpoch}.${iat}.${sid}`;
     const sig = crypto.createHmac('sha256', this.signingKey).update(payload).digest('base64url');
     return `${payload}.${sig}`;
   }
 
-  verifySessionCookieValue(value: string | undefined, nowMs: number = Date.now()): boolean {
-    if (!value) return false;
+  private verifySessionCookieDetails(
+    value: string | undefined,
+    nowMs: number = Date.now()
+  ): { valid: boolean; sessionId?: string } {
+    if (!value) return { valid: false };
     const parts = value.split('.');
-    if (parts.length !== 4 || parts[0] !== 'v2') return false;
+    if (parts.length !== 5 || parts[0] !== 'v3') return { valid: false };
     const epoch = Number(parts[1]);
     const iat = Number(parts[2]);
-    if (!Number.isInteger(epoch) || epoch !== this.sessionEpoch) return false;
-    if (!Number.isFinite(iat)) return false;
+    const sid = parts[3];
+    if (!Number.isInteger(epoch) || epoch !== this.sessionEpoch) return { valid: false };
+    if (!Number.isFinite(iat)) return { valid: false };
+    if (!SESSION_ID_RE.test(sid)) return { valid: false };
     const nowSec = Math.floor(nowMs / 1000);
-    if (nowSec - iat > SESSION_MAX_AGE_SEC || iat > nowSec + 300) return false;
+    if (nowSec - iat > SESSION_MAX_AGE_SEC || iat > nowSec + 300) return { valid: false };
 
-    const payload = `${parts[0]}.${parts[1]}.${parts[2]}`;
+    const payload = `${parts[0]}.${parts[1]}.${parts[2]}.${sid}`;
     const expectedSig = crypto.createHmac('sha256', this.signingKey).update(payload).digest();
     let actualSig: Buffer;
     try {
-      actualSig = Buffer.from(parts[3], 'base64url');
+      actualSig = Buffer.from(parts[4], 'base64url');
     } catch {
-      return false;
+      return { valid: false };
     }
-    if (actualSig.length !== expectedSig.length) return false;
-    return crypto.timingSafeEqual(expectedSig, actualSig);
+    if (actualSig.length !== expectedSig.length) return { valid: false };
+    if (!crypto.timingSafeEqual(expectedSig, actualSig)) return { valid: false };
+    if (!this.activeSessions.has(sid)) return { valid: false };
+    return { valid: true, sessionId: sid };
+  }
+
+  verifySessionCookieValue(value: string | undefined, nowMs: number = Date.now()): boolean {
+    return this.verifySessionCookieDetails(value, nowMs).valid;
   }
 
   authenticateRequest(req: IncomingMessage, nowMs: number = Date.now()): AuthRequestResult {
@@ -171,8 +255,9 @@ export class AuthService {
     }
 
     const cookies = parseCookies(req.headers.cookie);
-    if (this.verifySessionCookieValue(cookies[COOKIE_NAME], nowMs)) {
-      return { authenticated: true, method: 'cookie' };
+    const cookieCheck = this.verifySessionCookieDetails(cookies[COOKIE_NAME], nowMs);
+    if (cookieCheck.valid) {
+      return { authenticated: true, method: 'cookie', sessionId: cookieCheck.sessionId };
     }
     return { authenticated: false };
   }

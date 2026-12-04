@@ -9,6 +9,7 @@ import test from 'node:test';
 import zlib from 'node:zlib';
 import express from 'express';
 import { WebSocket, WebSocketServer } from 'ws';
+import { api, ApiError } from '../client/lib/api.js';
 import { resolveNextChatPinnedState } from '../client/lib/chatScroll.js';
 import { buildElicitationContent } from '../client/lib/elicitation.js';
 import { formatToolCardTitle, parseFileLinkHref, toDisplayRelativePath } from '../client/lib/fileLinks.js';
@@ -45,7 +46,7 @@ import {
   type CliPermissionRules,
 } from '../server/permission-policy.js';
 import { createApiRouter, sanitizeSettingsForDisplay } from '../server/routes.js';
-import type { SessionManager } from '../server/session-manager.js';
+import { SessionManager } from '../server/session-manager.js';
 import {
   hashPromptText,
   TURN_METRICS_FILE_NAME,
@@ -58,7 +59,7 @@ import {
   WorkspaceError,
   WorkspaceService,
 } from '../server/workspace-service.js';
-import { parseClientWsMessage, validateWsOrigin } from '../server/ws-guard.js';
+import { createWsSessionGuard, parseClientWsMessage, validateWsOrigin } from '../server/ws-guard.js';
 
 test('normalizeWorkspacePath handles Windows ACP leading-slash paths and case insensitivity', () => {
   const fromSettings = normalizeWorkspacePath('D:\\Workspaces\\Demo\\agy-webui', 'win32');
@@ -84,14 +85,23 @@ test('AuthService verifies token, signs/validates/revokes session cookies, and r
 
   const now = 1_700_000_000_000;
   const cookie = auth.createSessionCookieValue(now);
+  const otherDeviceCookie = auth.createSessionCookieValue(now);
+  assert.notEqual(cookie, otherDeviceCookie, 'Each login must mint a unique per-device session cookie');
   assert.equal(auth.verifySessionCookieValue(cookie, now + 60_000), true);
+  assert.equal(auth.verifySessionCookieValue(otherDeviceCookie, now + 60_000), true);
   assert.equal(auth.verifySessionCookieValue(`${cookie}tampered`, now + 60_000), false);
   // Expired after 31 days
   assert.equal(auth.verifySessionCookieValue(cookie, now + 31 * 86_400_000), false);
 
-  // Server-side epoch revocation invalidates prior cookies immediately (R13)
-  auth.revokeAllSessions();
+  // Per-device session revocation invalidates ONLY the target sid while keeping other devices active
+  const deviceSid = cookie.split('.')[3];
+  assert.equal(auth.revokeSession(deviceSid), true);
   assert.equal(auth.verifySessionCookieValue(cookie, now + 60_000), false);
+  assert.equal(auth.verifySessionCookieValue(otherDeviceCookie, now + 60_000), true);
+
+  // Server-side epoch revocation invalidates ALL remaining cookies immediately (R13)
+  auth.revokeAllSessions();
+  assert.equal(auth.verifySessionCookieValue(otherDeviceCookie, now + 60_000), false);
   const freshCookie = auth.createSessionCookieValue(now + 60_000);
   assert.equal(auth.verifySessionCookieValue(freshCookie, now + 120_000), true);
 
@@ -631,9 +641,10 @@ test('R2-01: permission-policy closes symlink, delete/move/apply_patch, ctx.titl
   }
 });
 
-test('R2-03: POST /api/auth/logout revokes session cookies and disconnects active WebSockets', async () => {
+test('R2-03: POST /api/auth/logout supports isolated per-device revocation (default/current) and global revocation (all)', async () => {
   const auth = new AuthService('strong-test-token-9876543210');
-  let disconnectedCount = 0;
+  const disconnectedSessionIds: string[] = [];
+  let disconnectedAllCount = 0;
   const app = express();
   app.use(express.json());
   app.use(
@@ -645,8 +656,11 @@ test('R2-03: POST /api/auth/logout revokes session cookies and disconnects activ
       cli: { getVersion: async () => '1.0', getDefaultSessionOptions: () => ({ configOptions: [], modes: { currentModeId: 'default', availableModes: [] } }) } as never,
       workspaces: { listTrusted: () => [] } as never,
       sessions: { getLearnedDefaults: () => ({ configOptions: null, modes: null }) } as never,
+      disconnectSessionSockets: (sid: string) => {
+        disconnectedSessionIds.push(sid);
+      },
       disconnectAllSockets: () => {
-        disconnectedCount += 1;
+        disconnectedAllCount += 1;
       },
     })
   );
@@ -662,32 +676,61 @@ test('R2-03: POST /api/auth/logout revokes session cookies and disconnects activ
     const unauth = await fetch(`${base}/api/status`);
     assert.equal(unauth.status, 401);
 
-    // Login issues session cookie
-    const loginRes = await fetch(`${base}/api/auth/login`, {
+    const loginDevice = async () => {
+      const loginRes = await fetch(`${base}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token: 'strong-test-token-9876543210' }),
+      });
+      assert.equal(loginRes.status, 200);
+      const setCookie = loginRes.headers.get('set-cookie') || '';
+      const cookiePair = setCookie.split(';')[0];
+      assert.ok(cookiePair.startsWith('agy_webui_session='));
+      const rawVal = cookiePair.slice('agy_webui_session='.length);
+      return { cookiePair, sid: rawVal.split('.')[3] };
+    };
+
+    const devA = await loginDevice();
+    const devB = await loginDevice();
+    assert.notEqual(devA.sid, devB.sid);
+
+    // Both devices authenticate cleanly
+    assert.equal((await fetch(`${base}/api/status`, { headers: { Cookie: devA.cookiePair } })).status, 200);
+    assert.equal((await fetch(`${base}/api/status`, { headers: { Cookie: devB.cookiePair } })).status, 200);
+
+    // Invalid scope fails closed with 400 without revoking either device
+    const badScopeRes = await fetch(`${base}/api/auth/logout`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ token: 'strong-test-token-9876543210' }),
+      headers: { 'Content-Type': 'application/json', Cookie: devA.cookiePair },
+      body: JSON.stringify({ scope: 'everywhere' }),
     });
-    assert.equal(loginRes.status, 200);
-    const setCookie = loginRes.headers.get('set-cookie') || '';
-    const cookiePair = setCookie.split(';')[0];
-    assert.ok(cookiePair.startsWith('agy_webui_session='));
+    assert.equal(badScopeRes.status, 400);
+    assert.equal((await fetch(`${base}/api/status`, { headers: { Cookie: devA.cookiePair } })).status, 200);
 
-    // Authenticated request succeeds
-    const okRes = await fetch(`${base}/api/status`, { headers: { Cookie: cookiePair } });
-    assert.equal(okRes.status, 200);
-
-    // Logout revokes epoch AND invokes disconnectAllSockets
-    const logoutRes = await fetch(`${base}/api/auth/logout`, {
+    // Default / scope:'current' logout on Device A revokes ONLY Device A's cookie & WS, leaving Device B alive!
+    const logoutARes = await fetch(`${base}/api/auth/logout`, {
       method: 'POST',
-      headers: { Cookie: cookiePair },
+      headers: { 'Content-Type': 'application/json', Cookie: devA.cookiePair },
+      body: JSON.stringify({ scope: 'current' }),
     });
-    assert.equal(logoutRes.status, 200);
-    assert.equal(disconnectedCount, 1);
+    assert.equal(logoutARes.status, 200);
+    assert.deepEqual(disconnectedSessionIds, [devA.sid]);
+    assert.equal(disconnectedAllCount, 0);
+    assert.equal((await fetch(`${base}/api/status`, { headers: { Cookie: devA.cookiePair } })).status, 401);
+    assert.equal((await fetch(`${base}/api/status`, { headers: { Cookie: devB.cookiePair } })).status, 200);
 
-    // Old cookie is immediately rejected
-    const afterLogout = await fetch(`${base}/api/status`, { headers: { Cookie: cookiePair } });
-    assert.equal(afterLogout.status, 401);
+    // Global logout (scope:'all') from Device C revokes BOTH Device B and Device C and disconnects all WS
+    const devC = await loginDevice();
+    assert.equal((await fetch(`${base}/api/status`, { headers: { Cookie: devC.cookiePair } })).status, 200);
+    const logoutAllRes = await fetch(`${base}/api/auth/logout`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: devC.cookiePair },
+      body: JSON.stringify({ scope: 'all' }),
+    });
+    assert.equal(logoutAllRes.status, 200);
+    assert.equal(disconnectedAllCount, 1);
+    assert.equal((await fetch(`${base}/api/status`, { headers: { Cookie: devB.cookiePair } })).status, 401);
+    assert.equal((await fetch(`${base}/api/status`, { headers: { Cookie: devC.cookiePair } })).status, 401);
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
@@ -1960,4 +2003,189 @@ test('ChatArea scroll pinning never unpins on programmatic scroll + rapid stream
     }),
     true
   );
+});
+
+test('R26-01: evicted and expired cookie sessions immediately close existing WebSockets and block inbound/outbound traffic', async () => {
+  const { EventEmitter } = await import('node:events');
+  const token = 'r2601-strong-secret-token-12345';
+  let fakeNowMs = 1_700_000_000_000;
+  const origDateNow = Date.now;
+  Date.now = () => fakeNowMs;
+
+  const auth = new AuthService(token, 'loopback', { maxActiveSessions: 2 });
+  const server = http.createServer((_req, res) => {
+    res.statusCode = 404;
+    res.end();
+  });
+  const wss = new WebSocketServer({ noServer: true });
+  const wsGuard = createWsSessionGuard(auth, wss);
+  const acpEmitter = Object.assign(new EventEmitter(), {
+    getStatus: () => ({ connected: true, serverName: 'ACP', version: '1.5.24', stderrTail: [] }),
+  });
+  const sessions = new SessionManager(
+    acpEmitter as unknown as AcpClient,
+    { listTrusted: () => [], isTrusted: () => true } as unknown as WorkspaceService,
+    {
+      isSocketAuthorized: (ws) => wsGuard.isSocketAuthorized(ws),
+    }
+  );
+
+  let handledInboundPings = 0;
+  server.on('upgrade', (req, socket, head) => {
+    const res = auth.authenticateRequest(req);
+    if (!res.authenticated) {
+      socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      wsGuard.attachSocket(ws, res.sessionId);
+      wss.emit('connection', ws, req);
+    });
+  });
+
+  wss.on('connection', (ws) => {
+    if (!wsGuard.ensureSocketAuthorized(ws)) return;
+    sessions.registerSocket(ws);
+    ws.on('message', (raw) => {
+      if (!wsGuard.ensureSocketAuthorized(ws)) return;
+      const parsed = parseClientWsMessage(raw.toString('utf8'));
+      if (parsed.ok && parsed.msg.type === 'ping') {
+        handledInboundPings += 1;
+        ws.send(JSON.stringify({ type: 'pong' }));
+      }
+    });
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+  const { port } = server.address() as { port: number };
+  const openWs = (cookieVal: string) =>
+    new Promise<{ ws: WebSocket; closed: Promise<{ code: number; reason: string }>; messages: string[] }>((resolve, reject) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`, {
+        headers: { Cookie: `agy_webui_session=${cookieVal}` },
+      });
+      const messages: string[] = [];
+      ws.on('message', (d) => messages.push(d.toString('utf8')));
+      const closed = new Promise<{ code: number; reason: string }>((resClose) => {
+        ws.once('close', (code, reason) => resClose({ code, reason: reason.toString('utf8') }));
+      });
+      ws.once('open', () => resolve({ ws, closed, messages }));
+      ws.once('error', reject);
+    });
+
+  try {
+    // 1. Capacity eviction: minting a 3rd session evicts session #1 and immediately closes its active WS with 4001
+    const c1 = auth.createSessionCookieValue(fakeNowMs);
+    const c2 = auth.createSessionCookieValue(fakeNowMs);
+    const dev1 = await openWs(c1);
+    const dev2 = await openWs(c2);
+
+    const c3 = auth.createSessionCookieValue(fakeNowMs);
+    assert.equal(auth.verifySessionCookieValue(c1, fakeNowMs), false);
+    const dev1Closed = await dev1.closed;
+    assert.equal(dev1Closed.code, 4001);
+    assert.equal(dev2.ws.readyState, WebSocket.OPEN);
+
+    // 2. Outbound broadcast enforcement: advance clock past 30-day TTL WITHOUT triggering a new login/prune.
+    //    Dev2 must receive ZERO broadcast frames and be closed with 4001 immediately!
+    const dev3 = await openWs(c3);
+    fakeNowMs += 31 * 86_400_000;
+    sessions.broadcastGlobal({ type: 'acp_status', connected: true, version: '1.5.24' });
+    const dev2Closed = await dev2.closed;
+    assert.equal(dev2Closed.code, 4001);
+    assert.equal(dev2.messages.length, 0, 'Expired WS must not receive outbound broadcasts');
+    const dev3Closed = await dev3.closed;
+    assert.equal(dev3Closed.code, 4001);
+    assert.equal(dev3.messages.length, 0);
+
+    // 3. Inbound message enforcement: open a fresh session, advance past TTL, send a ping -> MUST reject & close 4001
+    const c4 = auth.createSessionCookieValue(fakeNowMs);
+    const dev4 = await openWs(c4);
+    dev4.ws.send(JSON.stringify({ type: 'ping' }));
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(handledInboundPings, 1);
+
+    fakeNowMs += 31 * 86_400_000;
+    dev4.ws.send(JSON.stringify({ type: 'ping' }));
+    const dev4Closed = await dev4.closed;
+    assert.equal(dev4Closed.code, 4001);
+    assert.equal(handledInboundPings, 1, 'Expired WS must not execute inbound operations');
+  } finally {
+    Date.now = origDateNow;
+    wsGuard.dispose();
+    for (const client of wss.clients) {
+      try {
+        client.terminate();
+      } catch {
+        // ignore
+      }
+    }
+    await new Promise<void>((resolve) => wss.close(() => resolve()));
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test('R26-02: api.logout enforces timeout, respects external AbortSignal cancellation, and exposes persisted:false on 500', async () => {
+  const g = globalThis as unknown as {
+    window?: unknown;
+    fetch?: typeof fetch;
+  };
+  const origWindow = g.window;
+  const origFetch = g.fetch;
+  g.window = globalThis;
+
+  try {
+    // 1. Hanging server triggers application-level timeout with clear revocation-unconfirmed message
+    g.fetch = ((_url: unknown, init?: RequestInit) =>
+      new Promise<Response>((_resolve, reject) => {
+        const sig = init?.signal;
+        if (sig?.aborted) {
+          reject(new DOMException('Aborted', 'AbortError'));
+          return;
+        }
+        sig?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true });
+      })) as typeof fetch;
+
+    await assert.rejects(
+      () => api.logout('current', 35),
+      /退出请求超时，未能确认服务端已撤销本次会话/
+    );
+    await assert.rejects(
+      () => api.logout('all', 35),
+      /退出所有设备请求超时，未能确认服务端已完成全局撤销/
+    );
+
+    // 2. External AbortSignal (user pressing Escape / Cancel) aborts immediately without waiting for timeout
+    const ac = new AbortController();
+    const startedAt = Date.now();
+    setTimeout(() => ac.abort(), 15);
+    await assert.rejects(
+      () => api.logout('current', 5_000, ac.signal),
+      (err: unknown) => err instanceof DOMException && err.name === 'AbortError'
+    );
+    assert.ok(Date.now() - startedAt < 1_000, 'Caller abort should cancel hanging logout promptly');
+
+    // 3. Server 500 with persisted:false propagates typed ApiError.persisted === false
+    g.fetch = (async () =>
+      new Response(JSON.stringify({ ok: false, persisted: false, error: '已退出当前连接，但持久化失败' }), {
+        status: 500,
+        headers: { 'Content-Type': 'application/json' },
+      })) as typeof fetch;
+
+    await assert.rejects(
+      () => api.logout('all', 1_000),
+      (err: unknown) => err instanceof ApiError && err.status === 500 && err.persisted === false
+    );
+  } finally {
+    if (origWindow === undefined) {
+      delete g.window;
+    } else {
+      g.window = origWindow;
+    }
+    if (origFetch === undefined) {
+      delete g.fetch;
+    } else {
+      g.fetch = origFetch;
+    }
+  }
 });

@@ -192,6 +192,7 @@ export interface SessionManagerOptions {
   brainRoots?: string[];
   bootId?: string;
   onTurnFinished?: (sessionId: string) => void;
+  isSocketAuthorized?: (ws: WebSocket) => boolean;
 }
 
 export const DEFAULT_SESSION_PAGE_LIMIT = 10;
@@ -851,6 +852,7 @@ export class SessionManager {
   private readonly brainRoots: string[];
   private readonly bootId?: string;
   private readonly onTurnFinished?: (sessionId: string) => void;
+  private readonly isSocketAuthorized?: (ws: WebSocket) => boolean;
   private readonly sessions = new Map<string, ManagedSessionState>();
   private readonly loadedInCurrentAcp = new Set<string>();
   private readonly loadingPromises = new Map<string, Promise<ManagedSessionState>>();
@@ -925,6 +927,7 @@ export class SessionManager {
     ];
     this.bootId = options.bootId;
     this.onTurnFinished = options.onTurnFinished;
+    this.isSocketAuthorized = options.isSocketAuthorized;
 
     this.acp.on('notification', (evt: { method: string; params: Record<string, unknown> }) => {
       if (evt.method === 'session/update') {
@@ -3641,6 +3644,25 @@ export class SessionManager {
     return payload;
   }
 
+  private canSendToSocket(ws: WebSocket): boolean {
+    if (ws.readyState !== ws.OPEN) return false;
+    if (this.isSocketAuthorized && !this.isSocketAuthorized(ws)) {
+      this.allSockets.delete(ws);
+      this.socketDesiredSubs.delete(ws);
+      this.socketSubSeq.delete(ws);
+      for (const s of this.sessions.values()) {
+        s.subscribers.delete(ws);
+      }
+      try {
+        ws.close(4001, 'Session revoked');
+      } catch {
+        // ignore close errors
+      }
+      return false;
+    }
+    return true;
+  }
+
   private broadcastSession(state: ManagedSessionState, payload: ServerWsMessage): void {
     if (state.subscribers.size === 0) return;
     if (!this.isCwdCurrentlyTrusted(state.cwd)) {
@@ -3648,8 +3670,8 @@ export class SessionManager {
       return;
     }
     const serialized = JSON.stringify(this.attachBootId(payload));
-    for (const ws of state.subscribers) {
-      if (ws.readyState === ws.OPEN) {
+    for (const ws of Array.from(state.subscribers)) {
+      if (this.canSendToSocket(ws)) {
         ws.send(serialized);
       }
     }
@@ -3657,15 +3679,15 @@ export class SessionManager {
 
   broadcastGlobal(payload: ServerWsMessage): void {
     const serialized = JSON.stringify(this.attachBootId(payload));
-    for (const ws of this.allSockets) {
-      if (ws.readyState === ws.OPEN) {
+    for (const ws of Array.from(this.allSockets)) {
+      if (this.canSendToSocket(ws)) {
         ws.send(serialized);
       }
     }
   }
 
   private sendWs(ws: WebSocket, payload: ServerWsMessage): void {
-    if (ws.readyState === ws.OPEN) {
+    if (this.canSendToSocket(ws)) {
       ws.send(JSON.stringify(this.attachBootId(payload)));
     }
   }

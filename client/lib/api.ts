@@ -20,10 +20,12 @@ import type {
 export class ApiError extends Error {
   readonly status: number;
   readonly logs?: string;
-  constructor(message: string, status: number, logs?: string) {
+  readonly persisted?: boolean;
+  constructor(message: string, status: number, logs?: string, persisted?: boolean) {
     super(message);
     this.status = status;
     this.logs = logs;
+    this.persisted = persisted;
   }
 }
 
@@ -63,7 +65,11 @@ async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
       data && typeof data === 'object' && 'logs' in data && typeof (data as { logs: unknown }).logs === 'string'
         ? (data as { logs: string }).logs
         : undefined;
-    throw new ApiError(msg, res.status, logs);
+    const persisted =
+      data && typeof data === 'object' && 'persisted' in data && typeof (data as { persisted: unknown }).persisted === 'boolean'
+        ? (data as { persisted: boolean }).persisted
+        : undefined;
+    throw new ApiError(msg, res.status, logs, persisted);
   }
   return data as T;
 }
@@ -76,7 +82,46 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ token }),
     }),
-  logout: () => fetchJson<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
+  logout: async (
+    scope: 'current' | 'all' = 'current',
+    timeoutMs = 10_000,
+    signal?: AbortSignal
+  ): Promise<{ ok: boolean; scope?: 'current' | 'all' }> => {
+    const controller = new AbortController();
+    let timedOut = false;
+    const timer = window.setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, timeoutMs);
+    const onExternalAbort = () => controller.abort();
+    if (signal) {
+      if (signal.aborted) {
+        controller.abort();
+      } else {
+        signal.addEventListener('abort', onExternalAbort, { once: true });
+      }
+    }
+    try {
+      return await fetchJson<{ ok: boolean; scope?: 'current' | 'all' }>('/api/auth/logout', {
+        method: 'POST',
+        body: JSON.stringify({ scope }),
+        signal: controller.signal,
+      });
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError' && timedOut) {
+        throw new Error(
+          scope === 'all'
+            ? '退出所有设备请求超时，未能确认服务端已完成全局撤销（请检查网络后重试）'
+            : '退出请求超时，未能确认服务端已撤销本次会话（请检查网络后重试）',
+          { cause: err }
+        );
+      }
+      throw err;
+    } finally {
+      window.clearTimeout(timer);
+      signal?.removeEventListener('abort', onExternalAbort);
+    }
+  },
   getStatus: (signal?: AbortSignal) =>
     fetchJson<SystemStatus>('/api/status', signal ? { signal } : undefined),
   getUsage: (refresh = false) =>

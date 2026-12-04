@@ -22,7 +22,7 @@ import {
   UpdateService,
 } from './update-service.js';
 import { WorkspaceService } from './workspace-service.js';
-import { parseClientWsMessage, validateWsOrigin } from './ws-guard.js';
+import { createWsSessionGuard, parseClientWsMessage, validateWsOrigin } from './ws-guard.js';
 
 if (process.argv.includes('--self-check')) {
   const checkConfig = loadServerConfig();
@@ -80,6 +80,7 @@ const sessions = new SessionManager(acp, workspaces, {
   attachments,
   turnMetrics,
   bootId,
+  isSocketAuthorized: (ws) => wsSessionGuard.isSocketAuthorized(ws),
   onTurnFinished: () => {
     if (updates.isCliMaintenanceActive()) return;
     void cli
@@ -150,15 +151,7 @@ const wss = new WebSocketServer({
   },
 });
 
-function disconnectAllSockets(): void {
-  for (const client of wss.clients) {
-    try {
-      client.close(4001, 'Session revoked');
-    } catch {
-      // ignore close errors
-    }
-  }
-}
+const wsSessionGuard = createWsSessionGuard(auth, wss);
 
 app.use(
   '/api',
@@ -174,7 +167,8 @@ app.use(
     updates,
     bootId,
     webuiVersion,
-    disconnectAllSockets,
+    disconnectSessionSockets: wsSessionGuard.disconnectSessionSockets,
+    disconnectAllSockets: wsSessionGuard.disconnectAllSockets,
   })
 );
 
@@ -275,11 +269,15 @@ server.on('upgrade', (req, socket, head) => {
   }
 
   wss.handleUpgrade(req, socket, head, (ws) => {
+    wsSessionGuard.attachSocket(ws, authResult.sessionId);
     wss.emit('connection', ws, req);
   });
 });
 
 wss.on('connection', (ws: WebSocket, req: http.IncomingMessage) => {
+  if (!wsSessionGuard.ensureSocketAuthorized(ws)) {
+    return;
+  }
   console.log(`[ws] ${new Date().toISOString()} connected ${auth.formatClientLogMeta(req)}`);
   sessions.registerSocket(ws);
 
@@ -307,6 +305,9 @@ wss.on('connection', (ws: WebSocket, req: http.IncomingMessage) => {
   }
 
   ws.on('message', async (raw) => {
+    if (!wsSessionGuard.ensureSocketAuthorized(ws)) {
+      return;
+    }
     const parsed = parseClientWsMessage(raw.toString('utf8'));
     if (!parsed.ok) {
       sendWs(ws, { type: 'error', message: parsed.error });
@@ -387,7 +388,7 @@ wss.on('connection', (ws: WebSocket, req: http.IncomingMessage) => {
 });
 
 function sendWs(ws: WebSocket, payload: ServerWsMessage): void {
-  if (ws.readyState === ws.OPEN) {
+  if (ws.readyState === ws.OPEN && wsSessionGuard.ensureSocketAuthorized(ws)) {
     ws.send(JSON.stringify(payload));
   }
 }
