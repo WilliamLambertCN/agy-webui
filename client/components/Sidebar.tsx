@@ -155,10 +155,7 @@ export function Sidebar({
         <div className="flex items-center justify-between gap-2">
           <button
             type="button"
-            onClick={() => {
-              onOpenInfoModal('updates');
-              onClose();
-            }}
+            onClick={() => onOpenInfoModal('updates')}
             className="group flex min-w-0 items-center gap-2 rounded-lg px-1 py-0.5 text-left transition hover:bg-slate-200/70 active:scale-[0.99] dark:hover:bg-slate-800/80"
             title="点击检查 WebUI 与 CLI 更新"
             aria-label="检查 AGY WebUI 与 CLI 更新"

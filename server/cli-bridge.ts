@@ -290,7 +290,7 @@ export class CliBridge {
           { value: 'low', name: 'Low' },
           { value: 'medium', name: 'Medium' },
           { value: 'high', name: 'High' },
-          { value: 'xhigh', name: 'Extra' },
+          { value: 'xhigh', name: 'Xhigh' },
         ],
       },
     ];

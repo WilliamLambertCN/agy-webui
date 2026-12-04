@@ -27,6 +27,7 @@ export interface ServerConfig {
   extraLogDirs?: string[];
   processPerSession: boolean;
   quotaCacheTtlMs: number;
+  updateCheckCacheTtlMs?: number;
   enableSelfUpdate?: boolean;
   selfUpdateRestartMode?: SelfUpdateRestartMode;
   projectRoot: string;
@@ -257,6 +258,8 @@ export function loadServerConfig(argv: string[] = process.argv.slice(2)): Server
   const processPerSession = process.env.AGY_ACP_PROCESS_PER_SESSION?.trim().toLowerCase() === 'true';
   const ttlSec = Number(process.env.QUOTA_CACHE_TTL_SEC);
   const quotaCacheTtlMs = (Number.isFinite(ttlSec) && ttlSec >= 60 ? ttlSec : 300) * 1000;
+  const updateTtlSec = Number(process.env.UPDATE_CHECK_CACHE_TTL_SEC);
+  const updateCheckCacheTtlMs = (Number.isFinite(updateTtlSec) && updateTtlSec >= 60 ? updateTtlSec : 1800) * 1000;
   const rawEnableSelfUpdate = (process.env.ENABLE_SELF_UPDATE ?? 'false').trim().toLowerCase();
   const enableSelfUpdate = rawEnableSelfUpdate === 'true' || rawEnableSelfUpdate === '1';
   const rawRestartMode = (process.env.SELF_UPDATE_RESTART_MODE ?? 'exit').trim().toLowerCase();
@@ -290,6 +293,7 @@ export function loadServerConfig(argv: string[] = process.argv.slice(2)): Server
     extraLogDirs,
     processPerSession,
     quotaCacheTtlMs,
+    updateCheckCacheTtlMs,
     enableSelfUpdate,
     selfUpdateRestartMode,
     projectRoot,

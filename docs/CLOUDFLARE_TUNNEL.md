@@ -97,6 +97,7 @@ EXTRA_WORKSPACES=
 EXTRA_LOG_DIRS=
 AGY_ACP_PROCESS_PER_SESSION=false
 QUOTA_CACHE_TTL_SEC=300
+UPDATE_CHECK_CACHE_TTL_SEC=1800
 
 # 留空时在 Windows 下会自动检测系统代理；如需显式指定可填 http://127.0.0.1:7890，直连填 direct
 AGY_PROXY=
@@ -265,6 +266,7 @@ sudo systemctl status cloudflared
 | 现象 | 常见原因 | 排查与解决 |
 | --- | --- | --- |
 | 访问域名报 **`502 Bad Gateway`** | 本机 `agy-webui` 未启动，或 Route 的 Service Type 误选了 `HTTPS` | 检查本机 `http://127.0.0.1:3080/api/auth/me` 是否返回 200；确认 Tunnel 路由指向 `HTTP` + `127.0.0.1:3080` |
+| 偶发或持续报 **`HTTP 530`（Cloudflare Error 1033）** | Cloudflare 边缘节点连不上本机 `cloudflared`（隧道进程未运行，或 QUIC/网络波动导致 1~3 秒瞬时重连；不同于 `502`，此时请求尚未到达 `agy-webui`） | 偶发一次直接重发即可（不产生重复消息）；若频繁出现，检查 `Get-Service Cloudflared` 与事件日志，国内宽带建议改用 `--protocol http2` |
 | 能打开登录页，但登录后 **WebSocket 一直断开 / 报 403** | `Origin` 与 `Host` 不匹配或未配置 `ALLOWED_ORIGINS` | 在 `.env` 中设置 `ALLOWED_ORIGINS=https://agy.example.com`（无末尾斜杠）并重启 `agy-webui` |
 | Tunnel 一直 **`Inactive`** 或频繁重连 | 所在网络限制了 QUIC（UDP 7844） | 检查本机事件查看器 `Application → Cloudflared` 日志；若提示 QUIC 超时，可改用 `--protocol http2` 启动隧道 |
 | 睡眠/休眠唤醒后网页加载卡住 | `Cloudflared` 长连接半开或 `agy-webui` 未在运行 | 手动或通过唤醒计划任务执行 `Restart-Service Cloudflared`，并检查 `agy-webui` 进程是否监听 `3080` |

@@ -74,7 +74,7 @@ flowchart LR
 
 - **Workspace Sandboxing**: Automatically loads `trustedWorkspaces` from `~/.gemini/antigravity-cli/settings.json` and enforces workspace boundaries across sessions, Git status/diff, and file previews.
 - **Full Local CLI Interoperability**: Create or resume native sessions seamlessly; continue the exact same conversation in your terminal anytime with `agy -c` / `agy -r <id>` / `/resume`.
-- **Real-Time Streaming & Permission Approvals**: Live collapsible thoughts, Markdown/code blocks, tool calls, and diffs; `ask` rules pop up real-time **Allow / Reject** cards with optional chime & browser notifications.
+- **Real-Time Streaming, Timings & Permission Approvals**: Live collapsible thoughts, Markdown/code blocks, tool calls, and diffs with message timestamps, live/frozen elapsed durations (turns, thoughts, tools, and intermediate replies with wait-time breakdown), and real-time **Allow / Reject** cards for `ask` rules with optional chime & browser notifications.
 - **Slash Commands, File Drawer & Attachments**:
   - `/` autocomplete for native ACP commands (`/plan`, `/compact`, `/goal`, `/boost`, `/swarm`, Skills) and WebUI bridged commands (`/resume`, `/usage`, `/credits`, `/config`, `/permissions`, `/skills`, `/agents`, `/plugin`, `/hooks`, `/changelog`, `/update`, `/help`);
   - `@` workspace file search, plus slide-over preview drawer for `file://` and relative Markdown links (multi-level back/forward history with `Alt+←`/`Alt+→`, relative path copy, scroll/view restoration, and return-link flash highlight);
@@ -154,6 +154,7 @@ Copy [`.env.example`](.env.example) to `.env` and adjust as needed:
 | `EXTRA_LOG_DIRS` | Empty | Comma-separated read-only log directories allowed for `.log`/`.txt` preview only (never exposed as workspaces) |
 | `AGY_ACP_PROCESS_PER_SESSION` | `false` | Passes `--process-per-session` to `agy acp` when `true` |
 | `QUOTA_CACHE_TTL_SEC` | `300` | 5H/7D quota cache TTL in seconds (min `60`; manual or stale turn-end refresh only, zero background polling) |
+| `UPDATE_CHECK_CACHE_TTL_SEC` | `1800` | Update check cache TTL in seconds (default 30 min, min `60`; manual "Re-check" bypasses cache) |
 | `AGY_PROXY` | Auto-detect | Proxy URL for `agy` subprocesses & GitHub release checks (e.g. `http://127.0.0.1:7890`); auto-detects Windows WinINET system proxy when unset; set `direct` to bypass |
 | `ENABLE_SELF_UPDATE` | `false` | Enables one-click WebUI self-update (`POST /api/updates/webui`); requires clean tracked Git tree, fast-forwardable upstream, and no active sessions |
 | `SELF_UPDATE_RESTART_MODE` | `exit` | Post-update restart strategy (`exit` / `spawn`); `exit` exits with code `0` for **unconditional** supervisors (`pm2`, `systemd` `Restart=always`, Docker `--restart=always`, or daemon loop scripts—never `on-failure`); `spawn` launches a detached helper with 15s readiness probing and auto-rollback on boot failure |

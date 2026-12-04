@@ -198,7 +198,14 @@ export type ChatBlock =
       isTurnFinal?: boolean;
       timingSource?: TimingSource;
     }
-  | { id: string; kind: 'thought'; text: string }
+  | {
+      id: string;
+      kind: 'thought';
+      text: string;
+      startedAt?: string;
+      completedAt?: string;
+      durationMs?: number;
+    }
   | {
       id: string;
       kind: 'image';
@@ -371,7 +378,14 @@ export type ServerWsMessage =
 
 export type SessionDeltaPatch =
   | { kind: 'message_append'; message: ChatMessage }
-  | { kind: 'block_text_delta'; messageId: string; blockId: string; blockKind: 'text' | 'thought'; delta: string }
+  | {
+      kind: 'block_text_delta';
+      messageId: string;
+      blockId: string;
+      blockKind: 'text' | 'thought';
+      delta: string;
+      startedAt?: string;
+    }
   | { kind: 'tool_upsert'; messageId: string; tool: ToolCallItem }
   | { kind: 'plan_update'; messageId: string; entries: PlanEntry[] }
   | { kind: 'usage_update'; usage: ContextUsage }
@@ -401,6 +415,9 @@ export type SessionDeltaPatch =
         waitMs?: number;
         isTurnFinal?: boolean;
         timingSource?: TimingSource;
+        startedAt?: string;
+        completedAt?: string;
+        durationMs?: number;
       };
     }
   | { kind: 'metadata_update'; title?: string; configOptions?: AcpConfigOption[]; modes?: AcpModesState; availableCommands?: AcpSlashCommand[] };
@@ -477,6 +494,8 @@ export interface CliUpdateCheckInfo {
 
 export interface UpdateCheckResponse {
   checkedAt: string;
+  fromCache?: boolean;
+  cacheTtlSec?: number;
   busy: boolean;
   updateInFlight: boolean;
   webui: WebuiUpdateCheckInfo;

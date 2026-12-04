@@ -27,6 +27,12 @@ export interface StoredToolMetric {
   durationMs?: number;
 }
 
+export interface StoredThoughtBlockMetric {
+  startedAt: string;
+  completedAt?: string;
+  durationMs?: number;
+}
+
 export interface StoredTurnMetric {
   sessionId: string;
   userTurnIndex: number;
@@ -38,6 +44,7 @@ export interface StoredTurnMetric {
   waitMs: number;
   status: TurnFinishStatus;
   textBlocks: StoredTextBlockMetric[];
+  thoughtBlocks?: StoredThoughtBlockMetric[];
   tools?: StoredToolMetric[];
   updatedAt: number;
 }
@@ -122,6 +129,22 @@ function sanitizeStoredEntry(raw: unknown): StoredTurnMetric | null {
     if (cleaned.length > 0) steeringPrompts = cleaned;
   }
 
+  let thoughtBlocks: StoredThoughtBlockMetric[] | undefined;
+  if (Array.isArray(r.thoughtBlocks) && r.thoughtBlocks.length > 0) {
+    const cleanedThoughts: StoredThoughtBlockMetric[] = [];
+    for (const tb of r.thoughtBlocks) {
+      if (!tb || typeof tb !== 'object') continue;
+      const item = tb as Record<string, unknown>;
+      if (!isValidIso(item.startedAt)) continue;
+      cleanedThoughts.push({
+        startedAt: item.startedAt,
+        ...(isValidIso(item.completedAt) ? { completedAt: item.completedAt } : {}),
+        ...(isValidDuration(item.durationMs) ? { durationMs: item.durationMs } : {}),
+      });
+    }
+    if (cleanedThoughts.length > 0) thoughtBlocks = cleanedThoughts;
+  }
+
   let tools: StoredToolMetric[] | undefined;
   if (Array.isArray(r.tools) && r.tools.length > 0) {
     const cleanedTools: StoredToolMetric[] = [];
@@ -157,6 +180,7 @@ function sanitizeStoredEntry(raw: unknown): StoredTurnMetric | null {
     waitMs: clampedWaitMs,
     status: r.status,
     textBlocks,
+    ...(thoughtBlocks ? { thoughtBlocks } : {}),
     ...(tools ? { tools } : {}),
     updatedAt,
   };

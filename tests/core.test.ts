@@ -9,6 +9,7 @@ import test from 'node:test';
 import zlib from 'node:zlib';
 import express from 'express';
 import { WebSocket, WebSocketServer } from 'ws';
+import { resolveNextChatPinnedState } from '../client/lib/chatScroll.js';
 import { buildElicitationContent } from '../client/lib/elicitation.js';
 import { formatToolCardTitle, parseFileLinkHref, toDisplayRelativePath } from '../client/lib/fileLinks.js';
 import {
@@ -1810,4 +1811,153 @@ test('Message timing formatters and TurnMetricsStore (zero-plaintext, LRU evicti
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('ChatArea scroll pinning never unpins on programmatic scroll + rapid streaming growth, and unpins immediately on user upward scroll', () => {
+  // 1. Primary race bug: pinned user receives queued async scroll event after a +200px chunk commits
+  //    (scrollTop did NOT decrease, dist=200 >= 90) -> must stay pinned!
+  assert.equal(
+    resolveNextChatPinnedState({
+      wasPinned: true,
+      prevScrollTop: 1320,
+      scrollTop: 1320,
+      scrollHeight: 2320,
+      clientHeight: 800,
+      isRunning: true,
+    }),
+    true
+  );
+
+  // Fractional DPI subpixel wobble (<= 1px) while streaming -> still stays pinned
+  assert.equal(
+    resolveNextChatPinnedState({
+      wasPinned: true,
+      prevScrollTop: 1320.6,
+      scrollTop: 1320,
+      scrollHeight: 2400,
+      clientHeight: 800,
+      isRunning: true,
+    }),
+    true
+  );
+
+  // 2. Content shrink / turn end / iOS rubber-band bounce-back decreases scrollTop but dist <= 0 -> stays pinned
+  assert.equal(
+    resolveNextChatPinnedState({
+      wasPinned: true,
+      prevScrollTop: 1200,
+      scrollTop: 1176,
+      scrollHeight: 1976,
+      clientHeight: 800,
+      isRunning: false,
+    }),
+    true
+  );
+  assert.equal(
+    resolveNextChatPinnedState({
+      wasPinned: true,
+      prevScrollTop: 1240,
+      scrollTop: 1200,
+      scrollHeight: 2000,
+      clientHeight: 800,
+      isRunning: true,
+    }),
+    true
+  );
+
+  // 3. Genuine user upward scroll during streaming (even first ~18px smooth wheel frame) -> unpins immediately,
+  //    and continuing to scroll upward while still inside the 32px bottom band MUST stay unpinned (R25-01)
+  assert.equal(
+    resolveNextChatPinnedState({
+      wasPinned: true,
+      prevScrollTop: 1200,
+      scrollTop: 1182,
+      scrollHeight: 2000,
+      clientHeight: 800,
+      isRunning: true,
+    }),
+    false
+  );
+  assert.equal(
+    resolveNextChatPinnedState({
+      wasPinned: false,
+      prevScrollTop: 1182,
+      scrollTop: 1174,
+      scrollHeight: 2000,
+      clientHeight: 800,
+      isRunning: true,
+    }),
+    false
+  );
+  // Stationary duplicate scroll event inside the bottom band must also stay unpinned
+  assert.equal(
+    resolveNextChatPinnedState({
+      wasPinned: false,
+      prevScrollTop: 1174,
+      scrollTop: 1174,
+      scrollHeight: 2000,
+      clientHeight: 800,
+      isRunning: true,
+    }),
+    false
+  );
+
+  // 4. Idle reading: tiny 20px upward nudge stays pinned (no twitchy button), deliberate 60px scroll unpins
+  assert.equal(
+    resolveNextChatPinnedState({
+      wasPinned: true,
+      prevScrollTop: 1200,
+      scrollTop: 1180,
+      scrollHeight: 2000,
+      clientHeight: 800,
+      isRunning: false,
+    }),
+    true
+  );
+  assert.equal(
+    resolveNextChatPinnedState({
+      wasPinned: true,
+      prevScrollTop: 1200,
+      scrollTop: 1140,
+      scrollHeight: 2000,
+      clientHeight: 800,
+      isRunning: false,
+    }),
+    false
+  );
+
+  // 5. Scrolling back down toward the bottom re-pins within 32px, and clamping to the exact bottom edge re-pins
+  assert.equal(
+    resolveNextChatPinnedState({
+      wasPinned: false,
+      prevScrollTop: 1100,
+      scrollTop: 1150,
+      scrollHeight: 2000,
+      clientHeight: 800,
+      isRunning: true,
+    }),
+    false
+  );
+  assert.equal(
+    resolveNextChatPinnedState({
+      wasPinned: false,
+      prevScrollTop: 1150,
+      scrollTop: 1175,
+      scrollHeight: 2000,
+      clientHeight: 800,
+      isRunning: true,
+    }),
+    true
+  );
+  assert.equal(
+    resolveNextChatPinnedState({
+      wasPinned: false,
+      prevScrollTop: 1174,
+      scrollTop: 1100,
+      scrollHeight: 1900,
+      clientHeight: 800,
+      isRunning: false,
+    }),
+    true
+  );
 });

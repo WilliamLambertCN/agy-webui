@@ -144,7 +144,7 @@ const WEBUI_GITHUB_RELEASES_URL = `https://github.com/${WEBUI_GITHUB_OWNER}/${WE
 const CLI_GITHUB_OWNER = 'google-antigravity';
 const CLI_GITHUB_REPO = 'antigravity-cli';
 const CLI_GITHUB_RELEASES_URL = `https://github.com/${CLI_GITHUB_OWNER}/${CLI_GITHUB_REPO}/releases`;
-const UPDATE_CHECK_CACHE_TTL_MS = 5 * 60 * 1000;
+const UPDATE_CHECK_CACHE_TTL_MS = 30 * 60 * 1000;
 const UPDATE_CHECK_ERROR_CACHE_TTL_MS = 15 * 1000;
 
 export interface UpdateServiceOptions {
@@ -206,7 +206,13 @@ export class UpdateService {
       ((url, headers, timeoutMs) => fetchGitHubHttpsText(url, headers, this.config.childEnv, timeoutMs));
     this.onRestart = options.onRestart;
     this.restartDelayMs = options.restartDelayMs ?? 1500;
-    this.cacheTtlMs = options.cacheTtlMs ?? UPDATE_CHECK_CACHE_TTL_MS;
+    const configuredTtlMs =
+      typeof config.updateCheckCacheTtlMs === 'number' &&
+      Number.isFinite(config.updateCheckCacheTtlMs) &&
+      config.updateCheckCacheTtlMs >= 0
+        ? config.updateCheckCacheTtlMs
+        : UPDATE_CHECK_CACHE_TTL_MS;
+    this.cacheTtlMs = options.cacheTtlMs ?? configuredTtlMs;
     this.errorCacheTtlMs = options.errorCacheTtlMs ?? UPDATE_CHECK_ERROR_CACHE_TTL_MS;
     this.bootId = options.bootId ?? crypto.randomBytes(6).toString('hex');
     this.runningWebuiVersion = options.runningWebuiVersion;
@@ -762,6 +768,7 @@ export class UpdateService {
     if (!forceRefresh && this.cachedCheck && now < this.cachedCheck.expiresAt) {
       return {
         ...this.cachedCheck.value,
+        fromCache: true,
         busy: this.sessions.hasAnyActiveWork(),
         updateInFlight: this.updateInFlight,
       };
@@ -776,15 +783,17 @@ export class UpdateService {
         this.inspectWebuiGitState(true, true),
         this.inspectCliReleaseState(),
       ]);
+      const hasError = Boolean(webui.error || cli.error);
+      const ttl = hasError ? Math.min(this.cacheTtlMs, this.errorCacheTtlMs) : this.cacheTtlMs;
       const result: UpdateCheckResponse = {
         checkedAt: new Date().toISOString(),
+        fromCache: false,
+        cacheTtlSec: Math.round(ttl / 1000),
         busy: this.sessions.hasAnyActiveWork(),
         updateInFlight: this.updateInFlight,
         webui,
         cli,
       };
-      const hasError = Boolean(webui.error || cli.error);
-      const ttl = hasError ? Math.min(this.cacheTtlMs, this.errorCacheTtlMs) : this.cacheTtlMs;
       this.cachedCheck = { value: result, expiresAt: Date.now() + ttl };
       return result;
     })().finally(() => {

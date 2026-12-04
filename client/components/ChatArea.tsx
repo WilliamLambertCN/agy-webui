@@ -30,6 +30,7 @@ import type {
   TurnFinishStatus,
 } from '@shared/protocol';
 import { api } from '../lib/api';
+import { CHAT_REPIN_BOTTOM_PX, resolveNextChatPinnedState } from '../lib/chatScroll';
 import { copyText } from '../lib/clipboard';
 import { formatToolCardTitle, toDisplayRelativePath } from '../lib/fileLinks';
 import {
@@ -285,6 +286,7 @@ export function ChatArea({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const pinnedToBottomRef = useRef(true);
   const prevClientHeightRef = useRef(0);
+  const lastScrollTopRef = useRef(0);
   const smoothRafRef = useRef<number | null>(null);
   const smoothScrollingRef = useRef(false);
   const prependAnchorRef = useRef<{
@@ -320,6 +322,11 @@ export function ChatArea({
     onLoadOlderMessages();
   };
 
+  const pinScrollToBottom = useCallback((el: HTMLDivElement) => {
+    el.scrollTop = el.scrollHeight;
+    lastScrollTopRef.current = el.scrollTop;
+  }, []);
+
   const cancelSmoothScroll = useCallback(() => {
     if (smoothRafRef.current !== null) {
       window.cancelAnimationFrame(smoothRafRef.current);
@@ -334,29 +341,46 @@ export function ChatArea({
     const el = containerRef.current;
     if (!el) return;
 
-    // If the scroll viewport just shrank (e.g. mobile virtual keyboard opening or composer growing)
-    // before ResizeObserver fires, keep pinned users anchored to the latest message instead of unpinning.
+    // If the scroll viewport just resized (e.g. mobile virtual keyboard, composer wrap, approval bar)
+    // before ResizeObserver fires, keep pinned users anchored without falsely treating clamping as scroll-up.
     const prevH = prevClientHeightRef.current;
-    if (prevH > 0 && el.clientHeight < prevH) {
+    if (prevH > 0 && el.clientHeight !== prevH) {
+      const shrank = el.clientHeight < prevH;
       prevClientHeightRef.current = el.clientHeight;
       if (pinnedToBottomRef.current && !smoothScrollingRef.current) {
-        el.scrollTop = el.scrollHeight;
+        if (shrank) {
+          pinScrollToBottom(el);
+        } else {
+          lastScrollTopRef.current = el.scrollTop;
+        }
         return;
       }
     } else {
       prevClientHeightRef.current = el.clientHeight;
     }
 
+    const currentTop = el.scrollTop;
+    const prevTop = lastScrollTopRef.current;
+    lastScrollTopRef.current = currentTop;
+
     if (smoothScrollingRef.current) return;
 
-    const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
-    const nextPinned = dist < 90;
-    pinnedToBottomRef.current = nextPinned;
-    setPinnedToBottom(nextPinned);
+    const nextPinned = resolveNextChatPinnedState({
+      wasPinned: pinnedToBottomRef.current,
+      prevScrollTop: prevTop,
+      scrollTop: currentTop,
+      scrollHeight: el.scrollHeight,
+      clientHeight: el.clientHeight,
+      isRunning: Boolean(session?.isRunning),
+    });
+    if (nextPinned !== pinnedToBottomRef.current) {
+      pinnedToBottomRef.current = nextPinned;
+      setPinnedToBottom(nextPinned);
+    }
 
     // Auto-load older messages when scrolling near the top (never fires while pinned at bottom or animating)
     if (
-      el.scrollTop < 120 &&
+      currentTop < 120 &&
       !nextPinned &&
       el.scrollHeight > el.clientHeight + 20 &&
       session?.hasMoreMessages &&
@@ -371,8 +395,9 @@ export function ChatArea({
     cancelSmoothScroll();
     const el = containerRef.current;
     if (!el) return;
+    lastScrollTopRef.current = el.scrollTop;
     const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
-    const nextPinned = dist < 90;
+    const nextPinned = dist <= CHAT_REPIN_BOTTOM_PX;
     pinnedToBottomRef.current = nextPinned;
     setPinnedToBottom(nextPinned);
   };
@@ -412,7 +437,7 @@ export function ChatArea({
     const delta = maxTop - startTop;
 
     if (prefersReduced || delta <= 4) {
-      el.scrollTop = el.scrollHeight;
+      pinScrollToBottom(el);
       pinnedToBottomRef.current = true;
       setPinnedToBottom(true);
       return;
@@ -436,11 +461,12 @@ export function ChatArea({
       const eased = 1 - (1 - t) ** 3; // easeOutCubic
       const liveMaxTop = Math.max(0, target.scrollHeight - target.clientHeight);
       target.scrollTop = startTop + (liveMaxTop - startTop) * eased;
+      lastScrollTopRef.current = target.scrollTop;
 
       if (t < 1) {
         smoothRafRef.current = window.requestAnimationFrame(step);
       } else {
-        target.scrollTop = target.scrollHeight;
+        pinScrollToBottom(target);
         smoothRafRef.current = null;
         smoothScrollingRef.current = false;
         pinnedToBottomRef.current = true;
@@ -451,62 +477,68 @@ export function ChatArea({
     smoothRafRef.current = window.requestAnimationFrame(step);
   };
 
-  // Follow container height shrinks (mobile keyboard open, composer wrap, approval bar) ONLY when already at bottom
+  // Follow container height changes (mobile keyboard open/close, composer wrap, approval bar) when pinned at bottom
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
     prevClientHeightRef.current = el.clientHeight;
+    lastScrollTopRef.current = el.scrollTop;
     if (typeof ResizeObserver === 'undefined') return;
 
     const ro = new ResizeObserver(() => {
       const nextH = el.clientHeight;
       const prevH = prevClientHeightRef.current;
       prevClientHeightRef.current = nextH;
-      if (nextH < prevH && pinnedToBottomRef.current && !smoothScrollingRef.current) {
-        el.scrollTop = el.scrollHeight;
+      if (nextH !== prevH && pinnedToBottomRef.current && !smoothScrollingRef.current) {
+        pinScrollToBottom(el);
       }
     });
     ro.observe(el);
     return () => ro.disconnect();
-  }, [hasSessionContainer]);
+  }, [hasSessionContainer, pinScrollToBottom]);
 
-  // Auto-scroll when messages stream in and user is pinned to bottom (never interrupts smooth scroll animation)
-  useEffect(() => {
-    const el = containerRef.current;
-    if (!el || !pinnedToBottomRef.current || smoothScrollingRef.current) return;
-    el.scrollTop = el.scrollHeight;
-  }, [session?.messages, session?.isRunning]);
-
-  // Preserve exact visual scroll position when older messages are prepended at the top
+  // Jump to bottom synchronously before paint when switching sessions or remounting the scroll container
   useLayoutEffect(() => {
-    const anchor = prependAnchorRef.current;
-    const el = containerRef.current;
-    const msgs = session?.messages;
-    if (!anchor || !el || !msgs || msgs.length === 0) return;
-    if (msgs[0].id !== anchor.firstId && msgs.some((m) => m.id === anchor.firstId)) {
-      if (anchor.wasPinned) {
-        el.scrollTop = el.scrollHeight;
-      } else {
-        const deltaH = el.scrollHeight - anchor.scrollHeight;
-        el.scrollTop = anchor.scrollTop + Math.max(0, deltaH);
-      }
-      prependAnchorRef.current = null;
-    }
-  }, [session?.messages]);
-
-  // Jump to bottom when switching sessions or remounting the scroll container after sync/reload
-  useEffect(() => {
     cancelSmoothScroll();
     prependAnchorRef.current = null;
     autoFillRoundsRef.current = 0;
     if (!hasSessionContainer) return;
     const el = containerRef.current;
     if (!el) return;
-    el.scrollTop = el.scrollHeight;
+    pinScrollToBottom(el);
     prevClientHeightRef.current = el.clientHeight;
     pinnedToBottomRef.current = true;
     setPinnedToBottom(true);
-  }, [session?.sessionId, hasSessionContainer, cancelSmoothScroll]);
+  }, [session?.sessionId, hasSessionContainer, cancelSmoothScroll, pinScrollToBottom]);
+
+  // Synchronously preserve scroll position on prepend OR stay pinned at bottom as messages/status stream in
+  useLayoutEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    const anchor = prependAnchorRef.current;
+    const msgs = session?.messages;
+    if (anchor && msgs && msgs.length > 0 && msgs[0].id !== anchor.firstId && msgs.some((m) => m.id === anchor.firstId)) {
+      if (anchor.wasPinned) {
+        pinScrollToBottom(el);
+      } else {
+        const deltaH = el.scrollHeight - anchor.scrollHeight;
+        el.scrollTop = anchor.scrollTop + Math.max(0, deltaH);
+        lastScrollTopRef.current = el.scrollTop;
+      }
+      prependAnchorRef.current = null;
+      return;
+    }
+
+    if (!pinnedToBottomRef.current || smoothScrollingRef.current) return;
+    pinScrollToBottom(el);
+  }, [
+    session?.messages,
+    session?.isRunning,
+    session?.lastError,
+    session?.pendingPermissions?.length,
+    session?.pendingElicitations?.length,
+    pinScrollToBottom,
+  ]);
 
   // Real DOM viewport fill: if the initial adaptive slice still doesn't fill at least one screen
   // (e.g. tall desktop or 4K portrait monitor), automatically top up older messages cleanly (capped at 3 rounds).
@@ -629,6 +661,7 @@ export function ChatArea({
         onScroll={handleScroll}
         onTouchStart={handleUserScrollIntent}
         onWheel={handleUserScrollIntent}
+        style={{ overflowAnchor: 'none' }}
         className="h-full overflow-y-auto px-3 py-4 sm:px-6"
       >
         <div className="mx-auto max-w-4xl space-y-5 pb-6">
@@ -911,7 +944,16 @@ const MessageBubble = React.memo(function MessageBubble({
     <div className="space-y-2.5">
       {message.blocks.map((block) => {
         if (block.kind === 'thought') {
-          return <ThoughtCard key={block.id} text={block.text} />;
+          return (
+            <ThoughtCard
+              key={block.id}
+              text={block.text}
+              startedAt={block.startedAt}
+              completedAt={block.completedAt}
+              durationMs={block.durationMs}
+              clockOffsetMs={clockOffsetMs}
+            />
+          );
         }
         if (block.kind === 'tool') {
           return (
@@ -1036,8 +1078,29 @@ const AssistantTextCard = React.memo(function AssistantTextCard({
   );
 });
 
-const ThoughtCard = React.memo(function ThoughtCard({ text }: { text: string }) {
+const ThoughtCard = React.memo(function ThoughtCard({
+  text,
+  startedAt,
+  completedAt,
+  durationMs,
+  clockOffsetMs,
+}: {
+  text: string;
+  startedAt?: string;
+  completedAt?: string;
+  durationMs?: number;
+  clockOffsetMs: number;
+}) {
   const [expanded, setExpanded] = useState(false);
+  const isThoughtRunning = Boolean(startedAt && !completedAt && durationMs === undefined);
+  const thoughtDurationLabel = !isThoughtRunning ? formatDuration(durationMs) : '';
+  const thoughtTimingTitle =
+    startedAt && completedAt
+      ? `${formatFullLocalTime(startedAt)} → ${formatFullLocalTime(completedAt)}`
+      : startedAt
+        ? `开始于 ${formatFullLocalTime(startedAt)}`
+        : undefined;
+
   return (
     <div className="rounded-xl border border-slate-200/80 bg-slate-100/70 dark:border-slate-800 dark:bg-slate-900/50">
       <button
@@ -1045,12 +1108,31 @@ const ThoughtCard = React.memo(function ThoughtCard({ text }: { text: string }) 
         onClick={() => setExpanded((v) => !v)}
         className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs text-slate-500 hover:text-slate-700 dark:text-slate-400 dark:hover:text-slate-200"
       >
-        <Brain className="h-3.5 w-3.5 shrink-0 text-purple-400" />
-        <span className="font-medium">思考过程</span>
-        <span className="truncate text-[11px] opacity-70">
+        {isThoughtRunning ? (
+          <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-purple-400" />
+        ) : (
+          <Brain className="h-3.5 w-3.5 shrink-0 text-purple-400" />
+        )}
+        <span className="shrink-0 font-medium">思考过程</span>
+        <span className="min-w-0 flex-1 truncate text-[11px] opacity-70">
           ({text.length} 字符)
         </span>
-        <span className="ml-auto">
+        {isThoughtRunning && startedAt ? (
+          <span
+            className="shrink-0 font-mono text-[11px] tabular-nums text-sky-500 dark:text-sky-400"
+            title={thoughtTimingTitle}
+          >
+            <LiveElapsed startedAt={startedAt} clockOffsetMs={clockOffsetMs} />
+          </span>
+        ) : thoughtDurationLabel ? (
+          <span
+            className="shrink-0 font-mono text-[11px] tabular-nums text-slate-400 dark:text-slate-500"
+            title={thoughtTimingTitle}
+          >
+            {thoughtDurationLabel}
+          </span>
+        ) : null}
+        <span className="shrink-0">
           {expanded ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
         </span>
       </button>

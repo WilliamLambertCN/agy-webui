@@ -71,17 +71,31 @@ function applyDeltaToSnapshot(prev: SessionSnapshot, patch: SessionDeltaPatch): 
         const idx = m.blocks.findIndex((b) => b.id === patch.blockId);
         if (idx >= 0) {
           const existing = m.blocks[idx];
-          if (existing.kind === 'text' || existing.kind === 'thought') {
+          if (existing.kind === 'text') {
+            const nextBlocks = [...m.blocks];
+            // If a provisionally-finalized text block resumes streaming, clear its interim timing until it settles again
+            nextBlocks[idx] = { id: existing.id, kind: 'text', text: existing.text + patch.delta };
+            return { ...m, blocks: nextBlocks };
+          }
+          if (existing.kind === 'thought') {
             const nextBlocks = [...m.blocks];
             nextBlocks[idx] = { ...existing, text: existing.text + patch.delta };
             return { ...m, blocks: nextBlocks };
           }
         }
-        const nextBlock: ChatBlock = {
-          id: patch.blockId,
-          kind: patch.blockKind,
-          text: patch.delta,
-        };
+        const nextBlock: ChatBlock =
+          patch.blockKind === 'thought'
+            ? {
+                id: patch.blockId,
+                kind: 'thought',
+                text: patch.delta,
+                ...(patch.startedAt ? { startedAt: patch.startedAt } : {}),
+              }
+            : {
+                id: patch.blockId,
+                kind: 'text',
+                text: patch.delta,
+              };
         return { ...m, blocks: [...m.blocks, nextBlock] };
       });
       return { ...prev, messages };
@@ -142,15 +156,26 @@ function applyDeltaToSnapshot(prev: SessionSnapshot, patch: SessionDeltaPatch): 
         if (patch.blockMeta) {
           const bm = patch.blockMeta;
           nextBlocks = m.blocks.map((b) => {
-            if (b.kind !== 'text' || b.id !== bm.blockId) return b;
-            return {
-              ...b,
-              ...(bm.timestamp !== undefined ? { timestamp: bm.timestamp } : {}),
-              ...(bm.elapsedMs !== undefined ? { elapsedMs: bm.elapsedMs } : {}),
-              ...(bm.waitMs !== undefined ? { waitMs: bm.waitMs } : {}),
-              ...(bm.isTurnFinal !== undefined ? { isTurnFinal: bm.isTurnFinal } : {}),
-              ...(bm.timingSource !== undefined ? { timingSource: bm.timingSource } : {}),
-            };
+            if (b.id !== bm.blockId) return b;
+            if (b.kind === 'text') {
+              return {
+                ...b,
+                ...(bm.timestamp !== undefined ? { timestamp: bm.timestamp } : {}),
+                ...(bm.elapsedMs !== undefined ? { elapsedMs: bm.elapsedMs } : {}),
+                ...(bm.waitMs !== undefined ? { waitMs: bm.waitMs } : {}),
+                ...(bm.isTurnFinal !== undefined ? { isTurnFinal: bm.isTurnFinal } : {}),
+                ...(bm.timingSource !== undefined ? { timingSource: bm.timingSource } : {}),
+              };
+            }
+            if (b.kind === 'thought') {
+              return {
+                ...b,
+                ...(bm.startedAt !== undefined ? { startedAt: bm.startedAt } : {}),
+                ...(bm.completedAt !== undefined ? { completedAt: bm.completedAt } : {}),
+                ...(bm.durationMs !== undefined ? { durationMs: bm.durationMs } : {}),
+              };
+            }
+            return b;
           });
         }
         return {

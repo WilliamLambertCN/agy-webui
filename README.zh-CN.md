@@ -72,7 +72,7 @@ flowchart LR
 
 - **工作空间白名单**：自动读取 `~/.gemini/antigravity-cli/settings.json` 中的 `trustedWorkspaces`，支持切换项目并强制阻止越权访问白名单以外的目录。
 - **与本机 CLI 会话完全互通**：可新建会话或续聊本机的历史会话；回到本机终端后用 `agy -c` / `agy -r <id>` / `/resume` 即可看到在 WebUI 上的完整对话与改动。
-- **实时流式与权限审批**：流式展示思考过程（可折叠）、Markdown/代码、工具调用与 Diff；触发 `ask` 规则时网页端实时弹出 **Allow / Reject** 审批卡片并支持提醒音/浏览器通知。
+- **实时流式、耗时统计与权限审批**：流式展示思考过程（可折叠）、Markdown/代码、工具调用与 Diff，支持消息时间与实时/定稿耗时（回合、思考块、工具调用及中间回复，含等待审批耗时明细）；触发 `ask` 规则时网页端实时弹出 **Allow / Reject** 审批卡片并支持提醒音/浏览器通知。
 - **完整指令支持**：
   - `/` 自动补全 ACP 原生指令（`/plan`、`/compact`、`/goal`、`/boost`、`/swarm` 及 Skills 等）与 WebUI 桥接指令（`/resume`、`/usage`、`/credits`、`/config`、`/permissions`、`/skills`、`/agents`、`/plugin`、`/hooks`、`/changelog`、`/update`、`/help`）；
   - 点击侧边栏左上角版本号（或 `/update`）即可手动检查 WebUI 远端提交与官方 Antigravity CLI GitHub Releases 新版本及更新说明；仅当检测到新版本且由你确认点击后才执行更新（CLI 更新自动确认 `agy acp` 退出并排空只读 CLI 查询后才替换二进制；WebUI 一键自更新默认关闭，开启 `ENABLE_SELF_UPDATE=true` 后在隔离 `git worktree` 中构建并实机执行 `--self-check` 启动自检，切换后保留旧版备份直至新进程成功监听端口，配合 `bootId` 探活与 `spawn` 模式启动失败自动回滚）；
@@ -153,6 +153,7 @@ npm run start:lan  # 等价于 node dist/server/server/index.js --host 0.0.0.0
 | `EXTRA_LOG_DIRS` | 空 | 额外允许只读预览的日志目录（逗号分隔，仅放行 `.log`/`.txt`，不会作为工作空间加载） |
 | `AGY_ACP_PROCESS_PER_SESSION` | `false` | 设为 `true` 时传 `--process-per-session` 给 `agy acp` |
 | `QUOTA_CACHE_TTL_SEC` | `300` | 5H/7D 额度缓存 TTL（秒，默认 300s / 最小 60s；支持手动刷新及对话回合结束缓存过期后按需刷新，无后台定时轮询） |
+| `UPDATE_CHECK_CACHE_TTL_SEC` | `1800` | 版本更新检查缓存 TTL（秒，默认 1800s 即 30 分钟 / 最小 60s；点击「重新检查」可强制跳过缓存） |
 | `AGY_PROXY` | 自动检测 | 为 `agy` 子进程及更新检查指定代理（如 `http://127.0.0.1:7890`）；Windows 未设置 `HTTP_PROXY`/`HTTPS_PROXY` 时会自动读取系统代理，设为 `direct` 可强制直连 |
 | `ENABLE_SELF_UPDATE` | `false` | 是否启用网页端一键自更新 WebUI（`POST /api/updates/webui`）；要求项目 Git 已追踪工作区干净、可 `--ff-only` 快进且当前无运行中会话 |
 | `SELF_UPDATE_RESTART_MODE` | `exit` | WebUI 自更新完成后的重启策略（`exit` / `spawn`）；`exit` 以退出码 `0` 退出，要求外部守护进程使用**无条件重启**策略（如循环守护脚本 / `pm2` / `systemd` `Restart=always` / Docker `--restart=always`，切勿用 `on-failure`）；`spawn` 由分离辅助进程等待旧进程退出后拉起，并在 15s 未就绪时自动回滚恢复旧版 |

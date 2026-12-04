@@ -3924,3 +3924,370 @@ test('R23-01: turnStatus prioritizes ACP stopReason and rolls back local wasCanc
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('Thought block live timing, TurnMetricsStore persistence, no-fake-time history, and CliBridge Xhigh option label', async () => {
+  const { EventEmitter } = await import('node:events');
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-webui-thought-timing-'));
+  try {
+    const wsDir = path.join(tmpDir, 'ws');
+    await fs.mkdir(wsDir, { recursive: true });
+    const settingsPath = path.join(tmpDir, 'settings.json');
+    await fs.writeFile(settingsPath, JSON.stringify({ trustedWorkspaces: [wsDir] }), 'utf8');
+    const metricsFile = path.join(tmpDir, TURN_METRICS_FILE_NAME);
+
+    // 1. Default session options label `xhigh` as `Xhigh`
+    const cli = new CliBridge({
+      agyBin: 'agy',
+      agySettingsPath: settingsPath,
+      quotaCacheTtlMs: 300_000,
+      childEnv: process.env,
+    } as unknown as ServerConfig);
+    const defaults = cli.getDefaultSessionOptions();
+    const thoughtOpt = defaults.configOptions.find((o) => o.id === 'thought_level');
+    assert.equal(thoughtOpt?.options.find((o) => o.value === 'xhigh')?.name, 'Xhigh');
+
+    // 2. Live thought block receives startedAt on delta, freezes durationMs when text starts, and persists across restart
+    const ws = new WorkspaceService({
+      agySettingsPath: settingsPath,
+      extraWorkspaces: [],
+      projectRoot: wsDir,
+    } as unknown as ServerConfig);
+    const sid = '55555555-5555-4555-8555-555555555555';
+    const emitter = new EventEmitter();
+    let resolvePrompt: (() => void) | null = null;
+    const acp = Object.assign(emitter, {
+      async request(method: string, params: Record<string, unknown>) {
+        if (method === 'session/new') return { sessionId: sid, configOptions: [], modes: null };
+        if (method === 'session/prompt') {
+          await new Promise<void>((r) => {
+            resolvePrompt = r;
+          });
+          return { stopReason: 'end_turn' };
+        }
+        if (method === 'session/load') {
+          const loadSid = String(params.sessionId);
+          emitter.emit('notification', {
+            method: 'session/update',
+            params: { sessionId: loadSid, update: { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'Think deeply' } } },
+          });
+          emitter.emit('notification', {
+            method: 'session/update',
+            params: { sessionId: loadSid, update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'Analyzing problem...' } } },
+          });
+          emitter.emit('notification', {
+            method: 'session/update',
+            params: { sessionId: loadSid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Final answer.' } } },
+          });
+          return { configOptions: [], modes: null };
+        }
+        return {};
+      },
+      getStatus: () => ({ connected: true, serverName: 'ACP', version: '1.5.22', stderrTail: [] }),
+    });
+
+    const store1 = new TurnMetricsStore({ filePath: metricsFile });
+    const mgr1 = new SessionManager(acp as unknown as AcpClient, ws, {
+      initialMetaWaitMs: 0,
+      agySettingsPath: settingsPath,
+      turnMetrics: store1,
+    });
+    await mgr1.createSession(wsDir);
+    const wsEvents: Array<Record<string, unknown>> = [];
+    const fakeWs = {
+      readyState: 1,
+      OPEN: 1,
+      send(raw: string) {
+        wsEvents.push(JSON.parse(raw) as Record<string, unknown>);
+      },
+      on() {},
+    };
+    await mgr1.subscribe(fakeWs as unknown as import('ws').WebSocket, sid, true);
+
+    const turn = await mgr1.acceptAndStartPrompt(sid, 'Think deeply');
+    emitter.emit('notification', {
+      method: 'session/update',
+      params: { sessionId: sid, update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'Analyzing ' } } },
+    });
+    const thoughtDelta = wsEvents.find(
+      (e) => e.type === 'session_delta' && (e.patch as { kind?: string; blockKind?: string }).kind === 'block_text_delta' && (e.patch as { blockKind?: string }).blockKind === 'thought'
+    );
+    assert.ok(thoughtDelta);
+    assert.ok((thoughtDelta.patch as { startedAt?: string }).startedAt, 'New live thought block delta must emit startedAt');
+
+    await new Promise((r) => setTimeout(r, 35));
+    emitter.emit('notification', {
+      method: 'session/update',
+      params: { sessionId: sid, update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'problem...' } } },
+    });
+    await new Promise((r) => setTimeout(r, 25));
+    // Switching to assistant text freezes the thought block duration
+    emitter.emit('notification', {
+      method: 'session/update',
+      params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Final answer.' } } },
+    });
+    (resolvePrompt as (() => void) | null)?.();
+    await turn.completion;
+
+    const liveSnap = mgr1.getCachedSnapshot(sid)!;
+    const thoughtBlk = liveSnap.messages[1].blocks.find((b) => b.kind === 'thought');
+    assert.ok(thoughtBlk && thoughtBlk.kind === 'thought');
+    assert.ok(thoughtBlk.startedAt);
+    assert.ok(thoughtBlk.completedAt);
+    assert.ok(typeof thoughtBlk.durationMs === 'number' && thoughtBlk.durationMs >= 45);
+
+    // 3. Reload in a fresh SessionManager with persisted TurnMetricsStore restores thought timing
+    const store2 = new TurnMetricsStore({ filePath: metricsFile });
+    const mgr2 = new SessionManager(acp as unknown as AcpClient, ws, {
+      initialMetaWaitMs: 0,
+      agySettingsPath: settingsPath,
+      turnMetrics: store2,
+    });
+    const rehydrated = await mgr2.loadOrGetSession(sid, wsDir, false, undefined, 20);
+    const cachedThought = rehydrated.messages[1].blocks.find((b) => b.kind === 'thought');
+    assert.ok(cachedThought && cachedThought.kind === 'thought');
+    assert.equal(cachedThought.startedAt, thoughtBlk.startedAt);
+    assert.equal(cachedThought.completedAt, thoughtBlk.completedAt);
+    assert.equal(cachedThought.durationMs, thoughtBlk.durationMs);
+
+    // 4. Reload without TurnMetricsStore MUST NOT fabricate thought timestamps
+    const mgrNoCache = new SessionManager(acp as unknown as AcpClient, ws, {
+      initialMetaWaitMs: 0,
+      agySettingsPath: settingsPath,
+      turnMetrics: new TurnMetricsStore(),
+    });
+    const uncached = await mgrNoCache.loadOrGetSession(sid, wsDir, false, undefined, 20);
+    const uncachedThought = uncached.messages[1].blocks.find((b) => b.kind === 'thought');
+    assert.ok(uncachedThought && uncachedThought.kind === 'thought');
+    assert.equal(uncachedThought.startedAt, undefined);
+    assert.equal(uncachedThought.durationMs, undefined);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Intermediate text auto-finalizes at exact lastChunkAtMs after idle pause; thought timing anchors to post-tool reasoning start', async () => {
+  const { EventEmitter } = await import('node:events');
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-webui-idle-thought-'));
+  try {
+    const wsDir = path.join(tmpDir, 'ws');
+    await fs.mkdir(wsDir, { recursive: true });
+    const settingsPath = path.join(tmpDir, 'settings.json');
+    await fs.writeFile(settingsPath, JSON.stringify({ trustedWorkspaces: [wsDir] }), 'utf8');
+    const ws = new WorkspaceService({
+      agySettingsPath: settingsPath,
+      extraWorkspaces: [],
+      projectRoot: wsDir,
+    } as unknown as ServerConfig);
+
+    const sid = '66666666-6666-4666-8666-666666666666';
+    const emitter = new EventEmitter();
+    let resolvePrompt: (() => void) | null = null;
+    const acp = Object.assign(emitter, {
+      async request(method: string) {
+        if (method === 'session/new') return { sessionId: sid, configOptions: [], modes: null };
+        if (method === 'session/prompt') {
+          await new Promise<void>((r) => {
+            resolvePrompt = r;
+          });
+          return { stopReason: 'end_turn' };
+        }
+        return {};
+      },
+      getStatus: () => ({ connected: true, serverName: 'ACP', version: '1.5.22', stderrTail: [] }),
+    });
+
+    const mgr = new SessionManager(acp as unknown as AcpClient, ws, {
+      initialMetaWaitMs: 0,
+      textIdleFinalizeMs: 45,
+      agySettingsPath: settingsPath,
+    });
+    await mgr.createSession(wsDir);
+    const wsMetaPatches: Array<Record<string, unknown>> = [];
+    const fakeWs = {
+      readyState: 1,
+      OPEN: 1,
+      send(raw: string) {
+        const parsed = JSON.parse(raw) as { type?: string; patch?: { kind?: string } };
+        if (parsed.type === 'session_delta' && parsed.patch?.kind === 'message_meta_update') {
+          wsMetaPatches.push(parsed.patch as Record<string, unknown>);
+        }
+      },
+      on() {},
+    };
+    await mgr.subscribe(fakeWs as unknown as import('ws').WebSocket, sid, true);
+
+    const turn = await mgr.acceptAndStartPrompt(sid, 'Run slow verification');
+    // Start a background tool (runs ~220ms total)
+    emitter.emit('notification', {
+      method: 'session/update',
+      params: { sessionId: sid, update: { sessionUpdate: 'tool_call', toolCallId: 'bg-task-1', name: 'run_command', title: 'npm test', status: 'in_progress' } },
+    });
+    await new Promise((r) => setTimeout(r, 20));
+
+    // Model outputs intermediate progress card while background tool runs, then pauses
+    emitter.emit('notification', {
+      method: 'session/update',
+      params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Running verification...' } } },
+    });
+    const textFinishedApproxMs = Date.now();
+    // Wait > textIdleFinalizeMs (45ms) so provisional finalize fires BEFORE tool finishes!
+    await new Promise((r) => setTimeout(r, 90));
+
+    const midSnap = mgr.getCachedSnapshot(sid)!;
+    const midText = midSnap.messages[1].blocks.find((b) => b.kind === 'text');
+    assert.ok(midText && midText.kind === 'text');
+    assert.equal(midText.isTurnFinal, false);
+    assert.ok(midText.timestamp, 'Intermediate text card must auto-finalize after idle pause');
+    const midTsMs = Date.parse(midText.timestamp);
+    assert.ok(
+      Math.abs(midTsMs - textFinishedApproxMs) < 40,
+      `Expected timestamp near last chunk (${textFinishedApproxMs}), got ${midTsMs}`
+    );
+    assert.equal(wsMetaPatches.length, 1);
+
+    // Wait another 90ms while background tool is still running, then complete the tool
+    await new Promise((r) => setTimeout(r, 90));
+    const toolDoneMs = Date.now();
+    emitter.emit('notification', {
+      method: 'session/update',
+      params: { sessionId: sid, update: { sessionUpdate: 'tool_call_update', toolCallId: 'bg-task-1', status: 'completed' } },
+    });
+
+    // Model silently reasons for ~80ms before bursting a single agent_thought_chunk right before closing text
+    await new Promise((r) => setTimeout(r, 80));
+    emitter.emit('notification', {
+      method: 'session/update',
+      params: { sessionId: sid, update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'Summary of silent reasoning' } } },
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    emitter.emit('notification', {
+      method: 'session/update',
+      params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'All checks passed.' } } },
+    });
+    (resolvePrompt as (() => void) | null)?.();
+    await turn.completion;
+
+    const finalSnap = mgr.getCachedSnapshot(sid)!;
+    const blocks = finalSnap.messages[1].blocks;
+    const textBlocks = blocks.filter((b): b is Extract<typeof b, { kind: 'text' }> => b.kind === 'text');
+    const thoughtBlk = blocks.find((b) => b.kind === 'thought');
+    assert.equal(textBlocks.length, 2);
+    // Intermediate card preserved its exact early timestamp (never overwritten by the 180ms-later thought arrival!)
+    assert.equal(textBlocks[0].timestamp, midText.timestamp);
+    assert.equal(textBlocks[0].elapsedMs, midText.elapsedMs);
+    assert.equal(textBlocks[0].isTurnFinal, false);
+    assert.equal(textBlocks[1].isTurnFinal, true);
+
+    // Thought block anchored to toolDoneMs (captured the ~80ms silent reasoning, excluded the ~200ms background tool!)
+    assert.ok(thoughtBlk && thoughtBlk.kind === 'thought');
+    assert.ok(thoughtBlk.startedAt);
+    assert.ok(Math.abs(Date.parse(thoughtBlk.startedAt) - toolDoneMs) < 35);
+    assert.ok(
+      typeof thoughtBlk.durationMs === 'number' && thoughtBlk.durationMs >= 70 && thoughtBlk.durationMs < 180,
+      `Expected thought duration to capture ~90ms reasoning without preceding 200ms tool, got ${thoughtBlk.durationMs}ms`
+    );
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('R24-01 & R24-02: post-plan thought starts a fresh timed block and non-text updates do not delay intermediate text auto-finalize', async () => {
+  const { EventEmitter } = await import('node:events');
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-webui-r24-'));
+  try {
+    const wsDir = path.join(tmpDir, 'ws');
+    await fs.mkdir(wsDir, { recursive: true });
+    const settingsPath = path.join(tmpDir, 'settings.json');
+    await fs.writeFile(settingsPath, JSON.stringify({ trustedWorkspaces: [wsDir] }), 'utf8');
+    const ws = new WorkspaceService({
+      agySettingsPath: settingsPath,
+      extraWorkspaces: [],
+      projectRoot: wsDir,
+    } as unknown as ServerConfig);
+
+    const sid = '77777777-7777-4777-8777-777777777777';
+    const emitter = new EventEmitter();
+    let resolvePrompt: (() => void) | null = null;
+    const acp = Object.assign(emitter, {
+      async request(method: string) {
+        if (method === 'session/new') return { sessionId: sid, configOptions: [], modes: null };
+        if (method === 'session/prompt') {
+          await new Promise<void>((r) => {
+            resolvePrompt = r;
+          });
+          return { stopReason: 'end_turn' };
+        }
+        return {};
+      },
+      getStatus: () => ({ connected: true, serverName: 'ACP', version: '1.5.22', stderrTail: [] }),
+    });
+
+    const mgr = new SessionManager(acp as unknown as AcpClient, ws, {
+      initialMetaWaitMs: 0,
+      textIdleFinalizeMs: 70,
+      agySettingsPath: settingsPath,
+    });
+    await mgr.createSession(wsDir);
+
+    const turn = await mgr.acceptAndStartPrompt(sid, 'Plan and think twice');
+    // R24-01: plan -> thought1 -> in-place plan update -> thought2 -> text
+    emitter.emit('notification', {
+      method: 'session/update',
+      params: { sessionId: sid, update: { sessionUpdate: 'plan', entries: [{ content: 'Step 1', status: 'in_progress' }] } },
+    });
+    await new Promise((r) => setTimeout(r, 25));
+    emitter.emit('notification', {
+      method: 'session/update',
+      params: { sessionId: sid, update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'Thought phase 1' } } },
+    });
+    await new Promise((r) => setTimeout(r, 25));
+    // Updating existing plan in place finalizes thought1 while keeping thought1 as the last block in msg.blocks
+    emitter.emit('notification', {
+      method: 'session/update',
+      params: { sessionId: sid, update: { sessionUpdate: 'plan', entries: [{ content: 'Step 1', status: 'completed' }] } },
+    });
+    await new Promise((r) => setTimeout(r, 35));
+    // Subsequent thought chunks MUST open a fresh thought block instead of appending onto finalized thought1
+    emitter.emit('notification', {
+      method: 'session/update',
+      params: { sessionId: sid, update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'Thought phase 2' } } },
+    });
+    const midThoughts = mgr.getCachedSnapshot(sid)!.messages[1].blocks.filter((b) => b.kind === 'thought');
+    assert.equal(midThoughts.length, 2, 'Post-plan thought must create a new block');
+    assert.equal(midThoughts[1].completedAt, undefined, 'New thought block must remain live until next non-thought block');
+    await new Promise((r) => setTimeout(r, 30));
+
+    // R24-02: Emit intermediate text, then spam non-text usage_update events within the 70ms idle window
+    emitter.emit('notification', {
+      method: 'session/update',
+      params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Progress update' } } },
+    });
+    await new Promise((r) => setTimeout(r, 35));
+    emitter.emit('notification', {
+      method: 'session/update',
+      params: { sessionId: sid, update: { sessionUpdate: 'usage_update', used: 1000, size: 100000 } },
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    emitter.emit('notification', {
+      method: 'session/update',
+      params: { sessionId: sid, update: { sessionUpdate: 'usage_update', used: 1200, size: 100000 } },
+    });
+    // Total elapsed since text chunk is now ~65ms; waiting 30ms more (~95ms total) MUST have auto-finalized
+    // even though the last usage_update was only 30ms ago (< 70ms)!
+    await new Promise((r) => setTimeout(r, 30));
+    const afterUsageSnap = mgr.getCachedSnapshot(sid)!;
+    const textBlk = afterUsageSnap.messages[1].blocks.find((b) => b.kind === 'text');
+    assert.ok(textBlk && textBlk.kind === 'text');
+    assert.ok(textBlk.timestamp, 'Non-text usage_update events must NOT postpone intermediate text idle finalize');
+
+    (resolvePrompt as (() => void) | null)?.();
+    await turn.completion;
+
+    const finalThoughts = mgr.getCachedSnapshot(sid)!.messages[1].blocks.filter((b) => b.kind === 'thought');
+    assert.equal(finalThoughts.length, 2);
+    assert.ok(typeof finalThoughts[0].durationMs === 'number' && finalThoughts[0].durationMs >= 35);
+    assert.ok(typeof finalThoughts[1].durationMs === 'number' && finalThoughts[1].durationMs >= 50);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});

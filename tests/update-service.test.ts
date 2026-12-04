@@ -1446,3 +1446,161 @@ test('R11-05, R11-06, R11-07, R11-08 & R11-09: Generation-pinned tracker, ACP pe
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('UpdateService: configurable check cache TTL (default 30m), cache hit reuse, expiry refresh, and manual force bypass', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-webui-update-cache-'));
+  const origDateNow = Date.now;
+  let clockOffsetMs = 0;
+  Date.now = () => origDateNow() + clockOffsetMs;
+  try {
+    await fs.writeFile(path.join(tmpDir, 'package.json'), JSON.stringify({ name: 'agy-webui', version: '0.1.0' }), 'utf8');
+    let remoteFetches = 0;
+    let gitFetches = 0;
+    const runner: CommandRunner = async (cmd, args) => {
+      if (cmd === 'git') {
+        if (args[0] === 'rev-parse' && args[1] === '--is-inside-work-tree') return { stdout: 'true\n', stderr: '' };
+        if (args[0] === 'symbolic-ref') return { stdout: 'main\n', stderr: '' };
+        if (args[0] === 'rev-parse' && args[1] === 'HEAD') return { stdout: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n', stderr: '' };
+        if (args[0] === 'rev-parse' && args[1] === '--short') return { stdout: 'aaaaaaa\n', stderr: '' };
+        if (args[0] === 'rev-parse' && args.includes('@{u}')) return { stdout: 'origin/main\n', stderr: '' };
+        if (args[0] === 'status') return { stdout: '', stderr: '' };
+        if (args[0] === 'fetch') {
+          gitFetches += 1;
+          return { stdout: '', stderr: '' };
+        }
+        if (args[0] === 'rev-list') return { stdout: '0 0\n', stderr: '' };
+      }
+      return { stdout: '', stderr: '' };
+    };
+    const fetchRemote: RemoteHttpFetcher = async () => {
+      remoteFetches += 1;
+      return {
+        status: 200,
+        body: JSON.stringify({
+          tag_name: 'v1.5.22',
+          html_url: 'https://github.com/google-antigravity/antigravity-cli/releases/tag/v1.5.22',
+          published_at: '2026-12-03T00:00:00Z',
+          body: 'release notes',
+        }),
+      };
+    };
+
+    // 1. Default TTL is 1800s (30 minutes) when updateCheckCacheTtlMs is unset
+    const defaultSvc = new UpdateService(
+      {
+        host: '127.0.0.1',
+        port: 3080,
+        agyBin: 'agy',
+        agySettingsPath: '/nonexistent',
+        projectRoot: tmpDir,
+        runtimeRoot: tmpDir,
+        childEnv: process.env,
+        processPerSession: false,
+      } as unknown as ServerConfig,
+      { getStatus: () => ({ connected: true, serverName: 'ACP', version: '1.5.22', stderrTail: [] }) } as unknown as AcpClient,
+      { async getVersion() { return '1.5.22'; } } as unknown as CliBridge,
+      { hasAnyActiveWork: () => false } as unknown as SessionManager,
+      { runCommand: runner, fetchRemote }
+    );
+    const first = await defaultSvc.checkUpdates(false);
+    assert.equal(first.fromCache, false);
+    assert.equal(first.cacheTtlSec, 1800);
+    // 1 live check queries both WebUI and CLI GitHub Releases (2 fetches) + 1 git fetch
+    assert.equal(remoteFetches, 2);
+    assert.equal(gitFetches, 1);
+
+    // Within 29 minutes -> reuses cache with ZERO network/git fetches
+    clockOffsetMs += 29 * 60 * 1000;
+    const cached = await defaultSvc.checkUpdates(false);
+    assert.equal(cached.fromCache, true);
+    assert.equal(cached.cacheTtlSec, 1800);
+    assert.equal(cached.checkedAt, first.checkedAt);
+    assert.equal(remoteFetches, 2);
+    assert.equal(gitFetches, 1);
+
+    // Manual force refresh bypasses valid cache immediately
+    const forced = await defaultSvc.checkUpdates(true);
+    assert.equal(forced.fromCache, false);
+    assert.equal(remoteFetches, 4);
+    assert.equal(gitFetches, 2);
+
+    // 2. Custom configured updateCheckCacheTtlMs (e.g. 120s) is honored and refreshes after expiry
+    const customSvc = new UpdateService(
+      {
+        host: '127.0.0.1',
+        port: 3080,
+        agyBin: 'agy',
+        agySettingsPath: '/nonexistent',
+        projectRoot: tmpDir,
+        runtimeRoot: tmpDir,
+        childEnv: process.env,
+        processPerSession: false,
+        updateCheckCacheTtlMs: 120_000,
+      } as unknown as ServerConfig,
+      { getStatus: () => ({ connected: true, serverName: 'ACP', version: '1.5.22', stderrTail: [] }) } as unknown as AcpClient,
+      { async getVersion() { return '1.5.22'; } } as unknown as CliBridge,
+      { hasAnyActiveWork: () => false } as unknown as SessionManager,
+      { runCommand: runner, fetchRemote }
+    );
+    const c1 = await customSvc.checkUpdates(false);
+    assert.equal(c1.cacheTtlSec, 120);
+    assert.equal(c1.fromCache, false);
+    assert.equal(remoteFetches, 6);
+
+    clockOffsetMs += 60_000;
+    const c2 = await customSvc.checkUpdates(false);
+    assert.equal(c2.fromCache, true);
+    assert.equal(remoteFetches, 6);
+
+    clockOffsetMs += 65_000;
+    const c3 = await customSvc.checkUpdates(false);
+    assert.equal(c3.fromCache, false);
+    assert.equal(remoteFetches, 8);
+
+    // 3. R24-03: Failed update check reports actual error negative-cache TTL (15s), not configured 1800s!
+    let failRemoteFetches = 0;
+    const failingSvc = new UpdateService(
+      {
+        host: '127.0.0.1',
+        port: 3080,
+        agyBin: 'agy',
+        agySettingsPath: '/nonexistent',
+        projectRoot: tmpDir,
+        runtimeRoot: tmpDir,
+        childEnv: process.env,
+        processPerSession: false,
+        updateCheckCacheTtlMs: 1_800_000,
+      } as unknown as ServerConfig,
+      { getStatus: () => ({ connected: true, serverName: 'ACP', version: '1.5.22', stderrTail: [] }) } as unknown as AcpClient,
+      { async getVersion() { return '1.5.22'; } } as unknown as CliBridge,
+      { hasAnyActiveWork: () => false } as unknown as SessionManager,
+      {
+        runCommand: runner,
+        fetchRemote: async () => {
+          failRemoteFetches += 1;
+          throw new Error('simulated remote network down');
+        },
+      }
+    );
+    const e1 = await failingSvc.checkUpdates(false);
+    assert.equal(e1.fromCache, false);
+    assert.ok(e1.cli.error);
+    assert.equal(e1.cacheTtlSec, 15, 'Failed check must report actual 15s negative-cache TTL');
+    assert.equal(failRemoteFetches, 2);
+
+    clockOffsetMs += 10_000;
+    const e2 = await failingSvc.checkUpdates(false);
+    assert.equal(e2.fromCache, true);
+    assert.equal(e2.cacheTtlSec, 15, 'Cached error response must preserve actual 15s negative-cache TTL');
+    assert.equal(failRemoteFetches, 2);
+
+    clockOffsetMs += 6_000;
+    const e3 = await failingSvc.checkUpdates(false);
+    assert.equal(e3.fromCache, false);
+    assert.equal(e3.cacheTtlSec, 15);
+    assert.equal(failRemoteFetches, 4);
+  } finally {
+    Date.now = origDateNow;
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});

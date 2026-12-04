@@ -861,14 +861,32 @@ export function InfoModal({
           ) : tab === 'updates' ? (
             <div className="space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="text-xs text-slate-500 dark:text-slate-400">
-                  检查于：{updateInfo?.checkedAt ? new Date(updateInfo.checkedAt).toLocaleTimeString() : '--'}
+                <div className="flex flex-wrap items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400">
+                  <span>
+                    检查于：{updateInfo?.checkedAt ? new Date(updateInfo.checkedAt).toLocaleTimeString() : '--'}
+                  </span>
+                  {updateInfo?.fromCache && (
+                    <span className="rounded bg-slate-200/80 px-1.5 py-0.5 text-[10px] font-medium text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+                      缓存
+                    </span>
+                  )}
+                  {typeof updateInfo?.cacheTtlSec === 'number' && updateInfo.cacheTtlSec > 0 && (
+                    <span className="text-[11px] text-slate-400 dark:text-slate-500">
+                      · 有效期{' '}
+                      {updateInfo.cacheTtlSec % 3600 === 0
+                        ? `${updateInfo.cacheTtlSec / 3600} 小时`
+                        : updateInfo.cacheTtlSec % 60 === 0
+                          ? `${updateInfo.cacheTtlSec / 60} 分钟`
+                          : `${updateInfo.cacheTtlSec} 秒`}
+                    </span>
+                  )}
                 </div>
                 <button
                   type="button"
                   disabled={loading || anyUpdating}
                   onClick={handleRecheckUpdates}
                   className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+                  title="跳过缓存，立即从 GitHub Releases 与 Git 远端重新检查"
                 >
                   <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
                   重新检查

@@ -605,7 +605,7 @@ export function Composer({
                 menuWidthClass="min-w-40 max-w-60"
                 options={thoughtOpt.options.map((opt) => ({
                   value: opt.value,
-                  label: opt.name,
+                  label: opt.value.toLowerCase() === 'xhigh' ? 'Xhigh' : opt.name,
                   description: opt.description,
                 }))}
               />
