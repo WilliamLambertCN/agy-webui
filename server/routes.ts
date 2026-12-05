@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import os from 'node:os';
-import express, { Router, type Request, type Response } from 'express';
+import express, { Router, type NextFunction, type Request, type Response } from 'express';
 import type { SystemStatus } from '../shared/protocol.js';
 import type { AcpClient } from './acp-client.js';
 import {
@@ -9,13 +9,19 @@ import {
   MAX_ATTACHMENT_BYTES,
   type AttachmentStore,
 } from './attachment-store.js';
-import type { AuthService } from './auth.js';
+import { isHttpsRequest, type AuthService } from './auth.js';
 import type { CliBridge } from './cli-bridge.js';
 import { readAgySettingsFile, readWebuiVersion, type ServerConfig } from './config.js';
 import { DEFAULT_SESSION_PAGE_LIMIT, type SessionManager, type SessionMessageLimit } from './session-manager.js';
 import { UpdateError, type UpdateService } from './update-service.js';
 import { WorkspaceError, type WorkspaceService } from './workspace-service.js';
-import { parseAttachmentIds, parseClientMessageId, parseImages, parsePreferredConfig } from './ws-guard.js';
+import {
+  parseAttachmentIds,
+  parseClientMessageId,
+  parseImages,
+  parsePreferredConfig,
+  validateCookieWriteOrigin,
+} from './ws-guard.js';
 
 export interface RouteDeps {
   config: ServerConfig;
@@ -65,6 +71,41 @@ export function createApiRouter(deps: RouteDeps): Router {
     return false;
   };
 
+  const readSingleHeader = (value: string | string[] | undefined): string | undefined => {
+    if (value === undefined) return undefined;
+    if (Array.isArray(value)) return value.length === 1 ? value[0] : '';
+    return value;
+  };
+
+  const isTrustedCookieWriteOrigin = (req: Request): boolean =>
+    validateCookieWriteOrigin({
+      originHeader: readSingleHeader(req.headers.origin),
+      refererHeader: readSingleHeader(req.headers.referer),
+      secFetchSiteHeader: readSingleHeader(req.headers['sec-fetch-site']),
+      hostHeader: readSingleHeader(req.headers.host),
+      allowedOrigins: config.allowedOrigins ?? [],
+      isHttps: isHttpsRequest(req, config.trustProxy ?? 'loopback'),
+    });
+
+  const enforceCookieWriteOrigin = (req: Request, res: Response, next: NextFunction): void => {
+    if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') {
+      next();
+      return;
+    }
+    if (res.locals.authMethod !== 'cookie') {
+      next();
+      return;
+    }
+    if (!isTrustedCookieWriteOrigin(req)) {
+      console.warn(
+        `[auth] ${new Date().toISOString()} rejected reason=origin method=${req.method} path=${req.path} ${auth.formatClientLogMeta(req)}`
+      );
+      res.status(403).json({ error: 'Untrusted request origin' });
+      return;
+    }
+    next();
+  };
+
   // Public auth endpoints
   router.get('/auth/me', (req: Request, res: Response) => {
     const result = auth.authenticateRequest(req);
@@ -109,12 +150,6 @@ export function createApiRouter(deps: RouteDeps): Router {
   });
 
   router.post('/auth/logout', (req: Request, res: Response) => {
-    const rawScope = req.body?.scope;
-    if (rawScope !== undefined && rawScope !== 'current' && rawScope !== 'all') {
-      res.status(400).json({ error: 'Invalid logout scope' });
-      return;
-    }
-
     const result = auth.authenticateRequest(req);
     if (result.rateLimited) {
       const retryAfter = result.retryAfterSec ?? 60;
@@ -122,6 +157,19 @@ export function createApiRouter(deps: RouteDeps): Router {
       res.status(429).json({
         error: `Too many authentication attempts. Retry in ${retryAfter}s.`,
       });
+      return;
+    }
+    if (result.authenticated && result.method === 'cookie' && !isTrustedCookieWriteOrigin(req)) {
+      console.warn(
+        `[auth] ${new Date().toISOString()} rejected reason=origin method=${req.method} path=${req.path} ${auth.formatClientLogMeta(req)}`
+      );
+      res.status(403).json({ error: 'Untrusted request origin' });
+      return;
+    }
+
+    const rawScope = req.body?.scope;
+    if (rawScope !== undefined && rawScope !== 'current' && rawScope !== 'all') {
+      res.status(400).json({ error: 'Invalid logout scope' });
       return;
     }
 
@@ -158,8 +206,9 @@ export function createApiRouter(deps: RouteDeps): Router {
     res.json({ ok: true, scope: effectiveScope });
   });
 
-  // Everything below requires authentication
+  // Everything below requires authentication; Cookie-authenticated writes also require a trusted origin (R28-01)
   router.use(auth.requireAuth);
+  router.use(enforceCookieWriteOrigin);
 
   router.get('/status', async (_req: Request, res: Response) => {
     try {

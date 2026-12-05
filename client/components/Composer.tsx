@@ -19,6 +19,7 @@ import type {
   FilePreviewRequest,
 } from '@shared/protocol';
 import { api } from '../lib/api';
+import { computeCtrlLeftAcrossNewline } from '../lib/composerKeys';
 import { CustomSelect } from './CustomSelect';
 import type { ImagePreviewTarget } from './ImageLightbox';
 
@@ -200,14 +201,9 @@ export function Composer({
     );
   }, [availableCommands, slashQuery]);
 
-  // Auto-resize textarea
-  useEffect(() => {
-    const el = textareaRef.current;
-    if (!el) return;
-    el.style.height = 'auto';
-    const maxHeight = isTouchDevice ? 120 : 180;
-    el.style.height = `${Math.min(el.scrollHeight, maxHeight)}px`;
-  }, [text, isTouchDevice, textareaRef]);
+  // Mirror text for zero-collapse CSS Grid textarea auto-grow (avoids `height = 'auto'` reflow thrash
+  // that temporarily expands ChatArea and clamps its scrollTop upward, falsely unpinning stick-to-bottom).
+  const mirrorText = !text ? '\u200b' : text.endsWith('\n') ? `${text}\u200b` : text;
 
   // Debounced `@` file search
   useEffect(() => {
@@ -365,6 +361,23 @@ export function Composer({
     if (e.key === 'Escape') {
       setActiveMention(null);
       return;
+    }
+
+    // Work around Chromium/Windows textarea quirk where Ctrl+ArrowLeft stalls at line start after `\n`
+    if (e.key === 'ArrowLeft' && e.ctrlKey && !e.altKey && !e.metaKey) {
+      const target = e.currentTarget;
+      const nextSel = computeCtrlLeftAcrossNewline({
+        text: target.value,
+        selectionStart: target.selectionStart ?? 0,
+        selectionEnd: target.selectionEnd ?? 0,
+        selectionDirection: target.selectionDirection,
+        shiftKey: e.shiftKey,
+      });
+      if (nextSel) {
+        e.preventDefault();
+        target.setSelectionRange(nextSel.start, nextSel.end, nextSel.direction);
+        return;
+      }
     }
 
     // On mobile/touch virtual keyboards (no Shift+Enter), Enter inserts a newline naturally;
@@ -773,30 +786,38 @@ export function Composer({
             </button>
           </div>
 
-          <textarea
-            ref={textareaRef}
-            rows={1}
-            enterKeyHint={isTouchDevice ? 'enter' : 'send'}
-            value={text}
-            onChange={handleChange}
-            onKeyDown={handleKeyDown}
-            onPaste={handlePaste}
-            onFocus={() => {
-              if (isTouchDevice && typeof window !== 'undefined') {
-                window.setTimeout(() => window.scrollTo(0, 0), 80);
+          <div className="grid max-h-32 min-w-0 flex-1 grid-cols-1 sm:max-h-44">
+            <div
+              aria-hidden="true"
+              className="pointer-events-none invisible col-start-1 row-start-1 max-h-32 min-w-0 select-none overflow-hidden whitespace-pre-wrap break-words py-1.5 text-sm leading-5 sm:max-h-44"
+            >
+              {mirrorText}
+            </div>
+            <textarea
+              ref={textareaRef}
+              rows={1}
+              enterKeyHint={isTouchDevice ? 'enter' : 'send'}
+              value={text}
+              onChange={handleChange}
+              onKeyDown={handleKeyDown}
+              onPaste={handlePaste}
+              onFocus={() => {
+                if (isTouchDevice && typeof window !== 'undefined') {
+                  window.setTimeout(() => window.scrollTo(0, 0), 80);
+                }
+              }}
+              disabled={disabled}
+              readOnly={sending}
+              placeholder={
+                isRunning
+                  ? '运行中：输入内容可实时插话纠偏，或点右侧停止...'
+                  : isTouchDevice
+                    ? '输入任务、/指令 或 @文件...（回车换行，点右侧按钮发送）'
+                    : '输入任务、/指令 或 @文件...（Enter 发送，Shift+Enter 换行）'
               }
-            }}
-            disabled={disabled}
-            readOnly={sending}
-            placeholder={
-              isRunning
-                ? '运行中：输入内容可实时插话纠偏，或点右侧停止...'
-                : isTouchDevice
-                  ? '输入任务、/指令 或 @文件...（回车换行，点右侧按钮发送）'
-                  : '输入任务、/指令 或 @文件...（Enter 发送，Shift+Enter 换行）'
-            }
-            className="max-h-32 flex-1 resize-none bg-transparent py-1.5 text-sm text-slate-900 outline-none placeholder:text-slate-400 dark:text-slate-100 sm:max-h-44"
-          />
+              className="col-start-1 row-start-1 h-full max-h-32 min-w-0 w-full resize-none overflow-y-auto bg-transparent py-1.5 text-sm leading-5 text-slate-900 outline-none placeholder:text-slate-400 dark:text-slate-100 sm:max-h-44"
+            />
+          </div>
 
           <div className="flex shrink-0 items-center gap-1.5">
             {isRunning && (

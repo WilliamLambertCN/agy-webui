@@ -108,6 +108,82 @@ export function validateWsOrigin(
   return parsed.host.toLowerCase() === hostHeader.trim().toLowerCase();
 }
 
+function normalizeHostForProtocol(rawHost: string | undefined, protocol: 'http:' | 'https:'): string | null {
+  if (!rawHost) return null;
+  const trimmed = rawHost.trim();
+  if (!trimmed || /[\s/@\\?#]/.test(trimmed)) return null;
+  try {
+    return new URL(`${protocol}//${trimmed}`).host.toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
+function isTrustedHttpOriginUrl(
+  rawUrl: string,
+  hostHeader: string | undefined,
+  allowedOrigins: string[],
+  isHttps: boolean,
+  secFetchSite: string | undefined
+): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return false;
+  }
+
+  const normalizedOrigin = parsed.origin.toLowerCase();
+  if (allowedOrigins.some((o) => o.toLowerCase() === normalizedOrigin)) {
+    return true;
+  }
+
+  if (secFetchSite && secFetchSite !== 'same-origin' && secFetchSite !== 'none') {
+    return false;
+  }
+  if (isHttps && parsed.protocol !== 'https:') {
+    return false;
+  }
+
+  const normalizedHost = normalizeHostForProtocol(hostHeader, parsed.protocol);
+  if (!normalizedHost) return false;
+  return parsed.host.toLowerCase() === normalizedHost;
+}
+
+/**
+ * Validates that a Cookie-authenticated state-changing HTTP request originates from the same origin
+ * or an explicitly configured `ALLOWED_ORIGINS` entry (R28-01).
+ *
+ * `SameSite=Strict` still sends cookies on same-site cross-origin requests (e.g. another port on the
+ * same host or a sibling subdomain). Fails closed when no trusted origin/referer/Sec-Fetch-Site signal
+ * is present; non-browser clients should authenticate with `Authorization: Bearer`.
+ */
+export function validateCookieWriteOrigin(opts: {
+  originHeader: string | undefined;
+  refererHeader: string | undefined;
+  secFetchSiteHeader: string | undefined;
+  hostHeader: string | undefined;
+  allowedOrigins?: string[];
+  isHttps?: boolean;
+}): boolean {
+  const allowedOrigins = opts.allowedOrigins ?? [];
+  const isHttps = Boolean(opts.isHttps);
+  const rawSecFetchSite =
+    typeof opts.secFetchSiteHeader === 'string' ? opts.secFetchSiteHeader.trim().toLowerCase() : undefined;
+  const secFetchSite = rawSecFetchSite || undefined;
+
+  if (opts.originHeader !== undefined) {
+    return isTrustedHttpOriginUrl(opts.originHeader, opts.hostHeader, allowedOrigins, isHttps, secFetchSite);
+  }
+  if (opts.refererHeader !== undefined) {
+    return isTrustedHttpOriginUrl(opts.refererHeader, opts.hostHeader, allowedOrigins, isHttps, secFetchSite);
+  }
+  return secFetchSite === 'same-origin' || secFetchSite === 'none';
+}
+
 function isPlainObject(val: unknown): val is Record<string, unknown> {
   return Boolean(val) && typeof val === 'object' && !Array.isArray(val);
 }

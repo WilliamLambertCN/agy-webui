@@ -12,5 +12,5 @@ dist/
 .DS_Store
 Thumbs.db
 review/
+plans/
 AGENTS.md
-docs/DESIGN_MESSAGE_TIMING.md

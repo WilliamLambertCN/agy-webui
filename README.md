@@ -141,7 +141,7 @@ Copy [`.env.example`](.env.example) to `.env` and adjust as needed:
 | `HOST` | `127.0.0.1` | Bind address (`0.0.0.0` or Tailscale IP for remote access) |
 | `PORT` | `3080` | HTTP/WebSocket listen port |
 | `AUTH_TOKEN` | Auto-generated | Login token; auto-generates to `.agy-webui.token` when empty (warns on weak tokens) |
-| `ALLOWED_ORIGINS` | Empty | Comma-separated extra WebSocket `Origin` allowlist behind a reverse proxy (same-host always allowed) |
+| `ALLOWED_ORIGINS` | Empty | Comma-separated extra `Origin` allowlist for WebSocket upgrades and Cookie-authenticated HTTP write APIs behind a reverse proxy (same-host always allowed) |
 | `TRUST_PROXY` | `loopback` | Proxy header policy (`off` / `loopback` / `cloudflare`); `loopback` trusts only rightmost `X-Forwarded-For` from loopback; set `cloudflare` for Cloudflare Tunnel |
 | `AUTH_GLOBAL_MAX_FAILURES` | `60` | Global auth failure cap across all IPs (min `15`, protects against distributed brute-force without affecting logged-in cookies) |
 | `AUTH_GLOBAL_WINDOW_SEC` | `60` | Global auth rate-limit window in seconds (min `10`) |

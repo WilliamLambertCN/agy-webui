@@ -25,7 +25,7 @@ Cloudflare Edge (+ 可选 Cloudflare Access 身份鉴权)
 
 - **单端口架构**：生产模式（`npm run build && npm start`）下，页面、REST API（`/api/*`）和 WebSocket（`/ws`）统一由 `127.0.0.1:3080` 提供。
 - **HTTPS / WSS 自动适配**：前端根据页面协议自动切 `wss://`，且每 25 秒发送 `ping` 心跳，避免触发 Cloudflare 100 秒空闲断连；后端在回环反代下识别 `X-Forwarded-Proto: https` 自动为 Session Cookie 添加 `Secure` 属性。
-- **WebSocket Origin 校验**：支持通过 `.env` 中的 `ALLOWED_ORIGINS` 显式放行反代域名（同 `Host` 默认放行）。
+- **Origin 校验（WS + Cookie 写接口）**：支持通过 `.env` 中的 `ALLOWED_ORIGINS` 显式放行反代域名，同时覆盖 WebSocket 握手与 Cookie 认证的 HTTP 写请求（同 `Host` 默认放行）。
 - **传输压缩**：内置 `/api/*` 大 JSON 响应 `gzip` 压缩（>= 1 KB，零第三方依赖，统一输出 `Vary: Accept-Encoding`）与 WebSocket `perMessageDeflate`（>= 1 KB），大幅减小历史长会话经 Tunnel 上行传输的体积。
 - **真实 IP 限流与访问日志**：通过 `.env` 设置 `TRUST_PROXY=cloudflare` 后，仅当 TCP 直连来源为本机回环（本地 `cloudflared`）时识别 `CF-Connecting-IP` 与 `CF-IPCountry`（未显式设置时默认 `TRUST_PROXY=loopback`，仅取 `X-Forwarded-For` 最右端代理追加项，防止非 Cloudflare 反代下伪造 `CF-Connecting-IP`）；登录与 `Authorization: Bearer` 认证共享按 IPv4 / IPv6 `/64` 独立限流 + 全局失败速率上限，并在认证与 WebSocket 建连时输出 `[auth]` / `[ws]` 审计日志。
 
@@ -77,7 +77,7 @@ PORT=3080
 # 留空即可自动生成或沿用 .agy-webui.token 中的高熵随机口令
 AUTH_TOKEN=
 
-# 显式允许 Cloudflare Tunnel 域名的 WebSocket Origin（注意不要带末尾斜杠）
+# 显式允许 Cloudflare Tunnel 域名的 Origin（同时用于 WebSocket 与 Cookie 写接口，注意不要带末尾斜杠）
 ALLOWED_ORIGINS=https://agy.example.com
 
 # 显式启用 Cloudflare 回环反代头信任（读取 CF-Connecting-IP / CF-IPCountry；默认 loopback 仅读 X-Forwarded-For 最右端）
@@ -267,7 +267,7 @@ sudo systemctl status cloudflared
 | --- | --- | --- |
 | 访问域名报 **`502 Bad Gateway`** | 本机 `agy-webui` 未启动，或 Route 的 Service Type 误选了 `HTTPS` | 检查本机 `http://127.0.0.1:3080/api/auth/me` 是否返回 200；确认 Tunnel 路由指向 `HTTP` + `127.0.0.1:3080` |
 | 偶发或持续报 **`HTTP 530`（Cloudflare Error 1033）** | Cloudflare 边缘节点连不上本机 `cloudflared`（隧道进程未运行，或 QUIC/网络波动导致 1~3 秒瞬时重连；不同于 `502`，此时请求尚未到达 `agy-webui`） | 偶发一次直接重发即可（不产生重复消息）；若频繁出现，检查 `Get-Service Cloudflared` 与事件日志，国内宽带建议改用 `--protocol http2` |
-| 能打开登录页，但登录后 **WebSocket 一直断开 / 报 403** | `Origin` 与 `Host` 不匹配或未配置 `ALLOWED_ORIGINS` | 在 `.env` 中设置 `ALLOWED_ORIGINS=https://agy.example.com`（无末尾斜杠）并重启 `agy-webui` |
+| 能打开登录页，但登录后 **WebSocket 一直断开或写接口报 403** | `Origin` 与 `Host` 不匹配或未配置 `ALLOWED_ORIGINS` | 在 `.env` 中设置 `ALLOWED_ORIGINS=https://agy.example.com`（无末尾斜杠）并重启 `agy-webui` |
 | Tunnel 一直 **`Inactive`** 或频繁重连 | 所在网络限制了 QUIC（UDP 7844） | 检查本机事件查看器 `Application → Cloudflared` 日志；若提示 QUIC 超时，可改用 `--protocol http2` 启动隧道 |
 | 睡眠/休眠唤醒后网页加载卡住 | `Cloudflared` 长连接半开或 `agy-webui` 未在运行 | 手动或通过唤醒计划任务执行 `Restart-Service Cloudflared`，并检查 `agy-webui` 进程是否监听 `3080` |
 | 后台自启后提示找不到 `agy` 或模型请求失败 | 后台环境 `PATH` 缺失或未读到代理 | 在 `.env` 中写死 `AGY_BIN` 绝对路径，并确认以当前登录用户身份运行 `agy-webui`（必要时显式配置 `AGY_PROXY`） |

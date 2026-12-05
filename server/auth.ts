@@ -340,6 +340,8 @@ export class AuthService {
   requireAuth = (req: Request, res: Response, next: NextFunction): void => {
     const result = this.authenticateRequest(req);
     if (result.authenticated) {
+      res.locals.authMethod = result.method;
+      res.locals.authSessionId = result.sessionId;
       next();
       return;
     }

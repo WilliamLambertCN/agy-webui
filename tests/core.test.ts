@@ -8,9 +8,11 @@ import path from 'node:path';
 import test from 'node:test';
 import zlib from 'node:zlib';
 import express from 'express';
+import { createServer as createViteServer, loadConfigFromFile } from 'vite';
 import { WebSocket, WebSocketServer } from 'ws';
 import { api, ApiError } from '../client/lib/api.js';
-import { resolveNextChatPinnedState } from '../client/lib/chatScroll.js';
+import { resolveNextChatPinnedState, resolvePrependScrollAction } from '../client/lib/chatScroll.js';
+import { computeCtrlLeftAcrossNewline } from '../client/lib/composerKeys.js';
 import { buildElicitationContent } from '../client/lib/elicitation.js';
 import { formatToolCardTitle, parseFileLinkHref, toDisplayRelativePath } from '../client/lib/fileLinks.js';
 import {
@@ -59,7 +61,12 @@ import {
   WorkspaceError,
   WorkspaceService,
 } from '../server/workspace-service.js';
-import { createWsSessionGuard, parseClientWsMessage, validateWsOrigin } from '../server/ws-guard.js';
+import {
+  createWsSessionGuard,
+  parseClientWsMessage,
+  validateCookieWriteOrigin,
+  validateWsOrigin,
+} from '../server/ws-guard.js';
 
 test('normalizeWorkspacePath handles Windows ACP leading-slash paths and case insensitivity', () => {
   const fromSettings = normalizeWorkspacePath('D:\\Workspaces\\Demo\\agy-webui', 'win32');
@@ -701,7 +708,7 @@ test('R2-03: POST /api/auth/logout supports isolated per-device revocation (defa
     // Invalid scope fails closed with 400 without revoking either device
     const badScopeRes = await fetch(`${base}/api/auth/logout`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Cookie: devA.cookiePair },
+      headers: { 'Content-Type': 'application/json', Cookie: devA.cookiePair, Origin: base },
       body: JSON.stringify({ scope: 'everywhere' }),
     });
     assert.equal(badScopeRes.status, 400);
@@ -710,7 +717,7 @@ test('R2-03: POST /api/auth/logout supports isolated per-device revocation (defa
     // Default / scope:'current' logout on Device A revokes ONLY Device A's cookie & WS, leaving Device B alive!
     const logoutARes = await fetch(`${base}/api/auth/logout`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Cookie: devA.cookiePair },
+      headers: { 'Content-Type': 'application/json', Cookie: devA.cookiePair, Origin: base },
       body: JSON.stringify({ scope: 'current' }),
     });
     assert.equal(logoutARes.status, 200);
@@ -724,7 +731,7 @@ test('R2-03: POST /api/auth/logout supports isolated per-device revocation (defa
     assert.equal((await fetch(`${base}/api/status`, { headers: { Cookie: devC.cookiePair } })).status, 200);
     const logoutAllRes = await fetch(`${base}/api/auth/logout`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Cookie: devC.cookiePair },
+      headers: { 'Content-Type': 'application/json', Cookie: devC.cookiePair, Origin: base },
       body: JSON.stringify({ scope: 'all' }),
     });
     assert.equal(logoutAllRes.status, 200);
@@ -2187,5 +2194,536 @@ test('R26-02: api.logout enforces timeout, respects external AbortSignal cancell
     } else {
       g.fetch = origFetch;
     }
+  }
+});
+
+test('Composer Ctrl+ArrowLeft crosses newline boundary at line start while leaving mid-line navigation native', () => {
+  const sample = '第一行测试\n第二行测试\n\n第三行';
+  const line2Start = sample.indexOf('第二行'); // immediately after first '\n'
+  assert.equal(sample[line2Start - 1], '\n');
+
+  // 1. Mid-line or start-of-text -> returns null so browser native word jump runs untouched
+  assert.equal(
+    computeCtrlLeftAcrossNewline({
+      text: sample,
+      selectionStart: 0,
+      selectionEnd: 0,
+      selectionDirection: 'none',
+      shiftKey: false,
+    }),
+    null
+  );
+  assert.equal(
+    computeCtrlLeftAcrossNewline({
+      text: sample,
+      selectionStart: line2Start + 2,
+      selectionEnd: line2Start + 2,
+      selectionDirection: 'none',
+      shiftKey: false,
+    }),
+    null
+  );
+
+  // 2. Right after '\n' -> steps across '\n' onto end of previous line
+  assert.deepEqual(
+    computeCtrlLeftAcrossNewline({
+      text: sample,
+      selectionStart: line2Start,
+      selectionEnd: line2Start,
+      selectionDirection: 'none',
+      shiftKey: false,
+    }),
+    { start: line2Start - 1, end: line2Start - 1, direction: 'none' }
+  );
+
+  // 3. Consecutive blank lines -> crosses each '\n' cleanly without stalling
+  const line4Start = sample.indexOf('第三行');
+  const step1 = computeCtrlLeftAcrossNewline({
+    text: sample,
+    selectionStart: line4Start,
+    selectionEnd: line4Start,
+    selectionDirection: 'none',
+    shiftKey: false,
+  });
+  assert.deepEqual(step1, { start: line4Start - 1, end: line4Start - 1, direction: 'none' });
+  const step2 = computeCtrlLeftAcrossNewline({
+    text: sample,
+    selectionStart: step1!.start,
+    selectionEnd: step1!.end,
+    selectionDirection: 'none',
+    shiftKey: false,
+  });
+  assert.deepEqual(step2, { start: line4Start - 2, end: line4Start - 2, direction: 'none' });
+
+  // 4. Ctrl+Shift+ArrowLeft extends backward selection across '\n' and shrinks forward selection across '\n'
+  assert.deepEqual(
+    computeCtrlLeftAcrossNewline({
+      text: sample,
+      selectionStart: line2Start,
+      selectionEnd: line2Start + 3,
+      selectionDirection: 'backward',
+      shiftKey: true,
+    }),
+    { start: line2Start - 1, end: line2Start + 3, direction: 'backward' }
+  );
+  assert.deepEqual(
+    computeCtrlLeftAcrossNewline({
+      text: sample,
+      selectionStart: 2,
+      selectionEnd: line2Start,
+      selectionDirection: 'forward',
+      shiftKey: true,
+    }),
+    { start: 2, end: line2Start - 1, direction: 'forward' }
+  );
+});
+
+test('R28-01: Cookie-authenticated write routes enforce trusted Origin/Sec-Fetch-Site while allowing same-origin, ALLOWED_ORIGINS, and Bearer clients', async () => {
+  // 1. Unit matrix for validateCookieWriteOrigin
+  assert.equal(
+    validateCookieWriteOrigin({
+      originHeader: 'http://127.0.0.1:3080',
+      refererHeader: undefined,
+      secFetchSiteHeader: 'same-origin',
+      hostHeader: '127.0.0.1:3080',
+    }),
+    true
+  );
+  // Same-origin non-HTTPS LAN IP (browsers omit Sec-Fetch-Site on non-trustworthy origins)
+  assert.equal(
+    validateCookieWriteOrigin({
+      originHeader: 'http://192.168.1.5:3080',
+      refererHeader: undefined,
+      secFetchSiteHeader: undefined,
+      hostHeader: '192.168.1.5:3080',
+    }),
+    true
+  );
+  // Default HTTPS port normalization
+  assert.equal(
+    validateCookieWriteOrigin({
+      originHeader: 'https://agy.example.com',
+      refererHeader: undefined,
+      secFetchSiteHeader: 'same-origin',
+      hostHeader: 'agy.example.com:443',
+      isHttps: true,
+    }),
+    true
+  );
+  // Same-site cross-origin (different port or sibling subdomain) MUST be rejected
+  assert.equal(
+    validateCookieWriteOrigin({
+      originHeader: 'http://127.0.0.1:5173',
+      refererHeader: undefined,
+      secFetchSiteHeader: 'same-site',
+      hostHeader: '127.0.0.1:3080',
+    }),
+    false
+  );
+  assert.equal(
+    validateCookieWriteOrigin({
+      originHeader: 'https://evil.example.com',
+      refererHeader: undefined,
+      secFetchSiteHeader: 'same-site',
+      hostHeader: 'agy.example.com',
+      isHttps: true,
+    }),
+    false
+  );
+  // Cross-scheme downgrade on same host MUST be rejected
+  assert.equal(
+    validateCookieWriteOrigin({
+      originHeader: 'http://agy.example.com',
+      refererHeader: undefined,
+      secFetchSiteHeader: 'cross-site',
+      hostHeader: 'agy.example.com',
+      isHttps: true,
+    }),
+    false
+  );
+  // Null origin and missing source headers MUST fail closed
+  assert.equal(
+    validateCookieWriteOrigin({
+      originHeader: 'null',
+      refererHeader: undefined,
+      secFetchSiteHeader: undefined,
+      hostHeader: '127.0.0.1:3080',
+    }),
+    false
+  );
+  assert.equal(
+    validateCookieWriteOrigin({
+      originHeader: undefined,
+      refererHeader: undefined,
+      secFetchSiteHeader: undefined,
+      hostHeader: '127.0.0.1:3080',
+    }),
+    false
+  );
+  // Referer fallback when Origin is absent
+  assert.equal(
+    validateCookieWriteOrigin({
+      originHeader: undefined,
+      refererHeader: 'http://127.0.0.1:3080/chat',
+      secFetchSiteHeader: undefined,
+      hostHeader: '127.0.0.1:3080',
+    }),
+    true
+  );
+  assert.equal(
+    validateCookieWriteOrigin({
+      originHeader: undefined,
+      refererHeader: 'http://127.0.0.1:5173/evil',
+      secFetchSiteHeader: undefined,
+      hostHeader: '127.0.0.1:3080',
+    }),
+    false
+  );
+  // Explicit ALLOWED_ORIGINS behind reverse proxy
+  assert.equal(
+    validateCookieWriteOrigin({
+      originHeader: 'https://agy.example.com',
+      refererHeader: undefined,
+      secFetchSiteHeader: 'same-origin',
+      hostHeader: '127.0.0.1:3080',
+      allowedOrigins: ['https://agy.example.com'],
+    }),
+    true
+  );
+
+  // 2. End-to-end route enforcement on /api/updates/*, /api/sessions/:id/cancel, and /api/auth/logout
+  const token = 'r2801-strong-secret-token-123456';
+  const auth = new AuthService(token);
+  let cliUpdateCalls = 0;
+  let webuiUpdateCalls = 0;
+  let confirmPendingCalls = 0;
+  let cancelCalls = 0;
+
+  const app = express();
+  app.use(express.json());
+  app.use(
+    '/api',
+    createApiRouter({
+      config: {
+        agySettingsPath: '',
+        processPerSession: false,
+        allowedOrigins: ['https://trusted-proxy.example.com'],
+        trustProxy: 'loopback',
+      } as unknown as ServerConfig,
+      auth,
+      acp: { getStatus: () => ({ connected: true, serverName: 'Test', version: '1.0', stderrTail: [] }) } as never,
+      cli: {
+        getVersion: async () => '1.0',
+        getDefaultSessionOptions: () => ({ configOptions: [], modes: { currentModeId: 'default', availableModes: [] } }),
+      } as never,
+      workspaces: { listTrusted: () => [] } as never,
+      sessions: {
+        getLearnedDefaults: () => ({ configOptions: null, modes: null }),
+        cancelTurn: async () => {
+          cancelCalls += 1;
+        },
+      } as never,
+      updates: {
+        isUpdating: () => false,
+        isCliMaintenanceActive: () => false,
+        startCliUpdate: async () => {
+          cliUpdateCalls += 1;
+          return { state: 'running', target: 'cli', jobId: 'job-cli' };
+        },
+        startWebuiUpdate: async () => {
+          webuiUpdateCalls += 1;
+          return { state: 'running', target: 'webui', jobId: 'job-webui' };
+        },
+        confirmPendingWebuiCleanup: async () => {
+          confirmPendingCalls += 1;
+          return { ok: true };
+        },
+      } as never,
+    })
+  );
+
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const addr = server.address();
+    assert.ok(addr && typeof addr === 'object');
+    const base = `http://127.0.0.1:${addr.port}`;
+    const cookieHeader = `agy_webui_session=${auth.createSessionCookieValue()}`;
+    const crossPortOrigin = `http://127.0.0.1:${addr.port === 5173 ? 5174 : 5173}`;
+
+    // Same-site cross-origin Cookie POSTs MUST be rejected with 403 and NEVER invoke handlers
+    for (const endpoint of [
+      '/api/updates/cli',
+      '/api/updates/webui',
+      '/api/updates/webui/confirm-pending',
+      '/api/sessions/s1/cancel',
+      '/api/auth/logout',
+    ]) {
+      const res = await fetch(`${base}${endpoint}`, {
+        method: 'POST',
+        headers: { Cookie: cookieHeader, Origin: crossPortOrigin, 'Sec-Fetch-Site': 'same-site' },
+      });
+      assert.equal(res.status, 403, `Expected 403 for cross-origin cookie POST ${endpoint}`);
+    }
+    // Missing Origin/Referer/Sec-Fetch-Site on Cookie POST also fails closed
+    const missingOriginRes = await fetch(`${base}/api/updates/cli`, {
+      method: 'POST',
+      headers: { Cookie: cookieHeader },
+    });
+    assert.equal(missingOriginRes.status, 403);
+    assert.equal(cliUpdateCalls, 0);
+    assert.equal(webuiUpdateCalls, 0);
+    assert.equal(confirmPendingCalls, 0);
+    assert.equal(cancelCalls, 0);
+    // Session cookie was NOT revoked by cross-origin /api/auth/logout attempt
+    assert.equal((await fetch(`${base}/api/status`, { headers: { Cookie: cookieHeader } })).status, 200);
+
+    // Same-origin Cookie POSTs succeed cleanly
+    assert.equal(
+      (await fetch(`${base}/api/updates/cli`, { method: 'POST', headers: { Cookie: cookieHeader, Origin: base } }))
+        .status,
+      202
+    );
+    assert.equal(
+      (await fetch(`${base}/api/updates/webui`, { method: 'POST', headers: { Cookie: cookieHeader, Origin: base } }))
+        .status,
+      202
+    );
+    // Explicitly allowlisted proxy origin succeeds cleanly
+    assert.equal(
+      (
+        await fetch(`${base}/api/updates/webui/confirm-pending`, {
+          method: 'POST',
+          headers: { Cookie: cookieHeader, Origin: 'https://trusted-proxy.example.com' },
+        })
+      ).status,
+      200
+    );
+    assert.equal(cliUpdateCalls, 1);
+    assert.equal(webuiUpdateCalls, 1);
+    assert.equal(confirmPendingCalls, 1);
+
+    // Bearer-authenticated clients succeed without Origin and even with an unrelated Origin
+    assert.equal(
+      (
+        await fetch(`${base}/api/updates/cli`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}` },
+        })
+      ).status,
+      202
+    );
+    assert.equal(
+      (
+        await fetch(`${base}/api/updates/webui`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}`, Origin: crossPortOrigin },
+        })
+      ).status,
+      202
+    );
+    assert.equal(cliUpdateCalls, 2);
+    assert.equal(webuiUpdateCalls, 2);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test('R28-02: resolvePrependScrollAction honors live pin intent after sending a message and preserves reading position only while unpinned', () => {
+  // 1. Delayed history arrives AFTER user sent a message (now pinned at bottom) and turn already ended -> MUST stay pinned at bottom
+  assert.deepEqual(
+    resolvePrependScrollAction({
+      isCurrentlyPinned: true,
+      hasNewUserMessage: false,
+      currentScrollTop: 4200,
+      currentScrollHeight: 6800,
+      prevScrollHeight: 5000,
+      prevAnchorOffset: 44,
+      nextAnchorOffset: 1844,
+    }),
+    { kind: 'pin_bottom' }
+  );
+
+  // 2. History prepend and newly sent user message flush in the same render -> MUST pin to bottom
+  assert.deepEqual(
+    resolvePrependScrollAction({
+      isCurrentlyPinned: false,
+      hasNewUserMessage: true,
+      currentScrollTop: 80,
+      currentScrollHeight: 4500,
+      prevScrollHeight: 2000,
+      prevAnchorOffset: 44,
+      nextAnchorOffset: 1844,
+    }),
+    { kind: 'pin_bottom' }
+  );
+
+  // 3. User stayed unpinned browsing history (even after scrolling from 80 -> 500 while streaming grew bottom) ->
+  // shifts LIVE scrollTop by exact anchor DOM displacement, never jumping back to stale request-time scrollTop
+  assert.deepEqual(
+    resolvePrependScrollAction({
+      isCurrentlyPinned: false,
+      hasNewUserMessage: false,
+      currentScrollTop: 500,
+      currentScrollHeight: 4300, // +1800 prepended top + 500 streamed bottom
+      prevScrollHeight: 2000,
+      prevAnchorOffset: 44,
+      nextAnchorOffset: 1844,
+    }),
+    { kind: 'preserve_position', nextScrollTop: 2300 }
+  );
+
+  // 4. Layout-less fallback (e.g. null anchor offsets) uses delta against live prevScrollHeight
+  assert.deepEqual(
+    resolvePrependScrollAction({
+      isCurrentlyPinned: false,
+      hasNewUserMessage: false,
+      currentScrollTop: 120,
+      currentScrollHeight: 3400,
+      prevScrollHeight: 2000,
+      prevAnchorOffset: null,
+      nextAnchorOffset: null,
+    }),
+    { kind: 'preserve_position', nextScrollTop: 1520 }
+  );
+});
+
+test('R29-01: Default Vite dev proxy preserves Host header so same-origin Cookie writes succeed while cross-origin writes stay blocked', async () => {
+  const projectRoot = resolveProjectRoot();
+  const loaded = await loadConfigFromFile(
+    { command: 'serve', mode: 'development' },
+    path.join(projectRoot, 'vite.config.ts')
+  );
+  assert.ok(loaded?.config, 'Expected vite.config.ts to load cleanly');
+
+  const apiProxy = loaded.config.server?.proxy?.['/api'];
+  assert.ok(
+    apiProxy && typeof apiProxy === 'object',
+    'Vite /api proxy must use an object config (string shorthand forces changeOrigin: true)'
+  );
+  assert.equal(apiProxy.changeOrigin, false);
+
+  const wsProxy = loaded.config.server?.proxy?.['/ws'];
+  assert.ok(wsProxy && typeof wsProxy === 'object');
+  assert.equal(wsProxy.changeOrigin, false);
+
+  const token = 'r2901-strong-secret-token-123456';
+  const auth = new AuthService(token);
+  let cliUpdateCalls = 0;
+  let cancelCalls = 0;
+
+  const app = express();
+  app.use(express.json());
+  app.use(
+    '/api',
+    createApiRouter({
+      config: {
+        agySettingsPath: '',
+        processPerSession: false,
+        allowedOrigins: [],
+        trustProxy: 'loopback',
+      } as unknown as ServerConfig,
+      auth,
+      acp: { getStatus: () => ({ connected: true, serverName: 'Test', version: '1.0', stderrTail: [] }) } as never,
+      cli: {
+        getVersion: async () => '1.0',
+        getDefaultSessionOptions: () => ({ configOptions: [], modes: { currentModeId: 'default', availableModes: [] } }),
+      } as never,
+      workspaces: { listTrusted: () => [] } as never,
+      sessions: {
+        getLearnedDefaults: () => ({ configOptions: null, modes: null }),
+        cancelTurn: async () => {
+          cancelCalls += 1;
+        },
+      } as never,
+      updates: {
+        isUpdating: () => false,
+        isCliMaintenanceActive: () => false,
+        startCliUpdate: async () => {
+          cliUpdateCalls += 1;
+          return { state: 'running', target: 'cli', jobId: 'job-cli' };
+        },
+      } as never,
+    })
+  );
+
+  const backend = http.createServer(app);
+  await new Promise<void>((resolve) => backend.listen(0, '127.0.0.1', resolve));
+  const backendAddr = backend.address();
+  assert.ok(backendAddr && typeof backendAddr === 'object');
+
+  const viteServer = await createViteServer({
+    configFile: false,
+    root: path.join(projectRoot, 'client'),
+    logLevel: 'silent',
+    server: {
+      host: '127.0.0.1',
+      port: 0,
+      hmr: false,
+      proxy: {
+        '/api': {
+          ...apiProxy,
+          target: `http://127.0.0.1:${backendAddr.port}`,
+        },
+      },
+    },
+  });
+
+  try {
+    await viteServer.listen();
+    const viteAddr = viteServer.httpServer?.address();
+    assert.ok(viteAddr && typeof viteAddr === 'object');
+    const viteBase = `http://127.0.0.1:${viteAddr.port}`;
+
+    // 1. Login via Vite dev proxy
+    const loginRes = await fetch(`${viteBase}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: viteBase, 'Sec-Fetch-Site': 'same-origin' },
+      body: JSON.stringify({ token }),
+    });
+    assert.equal(loginRes.status, 200);
+    const cookiePair = (loginRes.headers.get('set-cookie') || '').split(';')[0];
+    assert.ok(cookiePair.startsWith('agy_webui_session='));
+
+    // 2. Auth probe succeeds
+    const meRes = await fetch(`${viteBase}/api/auth/me`, { headers: { Cookie: cookiePair } });
+    assert.equal(meRes.status, 200);
+    assert.deepEqual(await meRes.json(), { authenticated: true });
+
+    // 3. Same-origin Cookie writes through Vite dev proxy succeed (Host preserved)
+    const updateRes = await fetch(`${viteBase}/api/updates/cli`, {
+      method: 'POST',
+      headers: { Cookie: cookiePair, Origin: viteBase, 'Sec-Fetch-Site': 'same-origin' },
+    });
+    assert.equal(updateRes.status, 202);
+    const cancelRes = await fetch(`${viteBase}/api/sessions/s1/cancel`, {
+      method: 'POST',
+      headers: { Cookie: cookiePair, Origin: viteBase, 'Sec-Fetch-Site': 'same-origin' },
+    });
+    assert.equal(cancelRes.status, 200);
+    assert.equal(cliUpdateCalls, 1);
+    assert.equal(cancelCalls, 1);
+
+    // 4. Cross-origin Cookie writes through Vite dev proxy are STILL rejected with 403
+    const crossOrigin = `http://127.0.0.1:${viteAddr.port === 5999 ? 5998 : 5999}`;
+    const evilRes = await fetch(`${viteBase}/api/updates/cli`, {
+      method: 'POST',
+      headers: { Cookie: cookiePair, Origin: crossOrigin, 'Sec-Fetch-Site': 'same-site' },
+    });
+    assert.equal(evilRes.status, 403);
+    assert.equal(cliUpdateCalls, 1);
+
+    // 5. Same-origin Cookie logout through Vite dev proxy succeeds
+    const logoutRes = await fetch(`${viteBase}/api/auth/logout`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookiePair, Origin: viteBase, 'Sec-Fetch-Site': 'same-origin' },
+      body: JSON.stringify({ scope: 'current' }),
+    });
+    assert.equal(logoutRes.status, 200);
+    const meAfter = await fetch(`${viteBase}/api/auth/me`, { headers: { Cookie: cookiePair } });
+    assert.deepEqual(await meAfter.json(), { authenticated: false });
+  } finally {
+    await viteServer.close();
+    await new Promise<void>((resolve) => backend.close(() => resolve()));
   }
 });

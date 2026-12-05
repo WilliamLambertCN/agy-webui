@@ -30,7 +30,11 @@ import type {
   TurnFinishStatus,
 } from '@shared/protocol';
 import { api } from '../lib/api';
-import { CHAT_REPIN_BOTTOM_PX, resolveNextChatPinnedState } from '../lib/chatScroll';
+import {
+  CHAT_REPIN_BOTTOM_PX,
+  resolveNextChatPinnedState,
+  resolvePrependScrollAction,
+} from '../lib/chatScroll';
 import { copyText } from '../lib/clipboard';
 import { formatToolCardTitle, toDisplayRelativePath } from '../lib/fileLinks';
 import {
@@ -284,17 +288,21 @@ export function ChatArea({
   onPreviewImage,
 }: ChatAreaProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const contentRef = useRef<HTMLDivElement | null>(null);
   const pinnedToBottomRef = useRef(true);
   const prevClientHeightRef = useRef(0);
   const lastScrollTopRef = useRef(0);
+  const isRunningRef = useRef(Boolean(session?.isRunning));
+  const lastUserMessageIdRef = useRef<string | null>(null);
   const smoothRafRef = useRef<number | null>(null);
   const smoothScrollingRef = useRef(false);
   const prependAnchorRef = useRef<{
     firstId: string;
+    firstOffsetTop: number | null;
     scrollHeight: number;
-    scrollTop: number;
-    wasPinned: boolean;
   } | null>(null);
+  const prevScrollHeightRef = useRef(0);
+  const wasLoadingOlderRef = useRef(false);
   const autoFillRoundsRef = useRef(0);
   const currentSessionIdRef = useRef<string | undefined>(undefined);
   const onLoadOlderRef = useRef(onLoadOlderMessages);
@@ -304,8 +312,25 @@ export function ChatArea({
   useEffect(() => {
     onLoadOlderRef.current = onLoadOlderMessages;
   }, [onLoadOlderMessages]);
+  useEffect(() => {
+    isRunningRef.current = Boolean(session?.isRunning);
+  }, [session?.isRunning]);
   const [pinnedToBottom, setPinnedToBottom] = useState(true);
   const hasSessionContainer = !sessionLoading && Boolean(session);
+
+  const measureMessageOffsetInContent = useCallback((messageId: string): number | null => {
+    const contentEl = contentRef.current;
+    if (!contentEl) return null;
+    const contentRect = contentEl.getBoundingClientRect();
+    if (contentRect.height <= 0) return null;
+    for (let i = 0; i < contentEl.children.length; i += 1) {
+      const child = contentEl.children[i];
+      if (child instanceof HTMLElement && child.dataset.messageId === messageId) {
+        return child.getBoundingClientRect().top - contentRect.top;
+      }
+    }
+    return null;
+  }, []);
 
   const triggerLoadOlder = () => {
     if (!session?.hasMoreMessages || loadingOlderMessages) return;
@@ -314,9 +339,8 @@ export function ChatArea({
     if (el && firstId) {
       prependAnchorRef.current = {
         firstId,
+        firstOffsetTop: measureMessageOffsetInContent(firstId),
         scrollHeight: el.scrollHeight,
-        scrollTop: el.scrollTop,
-        wasPinned: pinnedToBottomRef.current,
       };
     }
     onLoadOlderMessages();
@@ -477,7 +501,8 @@ export function ChatArea({
     smoothRafRef.current = window.requestAnimationFrame(step);
   };
 
-  // Follow container height changes (mobile keyboard open/close, composer wrap, approval bar) when pinned at bottom
+  // Follow container height changes (mobile keyboard open/close, composer wrap, approval bar) when pinned at bottom,
+  // and follow inner content height growth (e.g. async layout/font/wrap shifts) while actively streaming.
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
@@ -485,15 +510,34 @@ export function ChatArea({
     lastScrollTopRef.current = el.scrollTop;
     if (typeof ResizeObserver === 'undefined') return;
 
-    const ro = new ResizeObserver(() => {
-      const nextH = el.clientHeight;
-      const prevH = prevClientHeightRef.current;
-      prevClientHeightRef.current = nextH;
-      if (nextH !== prevH && pinnedToBottomRef.current && !smoothScrollingRef.current) {
+    const ro = new ResizeObserver((entries) => {
+      let shouldPin = false;
+      for (const entry of entries) {
+        if (entry.target === el) {
+          const nextH = el.clientHeight;
+          const prevH = prevClientHeightRef.current;
+          prevClientHeightRef.current = nextH;
+          if (nextH !== prevH && pinnedToBottomRef.current && !smoothScrollingRef.current) {
+            shouldPin = true;
+          }
+        } else if (
+          entry.target === contentRef.current &&
+          pinnedToBottomRef.current &&
+          !smoothScrollingRef.current &&
+          isRunningRef.current
+        ) {
+          shouldPin = true;
+        }
+      }
+      if (shouldPin) {
         pinScrollToBottom(el);
       }
+      prevScrollHeightRef.current = el.scrollHeight;
     });
     ro.observe(el);
+    if (contentRef.current) {
+      ro.observe(contentRef.current);
+    }
     return () => ro.disconnect();
   }, [hasSessionContainer, pinScrollToBottom]);
 
@@ -502,41 +546,110 @@ export function ChatArea({
     cancelSmoothScroll();
     prependAnchorRef.current = null;
     autoFillRoundsRef.current = 0;
+    const msgs = session?.messages;
+    let tailUserId: string | null = null;
+    if (msgs) {
+      for (let i = msgs.length - 1; i >= 0; i -= 1) {
+        if (msgs[i].role === 'user') {
+          tailUserId = msgs[i].id;
+          break;
+        }
+      }
+    }
+    lastUserMessageIdRef.current = tailUserId;
     if (!hasSessionContainer) return;
     const el = containerRef.current;
     if (!el) return;
     pinScrollToBottom(el);
     prevClientHeightRef.current = el.clientHeight;
+    prevScrollHeightRef.current = el.scrollHeight;
     pinnedToBottomRef.current = true;
     setPinnedToBottom(true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- Only reset tailUserId when switching sessions / remounting
   }, [session?.sessionId, hasSessionContainer, cancelSmoothScroll, pinScrollToBottom]);
 
-  // Synchronously preserve scroll position on prepend OR stay pinned at bottom as messages/status stream in
+  // Clear any unconsumed prepend anchor once a pagination request finishes (e.g. error or empty page)
+  useEffect(() => {
+    if (wasLoadingOlderRef.current && !loadingOlderMessages) {
+      prependAnchorRef.current = null;
+    }
+    wasLoadingOlderRef.current = loadingOlderMessages;
+  }, [loadingOlderMessages]);
+
+  // Synchronously preserve scroll position on prepend, auto-pin on newly sent user messages,
+  // or stay pinned at bottom as messages/status stream in
   useLayoutEffect(() => {
     const el = containerRef.current;
     if (!el) return;
-    const anchor = prependAnchorRef.current;
     const msgs = session?.messages;
-    if (anchor && msgs && msgs.length > 0 && msgs[0].id !== anchor.firstId && msgs.some((m) => m.id === anchor.firstId)) {
-      if (anchor.wasPinned) {
+
+    let tailUserId: string | null = null;
+    if (msgs) {
+      for (let i = msgs.length - 1; i >= 0; i -= 1) {
+        if (msgs[i].role === 'user') {
+          tailUserId = msgs[i].id;
+          break;
+        }
+      }
+    }
+    const hasNewUserMessage = Boolean(tailUserId && tailUserId !== lastUserMessageIdRef.current);
+    if (hasNewUserMessage) {
+      lastUserMessageIdRef.current = tailUserId;
+    }
+
+    const anchor = prependAnchorRef.current;
+    const isPrepend = Boolean(
+      anchor &&
+        msgs &&
+        msgs.length > 0 &&
+        msgs[0].id !== anchor.firstId &&
+        msgs.some((m) => m.id === anchor.firstId)
+    );
+    if (isPrepend && anchor) {
+      const action = resolvePrependScrollAction({
+        isCurrentlyPinned: pinnedToBottomRef.current,
+        hasNewUserMessage,
+        currentScrollTop: el.scrollTop,
+        currentScrollHeight: el.scrollHeight,
+        prevScrollHeight: prevScrollHeightRef.current > 0 ? prevScrollHeightRef.current : anchor.scrollHeight,
+        prevAnchorOffset: anchor.firstOffsetTop,
+        nextAnchorOffset: measureMessageOffsetInContent(anchor.firstId),
+      });
+      prependAnchorRef.current = null;
+      if (action.kind === 'pin_bottom') {
+        cancelSmoothScroll();
+        pinnedToBottomRef.current = true;
+        setPinnedToBottom(true);
         pinScrollToBottom(el);
       } else {
-        const deltaH = el.scrollHeight - anchor.scrollHeight;
-        el.scrollTop = anchor.scrollTop + Math.max(0, deltaH);
+        el.scrollTop = action.nextScrollTop;
         lastScrollTopRef.current = el.scrollTop;
       }
-      prependAnchorRef.current = null;
+      prevScrollHeightRef.current = el.scrollHeight;
       return;
     }
 
-    if (!pinnedToBottomRef.current || smoothScrollingRef.current) return;
-    pinScrollToBottom(el);
+    if (hasNewUserMessage) {
+      cancelSmoothScroll();
+      pinnedToBottomRef.current = true;
+      setPinnedToBottom(true);
+      pinScrollToBottom(el);
+      prevScrollHeightRef.current = el.scrollHeight;
+      return;
+    }
+
+    if (pinnedToBottomRef.current && !smoothScrollingRef.current) {
+      pinScrollToBottom(el);
+    }
+    prevScrollHeightRef.current = el.scrollHeight;
   }, [
     session?.messages,
     session?.isRunning,
     session?.lastError,
     session?.pendingPermissions?.length,
     session?.pendingElicitations?.length,
+    cancelSmoothScroll,
+    measureMessageOffsetInContent,
     pinScrollToBottom,
   ]);
 
@@ -552,9 +665,8 @@ export function ChatArea({
       if (firstId) {
         prependAnchorRef.current = {
           firstId,
+          firstOffsetTop: measureMessageOffsetInContent(firstId),
           scrollHeight: el.scrollHeight,
-          scrollTop: el.scrollTop,
-          wasPinned: pinnedToBottomRef.current,
         };
       }
       const reqSid = session.sessionId;
@@ -572,6 +684,7 @@ export function ChatArea({
     session?.messages,
     session?.hasMoreMessages,
     loadingOlderMessages,
+    measureMessageOffsetInContent,
   ]);
 
   if (sessionLoading) {
@@ -664,7 +777,7 @@ export function ChatArea({
         style={{ overflowAnchor: 'none' }}
         className="h-full overflow-y-auto px-3 py-4 sm:px-6"
       >
-        <div className="mx-auto max-w-4xl space-y-5 pb-6">
+        <div ref={contentRef} className="mx-auto max-w-4xl space-y-5 pb-6">
           {session.messages.length > 0 && session.hasMoreMessages && (
             <div className="flex justify-center">
               <button
@@ -804,7 +917,7 @@ const MessageBubble = React.memo(function MessageBubble({
   if (message.role === 'user') {
     const userTimeLabel = formatMessageTime(message.timestamp);
     return (
-      <div className="flex flex-col items-end">
+      <div data-message-id={message.id} className="flex flex-col items-end">
         <div className="max-w-[90%] space-y-2 rounded-2xl rounded-tr-sm border border-[#c7dffb] bg-[#e8f3fe] px-4 py-2.5 text-sm text-slate-900 shadow-xs selection:bg-blue-500/30 dark:border-[#2a3f63] dark:bg-[#1a2942] dark:text-slate-100 dark:selection:bg-sky-400/35 sm:max-w-[78%]">
           {message.blocks.map((block) => {
             if (block.kind === 'text') {
@@ -941,7 +1054,7 @@ const MessageBubble = React.memo(function MessageBubble({
       : '';
 
   return (
-    <div className="space-y-2.5">
+    <div data-message-id={message.id} className="space-y-2.5">
       {message.blocks.map((block) => {
         if (block.kind === 'thought') {
           return (

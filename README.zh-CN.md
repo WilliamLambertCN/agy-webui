@@ -140,7 +140,7 @@ npm run start:lan  # 等价于 node dist/server/server/index.js --host 0.0.0.0
 | `HOST` | `127.0.0.1` | 监听地址；远程访问设为 `0.0.0.0` 或你的 Tailscale IP |
 | `PORT` | `3080` | 监听端口 |
 | `AUTH_TOKEN` | 自动生成 | 登录口令；留空自动生成高熵口令并保存到 `.agy-webui.token`（弱口令会打印安全警告） |
-| `ALLOWED_ORIGINS` | 空 | 反向代理场景下额外允许的 WebSocket `Origin` 白名单（逗号分隔）；同 Host 默认放行 |
+| `ALLOWED_ORIGINS` | 空 | 反向代理场景下额外允许的 `Origin` 白名单（逗号分隔，同时作用于 WebSocket 握手与 Cookie 认证的 HTTP 写接口）；同 Host 默认放行 |
 | `TRUST_PROXY` | `loopback` | 反代请求头信任模式（`off` / `loopback` / `cloudflare`）；`loopback` 仅认本机回环代理追加的最右端 `X-Forwarded-For`，Cloudflare Tunnel 请显式设为 `cloudflare` 以信任 `CF-Connecting-IP` / `CF-IPCountry` |
 | `AUTH_GLOBAL_MAX_FAILURES` | `60` | 全站认证失败全局限流阈值（最小 `15`，防止多 IP 分布式爆破，不影响已登录 Cookie 会话） |
 | `AUTH_GLOBAL_WINDOW_SEC` | `60` | 全站认证失败限流时间窗口（秒，最小 `10`） |

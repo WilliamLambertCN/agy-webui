@@ -2855,9 +2855,10 @@ test('R08-02 & R08-03: Trust revocation isolates background streams/ACP requests
     await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', () => resolve()));
     try {
       const { port } = srv.address() as { port: number };
-      const res = await fetch(`http://127.0.0.1:${port}/api/auth/logout`, {
+      const base = `http://127.0.0.1:${port}`;
+      const res = await fetch(`${base}/api/auth/logout`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Cookie: `agy_webui_session=${cookie3}` },
+        headers: { 'Content-Type': 'application/json', Cookie: `agy_webui_session=${cookie3}`, Origin: base },
         body: JSON.stringify({ scope: 'all' }),
       });
       assert.equal(res.status, 500);
