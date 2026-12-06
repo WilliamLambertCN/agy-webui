@@ -1,6 +1,6 @@
 {
   "name": "agy-webui",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "private": true,
   "license": "MIT",
   "description": "Self-hosted WebUI for Google Antigravity CLI via official ACP stdio protocol",
