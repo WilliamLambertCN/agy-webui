@@ -1,3 +1,5 @@
+import type { QuotaBucket, UsageSummary } from '@shared/protocol';
+
 export function formatTokens(n: number): string {
   if (!Number.isFinite(n) || n <= 0) return '0';
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2).replace(/\.00$/, '')}M`;
@@ -67,11 +69,11 @@ export function formatLiveDuration(ms: number): string {
   return formatDuration(ms);
 }
 
-export function formatResetCountdown(resetIso: string | undefined): string {
+export function formatResetCountdown(resetIso: string | undefined, nowMs = Date.now()): string {
   if (!resetIso || resetIso.startsWith('1970-')) return '未消耗';
   const target = Date.parse(resetIso);
   if (!Number.isFinite(target)) return '';
-  const diffSec = Math.max(0, Math.floor((target - Date.now()) / 1000));
+  const diffSec = Math.max(0, Math.floor((target - nowMs) / 1000));
   if (diffSec === 0) return '即将刷新';
   const days = Math.floor(diffSec / 86400);
   const hours = Math.floor((diffSec % 86400) / 3600);
@@ -79,6 +81,98 @@ export function formatResetCountdown(resetIso: string | undefined): string {
   if (days > 0) return `${days}d ${hours}h 后刷新`;
   if (hours > 0) return `${hours}h ${mins}m 后刷新`;
   return `${Math.max(1, mins)}m 后刷新`;
+}
+
+export interface DisplayUsageState {
+  usage: UsageSummary | null;
+  /** True when at least one 5H/7D bucket crossed its resetTime and was locally restored to 100% for display. */
+  hasLocalReset: boolean;
+  /** Earliest future bucket reset timestamp in epoch ms (null if none), for zero-polling boundary updates. */
+  nextResetAtMs: number | null;
+}
+
+const MAX_BROWSER_TIMEOUT_MS = 2_147_483_647;
+
+/**
+ * Computes the one-shot setTimeout delay (ms) to wake up right after an absolute `nextResetAtMs` timestamp.
+ * Using an absolute deadline instead of a render-time relative delay guarantees delayed snapshots never
+ * accumulate elapsed wait time onto the scheduled timer (R30-01).
+ */
+export function computeNextQuotaTimerDelayMs(
+  nextResetAtMs: number | null,
+  nowMs = Date.now(),
+  bufferMs = 250
+): number | null {
+  if (nextResetAtMs === null || !Number.isFinite(nextResetAtMs)) return null;
+  const remainingMs = nextResetAtMs - nowMs;
+  if (remainingMs <= 0) return 0;
+  return Math.min(remainingMs + bufferMs, MAX_BROWSER_TIMEOUT_MS);
+}
+
+function resolveQuotaBucketForDisplay(
+  bucket: QuotaBucket | undefined,
+  nowMs: number,
+  tracker: { hasLocalReset: boolean; earliestResetAtMs: number | null }
+): QuotaBucket | undefined {
+  if (!bucket) return undefined;
+  if (!bucket.resetTime || bucket.resetTime.startsWith('1970-')) return bucket;
+  const resetMs = Date.parse(bucket.resetTime);
+  if (!Number.isFinite(resetMs)) return bucket;
+  if (nowMs >= resetMs) {
+    tracker.hasLocalReset = true;
+    return {
+      ...bucket,
+      remainingFraction: 1,
+      remainingPercent: 100,
+      resetTime: '',
+    };
+  }
+  if (tracker.earliestResetAtMs === null || resetMs < tracker.earliestResetAtMs) {
+    tracker.earliestResetAtMs = resetMs;
+  }
+  return bucket;
+}
+
+/**
+ * Computes display-only quota state without mutating cached server UsageSummary.
+ * When a 5H or 7D bucket's `resetTime` has already elapsed and no fresher cache has arrived,
+ * restores that bucket's displayed remaining quota to 100% and clears its stale `resetTime`.
+ */
+export function resolveDisplayUsage(
+  usage: UsageSummary | null,
+  nowMs = Date.now()
+): DisplayUsageState {
+  if (!usage) {
+    return { usage: null, hasLocalReset: false, nextResetAtMs: null };
+  }
+  const tracker: { hasLocalReset: boolean; earliestResetAtMs: number | null } = {
+    hasLocalReset: false,
+    earliestResetAtMs: null,
+  };
+  const groups = usage.groups.map((g) => ({
+    ...g,
+    buckets: g.buckets.map((b) => resolveQuotaBucketForDisplay(b, nowMs, tracker)!),
+  }));
+  const gemini5h = resolveQuotaBucketForDisplay(usage.gemini5h, nowMs, tracker);
+  const geminiWeekly = resolveQuotaBucketForDisplay(usage.geminiWeekly, nowMs, tracker);
+  const thirdParty5h = resolveQuotaBucketForDisplay(usage.thirdParty5h, nowMs, tracker);
+  const thirdPartyWeekly = resolveQuotaBucketForDisplay(usage.thirdPartyWeekly, nowMs, tracker);
+
+  if (!tracker.hasLocalReset) {
+    return { usage, hasLocalReset: false, nextResetAtMs: tracker.earliestResetAtMs };
+  }
+  return {
+    usage: {
+      ...usage,
+      groups,
+      gemini5h,
+      geminiWeekly,
+      thirdParty5h,
+      thirdPartyWeekly,
+    },
+    hasLocalReset: true,
+    nextResetAtMs: tracker.earliestResetAtMs,
+  };
 }
 
 export function quotaColorClass(remainingPercent: number): string {

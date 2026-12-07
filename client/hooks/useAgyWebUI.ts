@@ -338,6 +338,7 @@ export function useAgyWebUI() {
   const [authenticated, setAuthenticated] = useState(false);
   const [status, setStatus] = useState<SystemStatus | null>(null);
   const [usage, setUsage] = useState<UsageSummary | null>(() => readStoredUsage());
+  const [usageUpdatedAtMs, setUsageUpdatedAtMs] = useState<number>(() => Date.now());
   const [usageLoading, setUsageLoading] = useState(false);
   const [selectedWorkspace, setSelectedWorkspace] = useState<string>('');
   const [showAllWorkspacesSessions, setShowAllWorkspacesSessions] = useState(false);
@@ -571,6 +572,7 @@ export function useAgyWebUI() {
     try {
       const u = await api.getUsage(force);
       setUsage(u);
+      setUsageUpdatedAtMs(Date.now());
     } catch {
       // keep previous cached value
     } finally {
@@ -592,6 +594,7 @@ export function useAgyWebUI() {
     if (st.cachedUsage) {
       setUsage((curr) => pickNewerUsage(curr, st.cachedUsage || null));
     }
+    setUsageUpdatedAtMs(Date.now());
     // New/draft sessions always start from settings.json defaults provided by /api/status
     setDraftConfigOptions((curr) => (curr.length > 0 ? curr : st.defaultConfigOptions || []));
     setDraftModes((curr) => curr || st.defaultModes || null);
@@ -655,6 +658,9 @@ export function useAgyWebUI() {
       .checkAuth()
       .then((res) => {
         setAuthenticated(res.authenticated);
+        if (res.authenticated) {
+          setUsageUpdatedAtMs(Date.now());
+        }
       })
       .catch(() => setAuthenticated(false))
       .finally(() => setAuthChecked(true));
@@ -695,6 +701,7 @@ export function useAgyWebUI() {
           break;
         case 'quota_updated':
           setUsage((curr) => pickNewerUsage(curr, msg.usage));
+          setUsageUpdatedAtMs(Date.now());
           break;
         case 'pending_sync': {
           setGlobalPermissions(msg.permissions);
@@ -1015,6 +1022,7 @@ export function useAgyWebUI() {
     await api.login(token);
     setToastError(null);
     setAuthenticated(true);
+    setUsageUpdatedAtMs(Date.now());
   }, []);
 
   const logout = useCallback(
@@ -1051,6 +1059,7 @@ export function useAgyWebUI() {
       setActiveSessionSync(null);
       setStatus(null);
       setUsage(null);
+      setUsageUpdatedAtMs(Date.now());
       writeStoredUsage(null);
       setDraftConfigOptions([]);
       setDraftModes(null);
@@ -1716,6 +1725,7 @@ export function useAgyWebUI() {
     status,
     refreshStatus,
     usage,
+    usageUpdatedAtMs,
     usageLoading,
     refreshUsage,
     selectedWorkspace,

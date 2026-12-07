@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Loader2, X } from 'lucide-react';
 import type { FilePreviewRequest } from '@shared/protocol';
 import { ChatArea } from './components/ChatArea';
@@ -13,6 +13,7 @@ import { PermissionBar } from './components/PermissionBar';
 import { Sidebar } from './components/Sidebar';
 import { TopBar } from './components/TopBar';
 import { useAgyWebUI } from './hooks/useAgyWebUI';
+import { computeNextQuotaTimerDelayMs, resolveDisplayUsage } from './lib/format';
 import { applyDocumentTheme, readStoredDarkTheme } from './lib/theme';
 
 function isElementClippedOutsideView(el: HTMLElement): boolean {
@@ -153,6 +154,43 @@ export default function App() {
     document.title = activeSessionTitle ? `${activeSessionTitle} - AGY WebUI` : 'AGY WebUI';
   }, [activeSessionTitle]);
 
+  const [quotaNowMs, setQuotaNowMs] = useState<number>(() => Date.now());
+  const fetchedUsageMs = ui.usage?.fetchedAt ? Date.parse(ui.usage.fetchedAt) : NaN;
+  const effectiveQuotaNowMs = Math.max(
+    quotaNowMs,
+    ui.usageUpdatedAtMs,
+    Number.isFinite(fetchedUsageMs) ? fetchedUsageMs : 0
+  );
+  const displayUsageState = useMemo(
+    () => resolveDisplayUsage(ui.usage, effectiveQuotaNowMs),
+    [ui.usage, effectiveQuotaNowMs]
+  );
+
+  useEffect(() => {
+    if (ui.infoModalTab === 'usage') {
+      setQuotaNowMs(Date.now());
+    }
+  }, [ui.infoModalTab]);
+
+  useEffect(() => {
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        setQuotaNowMs(Date.now());
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => document.removeEventListener('visibilitychange', onVisibility);
+  }, []);
+
+  useEffect(() => {
+    const delay = computeNextQuotaTimerDelayMs(displayUsageState.nextResetAtMs, Date.now());
+    if (delay === null) return;
+    const timer = window.setTimeout(() => {
+      setQuotaNowMs(Date.now());
+    }, delay);
+    return () => window.clearTimeout(timer);
+  }, [displayUsageState.nextResetAtMs, effectiveQuotaNowMs]);
+
   if (!ui.authChecked) {
     return (
       <div className="flex h-full w-full items-center justify-center bg-slate-50 text-slate-400 dark:bg-slate-950">
@@ -220,7 +258,7 @@ export default function App() {
           window.setTimeout(() => composerInputRef.current?.focus(), 180);
         }}
         onOpenSession={(id, cwd) => void ui.openSession(id, cwd)}
-        usage={ui.usage}
+        usage={displayUsageState.usage}
         usageLoading={ui.usageLoading}
         onRefreshUsage={() => void ui.refreshUsage(true)}
         onOpenInfoModal={ui.setInfoModalTab}
@@ -230,7 +268,7 @@ export default function App() {
       <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
         <TopBar
           status={ui.status}
-          usage={ui.usage}
+          usage={displayUsageState.usage}
           usageLoading={ui.usageLoading}
           sessionLoading={ui.sessionLoading}
           contextUsage={ui.activeSession?.usage || null}
@@ -344,7 +382,9 @@ export default function App() {
         <InfoModal
           tab={ui.infoModalTab}
           bootId={ui.status?.bootId}
-          usage={ui.usage}
+          usage={displayUsageState.usage}
+          usageLocalReset={displayUsageState.hasLocalReset}
+          usageNowMs={effectiveQuotaNowMs}
           usageLoading={ui.usageLoading}
           onSelectTab={ui.setInfoModalTab}
           onEnsureUsage={() => void ui.refreshUsage(false)}

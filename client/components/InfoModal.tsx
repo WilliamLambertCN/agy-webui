@@ -25,7 +25,7 @@ import type {
 } from '@shared/protocol';
 import { ApiError, api } from '../lib/api';
 import { copyText } from '../lib/clipboard';
-import { formatResetCountdown, quotaBarClass, quotaColorClass } from '../lib/format';
+import { formatMessageTime, formatResetCountdown, quotaBarClass, quotaColorClass } from '../lib/format';
 import type { InfoModalTab } from '../hooks/useAgyWebUI';
 import { MarkdownContent } from './MarkdownContent';
 
@@ -69,6 +69,8 @@ interface InfoModalProps {
   tab: InfoModalTab;
   bootId?: string;
   usage: UsageSummary | null;
+  usageLocalReset?: boolean;
+  usageNowMs?: number;
   usageLoading: boolean;
   onSelectTab: (tab: InfoModalTab) => void;
   onEnsureUsage: () => void;
@@ -141,6 +143,8 @@ export function InfoModal({
   tab,
   bootId,
   usage,
+  usageLocalReset = false,
+  usageNowMs,
   usageLoading,
   onSelectTab,
   onEnsureUsage,
@@ -775,9 +779,26 @@ export function InfoModal({
         <div className="flex-1 overflow-y-auto p-4 text-sm">
           {tab === 'usage' ? (
             <div className="space-y-4">
-              <div className="flex items-center justify-between">
+              <div className="flex items-center justify-between gap-2">
                 <div className="text-xs text-slate-500 dark:text-slate-400">
-                  更新于：{usage?.fetchedAt ? new Date(usage.fetchedAt).toLocaleTimeString() : '--'}
+                  {usage ? (
+                    usageLocalReset && typeof usageNowMs === 'number' ? (
+                      <>
+                        <span>
+                          更新于：{formatMessageTime(new Date(usageNowMs).toISOString(), usageNowMs)}
+                        </span>
+                        {usage.fetchedAt && (
+                          <span className="ml-1.5 text-[11px] opacity-70">
+                            （已按刷新时间推算，原缓存 {formatMessageTime(usage.fetchedAt, usageNowMs)}）
+                          </span>
+                        )}
+                      </>
+                    ) : (
+                      <span>更新于：{formatMessageTime(usage.fetchedAt, usageNowMs) || '--'}</span>
+                    )
+                  ) : (
+                    <span>更新于：--</span>
+                  )}
                 </div>
                 <button
                   type="button"
@@ -831,7 +852,7 @@ export function InfoModal({
                           />
                         </div>
                         <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                          {formatResetCountdown(b.resetTime)}
+                          {formatResetCountdown(b.resetTime, usageNowMs)}
                           {b.resetTime && !b.resetTime.startsWith('1970-') && (
                             <span className="ml-1.5 opacity-70">
                               ({new Date(b.resetTime).toLocaleString()})

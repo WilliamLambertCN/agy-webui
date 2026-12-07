@@ -16,10 +16,13 @@ import { computeCtrlLeftAcrossNewline } from '../client/lib/composerKeys.js';
 import { buildElicitationContent } from '../client/lib/elicitation.js';
 import { formatToolCardTitle, parseFileLinkHref, toDisplayRelativePath } from '../client/lib/fileLinks.js';
 import {
+  computeNextQuotaTimerDelayMs,
   formatDuration,
   formatFullLocalTime,
   formatLiveDuration,
   formatMessageTime,
+  formatResetCountdown,
+  resolveDisplayUsage,
 } from '../client/lib/format.js';
 import type { AcpClient } from '../server/acp-client.js';
 import {
@@ -2726,4 +2729,103 @@ test('R29-01: Default Vite dev proxy preserves Host header so same-origin Cookie
     await viteServer.close();
     await new Promise<void>((resolve) => backend.close(() => resolve()));
   }
+});
+
+test('resolveDisplayUsage locally restores elapsed 5H/7D buckets to 100% without mutating cached usage or misclassifying 1970 sentinels', () => {
+  const b5h = {
+    id: 'g-5h',
+    name: '5H',
+    window: '5h',
+    remainingFraction: 0.72,
+    remainingPercent: 72,
+    resetTime: '2026-12-06T11:25:30.000Z',
+  };
+  const b7d = {
+    id: 'g-7d',
+    name: '7D',
+    window: 'weekly',
+    remainingFraction: 0.62,
+    remainingPercent: 62,
+    resetTime: '2026-12-10T00:00:00.000Z',
+  };
+  const bUnconsumed = {
+    id: 'tp-5h',
+    name: 'ThirdParty 5H',
+    window: '5h',
+    remainingFraction: 1,
+    remainingPercent: 100,
+    resetTime: '1970-01-01T00:00:00Z',
+  };
+  const cached = {
+    fetchedAt: '2026-12-06T08:57:37.000Z',
+    groups: [
+      { name: 'Gemini', buckets: [b5h, b7d] },
+      { name: 'ThirdParty', buckets: [bUnconsumed] },
+    ],
+    gemini5h: b5h,
+    geminiWeekly: b7d,
+    thirdParty5h: bUnconsumed,
+  };
+
+  // 1. Before 5H resetTime -> original reference preserved, hasLocalReset is false, absolute nextResetAtMs returned
+  const beforeMs = Date.parse('2026-12-06T10:25:30.000Z');
+  const beforeRes = resolveDisplayUsage(cached, beforeMs);
+  assert.equal(beforeRes.usage, cached);
+  assert.equal(beforeRes.hasLocalReset, false);
+  assert.equal(beforeRes.nextResetAtMs, Date.parse(b5h.resetTime));
+  assert.equal(formatResetCountdown(b5h.resetTime, beforeMs), '1h 0m 后刷新');
+
+  // R30-01: Delayed arrival after mount computes timer against real wall-clock nowMs, never accumulating elapsed wait
+  const mountMs = Date.parse('2026-12-06T11:25:27.000Z'); // 3s before 5H reset
+  const delayedReceiveMs = Date.parse('2026-12-06T11:25:29.200Z'); // arrives 2.2s later (0.8s before reset)
+  const delayedRes = resolveDisplayUsage(cached, delayedReceiveMs);
+  assert.equal(delayedRes.hasLocalReset, false);
+  assert.equal(delayedRes.nextResetAtMs, Date.parse(b5h.resetTime));
+  assert.equal(computeNextQuotaTimerDelayMs(delayedRes.nextResetAtMs, delayedReceiveMs), 800 + 250);
+  // Even if computed against an earlier mount timestamp, once wall-clock passes resetTime delay is 0ms (immediate sync)
+  const staleMountRes = resolveDisplayUsage(cached, mountMs);
+  assert.equal(
+    computeNextQuotaTimerDelayMs(staleMountRes.nextResetAtMs, Date.parse('2026-12-06T11:25:30.700Z')),
+    0
+  );
+  assert.equal(computeNextQuotaTimerDelayMs(null, delayedReceiveMs), null);
+
+  // 2. After 5H resetTime elapsed, before 7D resetTime -> ONLY 5H resets to 100% + empty resetTime; 7D stays intact
+  const midMs = Date.parse('2026-12-07T08:25:00.000Z');
+  const midRes = resolveDisplayUsage(cached, midMs);
+  assert.equal(midRes.hasLocalReset, true);
+  assert.equal(midRes.usage?.gemini5h?.remainingPercent, 100);
+  assert.equal(midRes.usage?.gemini5h?.remainingFraction, 1);
+  assert.equal(midRes.usage?.gemini5h?.resetTime, '');
+  assert.equal(formatResetCountdown(midRes.usage?.gemini5h?.resetTime, midMs), '未消耗');
+  assert.equal(midRes.usage?.groups[0].buckets[0].remainingPercent, 100);
+  assert.equal(midRes.usage?.groups[0].buckets[0].resetTime, '');
+  // 7D still unexpired
+  assert.equal(midRes.usage?.geminiWeekly?.remainingPercent, 62);
+  assert.equal(midRes.usage?.geminiWeekly?.resetTime, b7d.resetTime);
+  assert.equal(midRes.nextResetAtMs, Date.parse(b7d.resetTime));
+  // Original cached object is NOT mutated
+  assert.equal(cached.gemini5h.remainingPercent, 72);
+  assert.equal(cached.gemini5h.resetTime, '2026-12-06T11:25:30.000Z');
+
+  // 3. After BOTH 5H and 7D elapsed -> both restore to 100% and no future timer needed
+  const afterAllMs = Date.parse('2026-12-11T00:00:00.000Z');
+  const afterAllRes = resolveDisplayUsage(cached, afterAllMs);
+  assert.equal(afterAllRes.hasLocalReset, true);
+  assert.equal(afterAllRes.usage?.gemini5h?.remainingPercent, 100);
+  assert.equal(afterAllRes.usage?.geminiWeekly?.remainingPercent, 100);
+  assert.equal(afterAllRes.usage?.geminiWeekly?.resetTime, '');
+  assert.equal(afterAllRes.nextResetAtMs, null);
+
+  // 4. Fresh cache with only 1970-01-01 sentinel does NOT trigger hasLocalReset
+  const freshUnconsumed = {
+    fetchedAt: '2026-12-07T08:30:00.000Z',
+    groups: [{ name: 'ThirdParty', buckets: [bUnconsumed] }],
+    thirdParty5h: bUnconsumed,
+  };
+  const freshRes = resolveDisplayUsage(freshUnconsumed, afterAllMs);
+  assert.equal(freshRes.usage, freshUnconsumed);
+  assert.equal(freshRes.hasLocalReset, false);
+  assert.equal(freshRes.nextResetAtMs, null);
+  assert.equal(formatResetCountdown(bUnconsumed.resetTime, afterAllMs), '未消耗');
 });
