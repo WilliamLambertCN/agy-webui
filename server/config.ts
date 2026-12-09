@@ -24,6 +24,7 @@ export interface ServerConfig {
   agySettingsPath: string;
   applyCliPermissions: boolean;
   extraWorkspaces: string[];
+  allowAnyWorkspace?: boolean;
   extraLogDirs?: string[];
   processPerSession: boolean;
   quotaCacheTtlMs: number;
@@ -247,6 +248,8 @@ export function loadServerConfig(argv: string[] = process.argv.slice(2)): Server
     path.join(os.homedir(), '.gemini', 'antigravity-cli', 'settings.json');
   const rawApplyPerms = (process.env.APPLY_CLI_PERMISSIONS ?? 'true').trim().toLowerCase();
   const applyCliPermissions = rawApplyPerms !== 'false' && rawApplyPerms !== '0';
+  const rawAllowAnyWs = (process.env.ALLOW_ANY_WORKSPACE ?? 'false').trim().toLowerCase();
+  const allowAnyWorkspace = rawAllowAnyWs === 'true' || rawAllowAnyWs === '1';
   const extraWorkspaces = (process.env.EXTRA_WORKSPACES || '')
     .split(',')
     .map((s) => s.trim())
@@ -289,6 +292,7 @@ export function loadServerConfig(argv: string[] = process.argv.slice(2)): Server
     agyBin,
     agySettingsPath,
     applyCliPermissions,
+    allowAnyWorkspace,
     extraWorkspaces,
     extraLogDirs,
     processPerSession,

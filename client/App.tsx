@@ -247,6 +247,8 @@ export default function App() {
         workspaces={workspaces}
         selectedWorkspace={ui.selectedWorkspace}
         onSelectWorkspace={ui.setSelectedWorkspace}
+        onAddWorkspace={ui.addWorkspace}
+        onRemoveWorkspace={ui.removeWorkspace}
         showAllWorkspacesSessions={ui.showAllWorkspacesSessions}
         onToggleShowAll={ui.setShowAllWorkspacesSessions}
         sessions={ui.sessions}

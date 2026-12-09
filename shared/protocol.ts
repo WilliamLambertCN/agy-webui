@@ -4,7 +4,18 @@ export interface WorkspaceInfo {
   path: string;
   normalizedPath: string;
   exists: boolean;
-  source: 'settings' | 'env' | 'fallback';
+  source: 'settings' | 'env' | 'fallback' | 'any';
+}
+
+export interface WorkspaceBrowseEntry {
+  name: string;
+  path: string;
+}
+
+export interface WorkspaceBrowseResponse {
+  currentPath: string;
+  parentPath: string | null;
+  entries: WorkspaceBrowseEntry[];
 }
 
 export interface GitStatusSummary {

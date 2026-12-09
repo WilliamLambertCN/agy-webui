@@ -5,19 +5,24 @@ import {
   Bot,
   Check,
   ChevronDown,
+  CornerLeftUp,
   FolderGit2,
   FolderOpen,
+  FolderPlus,
   Gauge,
   Loader2,
   MessageSquarePlus,
+  Plus,
   RefreshCw,
   Search,
   Settings,
   Shield,
   Sparkles,
+  Trash2,
   X,
 } from 'lucide-react';
-import type { SessionSummary, UsageSummary, WorkspaceInfo } from '@shared/protocol';
+import type { SessionSummary, UsageSummary, WorkspaceBrowseResponse, WorkspaceInfo } from '@shared/protocol';
+import { api } from '../lib/api';
 import {
   formatRelativeTime,
   formatResetCountdown,
@@ -48,6 +53,8 @@ interface SidebarProps {
   workspaces: WorkspaceInfo[];
   selectedWorkspace: string;
   onSelectWorkspace: (path: string) => void;
+  onAddWorkspace?: (path: string) => Promise<WorkspaceInfo>;
+  onRemoveWorkspace?: (path: string) => Promise<WorkspaceInfo[]>;
   showAllWorkspacesSessions: boolean;
   onToggleShowAll: (all: boolean) => void;
   sessions: SessionSummary[];
@@ -88,6 +95,8 @@ export function Sidebar({
   workspaces,
   selectedWorkspace,
   onSelectWorkspace,
+  onAddWorkspace,
+  onRemoveWorkspace,
   showAllWorkspacesSessions,
   onToggleShowAll,
   sessions,
@@ -105,6 +114,12 @@ export function Sidebar({
   const isDesktop = useIsDesktop();
   const [query, setQuery] = useState('');
   const [wsDropdownOpen, setWsDropdownOpen] = useState(false);
+  const [addModalOpen, setAddModalOpen] = useState(false);
+  const [pathInput, setPathInput] = useState('');
+  const [browseData, setBrowseData] = useState<WorkspaceBrowseResponse | null>(null);
+  const [browseLoading, setBrowseLoading] = useState(false);
+  const [addSubmitting, setAddSubmitting] = useState(false);
+  const [addError, setAddError] = useState<string | null>(null);
   const internalRef = useRef<HTMLInputElement | null>(null);
   const wsDropdownRef = useRef<HTMLDivElement | null>(null);
   const mobileOverlayRef = useRef<HTMLDivElement | null>(null);
@@ -147,6 +162,52 @@ export function Sidebar({
   }, [sessions, query]);
 
   const activeWs = workspaces.find((w) => w.path === selectedWorkspace);
+  const activeWsDisplayName =
+    activeWs?.name ||
+    (selectedWorkspace ? selectedWorkspace.split(/[\\/]/).filter(Boolean).pop() || selectedWorkspace : '选择工作空间');
+
+  const loadBrowseDir = async (targetPath?: string) => {
+    setBrowseLoading(true);
+    setAddError(null);
+    try {
+      const data = await api.browseWorkspaces(targetPath);
+      setBrowseData(data);
+      if (data.currentPath) {
+        setPathInput(data.currentPath);
+      }
+    } catch (err) {
+      setAddError(err instanceof Error ? err.message : '读取目录失败');
+    } finally {
+      setBrowseLoading(false);
+    }
+  };
+
+  const openAddWorkspaceModal = () => {
+    setWsDropdownOpen(false);
+    setAddError(null);
+    setPathInput(selectedWorkspace || '');
+    setAddModalOpen(true);
+    void loadBrowseDir(selectedWorkspace || undefined);
+  };
+
+  const handleConfirmAddWorkspace = async (target?: string) => {
+    if (!onAddWorkspace) return;
+    const raw = (target ?? pathInput).trim();
+    if (!raw) {
+      setAddError('请输入或选择一个文件夹路径');
+      return;
+    }
+    setAddSubmitting(true);
+    setAddError(null);
+    try {
+      await onAddWorkspace(raw);
+      setAddModalOpen(false);
+    } catch (err) {
+      setAddError(err instanceof Error ? err.message : '添加工作空间失败');
+    } finally {
+      setAddSubmitting(false);
+    }
+  };
 
   const content = (
     <aside className="flex h-full w-[min(19rem,85vw)] flex-col border-r border-slate-200 bg-slate-50 dark:border-slate-800 dark:bg-slate-900 lg:w-76">
@@ -206,9 +267,22 @@ export function Sidebar({
           <div className="mb-1.5 flex items-center justify-between text-[11px] font-medium uppercase tracking-wider text-slate-500 dark:text-slate-400">
             <span className="flex items-center gap-1">
               <FolderOpen className="h-3 w-3" />
-              受信任工作空间
+              工作空间
             </span>
-            <span className="font-mono text-[10px] opacity-70">{workspaces.length}</span>
+            <div className="flex items-center gap-1.5">
+              <span className="font-mono text-[10px] opacity-70">{workspaces.length}</span>
+              {onAddWorkspace && (
+                <button
+                  type="button"
+                  onClick={openAddWorkspaceModal}
+                  className="inline-flex items-center gap-0.5 rounded-md bg-indigo-500/10 px-1.5 py-0.5 text-[10px] font-semibold normal-case text-indigo-600 transition hover:bg-indigo-500/20 dark:text-indigo-400"
+                  title="添加工作文件夹"
+                >
+                  <Plus className="h-3 w-3" />
+                  添加
+                </button>
+              )}
+            </div>
           </div>
 
           <button
@@ -227,11 +301,11 @@ export function Sidebar({
             </div>
             <div className="min-w-0 flex-1">
               <div className="truncate text-xs font-semibold text-slate-900 dark:text-slate-100">
-                {activeWs?.name || '选择工作空间'}
+                {activeWsDisplayName}
               </div>
-              {activeWs && (
-                <div className="truncate font-mono text-[10px] text-slate-400" title={activeWs.path}>
-                  {activeWs.path}
+              {selectedWorkspace && (
+                <div className="truncate font-mono text-[10px] text-slate-400" title={selectedWorkspace}>
+                  {selectedWorkspace}
                 </div>
               )}
             </div>
@@ -250,44 +324,72 @@ export function Sidebar({
               {workspaces.map((ws) => {
                 const isSelected = ws.path === selectedWorkspace;
                 return (
-                  <button
+                  <div
                     key={ws.id}
-                    type="button"
-                    role="option"
-                    aria-selected={isSelected}
-                    disabled={!ws.exists}
-                    onClick={() => {
-                      onSelectWorkspace(ws.path);
-                      setWsDropdownOpen(false);
-                    }}
-                    className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left transition ${
+                    className={`group/item flex w-full items-center gap-1 rounded-lg transition ${
                       !ws.exists
-                        ? 'cursor-not-allowed opacity-45'
+                        ? 'opacity-45'
                         : isSelected
                           ? 'bg-indigo-600/15 text-indigo-700 dark:bg-indigo-500/20 dark:text-indigo-200'
                           : 'text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800/90'
                     }`}
                   >
-                    <FolderGit2
-                      className={`h-3.5 w-3.5 shrink-0 ${
-                        isSelected ? 'text-indigo-500 dark:text-indigo-300' : 'text-slate-400'
-                      }`}
-                    />
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-1.5">
-                        <span className="truncate text-xs font-medium">{ws.name}</span>
-                        {!ws.exists && (
-                          <span className="shrink-0 rounded bg-rose-500/15 px-1 py-0.5 text-[9px] text-rose-500">
-                            不存在
-                          </span>
-                        )}
+                    <button
+                      type="button"
+                      role="option"
+                      aria-selected={isSelected}
+                      disabled={!ws.exists}
+                      onClick={() => {
+                        onSelectWorkspace(ws.path);
+                        setWsDropdownOpen(false);
+                      }}
+                      className="flex min-w-0 flex-1 items-center gap-2 px-2.5 py-2 text-left disabled:cursor-not-allowed"
+                    >
+                      <FolderGit2
+                        className={`h-3.5 w-3.5 shrink-0 ${
+                          isSelected ? 'text-indigo-500 dark:text-indigo-300' : 'text-slate-400'
+                        }`}
+                      />
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5">
+                          <span className="truncate text-xs font-medium">{ws.name}</span>
+                          {!ws.exists && (
+                            <span className="shrink-0 rounded bg-rose-500/15 px-1 py-0.5 text-[9px] text-rose-500">
+                              不存在
+                            </span>
+                          )}
+                        </div>
+                        <div className="truncate font-mono text-[10px] text-slate-400">{ws.path}</div>
                       </div>
-                      <div className="truncate font-mono text-[10px] text-slate-400">{ws.path}</div>
-                    </div>
-                    {isSelected && <Check className="h-3.5 w-3.5 shrink-0 text-indigo-500 dark:text-indigo-300" />}
-                  </button>
+                      {isSelected && <Check className="h-3.5 w-3.5 shrink-0 text-indigo-500 dark:text-indigo-300" />}
+                    </button>
+                    {onRemoveWorkspace && ws.source === 'settings' && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void onRemoveWorkspace(ws.path);
+                        }}
+                        className="mr-1 rounded p-1 text-slate-400 opacity-70 transition hover:bg-rose-500/15 hover:text-rose-500 group-hover/item:opacity-100"
+                        title="从工作空间列表移除"
+                        aria-label={`移除 ${ws.name}`}
+                      >
+                        <Trash2 className="h-3 w-3" />
+                      </button>
+                    )}
+                  </div>
                 );
               })}
+              {onAddWorkspace && (
+                <button
+                  type="button"
+                  onClick={openAddWorkspaceModal}
+                  className="mt-1 flex w-full items-center justify-center gap-1.5 rounded-lg border border-dashed border-slate-300 px-2.5 py-1.5 text-xs font-medium text-indigo-600 transition hover:border-indigo-400 hover:bg-indigo-500/10 dark:border-slate-700 dark:text-indigo-400"
+                >
+                  <FolderPlus className="h-3.5 w-3.5" />
+                  添加新工作文件夹...
+                </button>
+              )}
             </div>
           )}
         </div>
@@ -492,30 +594,154 @@ export function Sidebar({
     </aside>
   );
 
+  const addWorkspaceModal =
+    addModalOpen &&
+    createPortal(
+      <div
+        className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-3 backdrop-blur-xs"
+        onClick={() => !addSubmitting && setAddModalOpen(false)}
+      >
+        <div
+          className="flex max-h-[85vh] w-full max-w-lg flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl dark:border-slate-800 dark:bg-slate-900"
+          onClick={(e) => e.stopPropagation()}
+        >
+          <div className="flex items-center justify-between border-b border-slate-200 px-4 py-3 dark:border-slate-800">
+            <div className="flex items-center gap-2 text-sm font-semibold text-slate-900 dark:text-slate-100">
+              <FolderPlus className="h-4 w-4 text-indigo-500" />
+              添加工作文件夹
+            </div>
+            <button
+              type="button"
+              onClick={() => !addSubmitting && setAddModalOpen(false)}
+              className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-600 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+              aria-label="关闭"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+
+          <div className="space-y-3 p-4">
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                void handleConfirmAddWorkspace();
+              }}
+              className="flex gap-2"
+            >
+              <input
+                type="text"
+                value={pathInput}
+                onChange={(e) => setPathInput(e.target.value)}
+                placeholder="输入路径，如 F:\Projects\my-app"
+                className="min-w-0 flex-1 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-xs text-slate-900 outline-none focus:border-indigo-500 focus:bg-white dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              />
+              <button
+                type="submit"
+                disabled={addSubmitting || !pathInput.trim()}
+                className="inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-indigo-600 px-3.5 py-2 text-xs font-medium text-white transition hover:bg-indigo-500 disabled:opacity-50"
+              >
+                {addSubmitting ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Plus className="h-3.5 w-3.5" />}
+                添加
+              </button>
+            </form>
+
+            {addError && (
+              <div className="rounded-lg bg-rose-500/10 px-3 py-2 text-xs text-rose-600 dark:text-rose-400">
+                {addError}
+              </div>
+            )}
+
+            <div className="flex items-center justify-between gap-2 rounded-lg bg-slate-100 px-2.5 py-1.5 text-[11px] dark:bg-slate-800/70">
+              <div className="min-w-0 flex-1 truncate font-mono text-slate-600 dark:text-slate-300">
+                {browseData?.currentPath || '全部磁盘'}
+              </div>
+              {browseData && browseData.parentPath !== null && (
+                <button
+                  type="button"
+                  disabled={browseLoading}
+                  onClick={() => void loadBrowseDir(browseData.parentPath || undefined)}
+                  className="inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium text-indigo-600 hover:bg-indigo-500/10 dark:text-indigo-400"
+                >
+                  <CornerLeftUp className="h-3 w-3" />
+                  上一级
+                </button>
+              )}
+            </div>
+
+            <div className="max-h-64 space-y-1 overflow-y-auto rounded-xl border border-slate-200 p-1.5 dark:border-slate-800">
+              {browseLoading ? (
+                <div className="flex items-center justify-center py-8 text-xs text-slate-400">
+                  <Loader2 className="mr-1.5 h-4 w-4 animate-spin" />
+                  读取目录中...
+                </div>
+              ) : browseData && browseData.entries.length > 0 ? (
+                browseData.entries.map((entry) => (
+                  <div
+                    key={entry.path}
+                    className="flex items-center justify-between gap-1 rounded-lg px-2 py-1.5 text-xs hover:bg-slate-100 dark:hover:bg-slate-800/80"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => void loadBrowseDir(entry.path)}
+                      className="flex min-w-0 flex-1 items-center gap-2 text-left text-slate-700 dark:text-slate-200"
+                    >
+                      <FolderOpen className="h-3.5 w-3.5 shrink-0 text-amber-500" />
+                      <span className="truncate">{entry.name}</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={addSubmitting}
+                      onClick={() => void handleConfirmAddWorkspace(entry.path)}
+                      className="shrink-0 rounded-md px-2 py-0.5 text-[11px] font-medium text-indigo-600 hover:bg-indigo-500/10 dark:text-indigo-400"
+                    >
+                      选择
+                    </button>
+                  </div>
+                ))
+              ) : (
+                <div className="py-6 text-center text-xs text-slate-400">此目录下没有子文件夹</div>
+              )}
+            </div>
+          </div>
+        </div>
+      </div>,
+      document.body
+    );
+
   if (isDesktop) {
-    return <div className="h-full shrink-0">{content}</div>;
+    return (
+      <>
+        <div className="h-full shrink-0">{content}</div>
+        {addWorkspaceModal}
+      </>
+    );
   }
 
-  return createPortal(
-    <div
-      ref={mobileOverlayRef}
-      className={`fixed inset-0 z-40 overflow-hidden transition-opacity duration-200 ease-out ${
-        open ? 'pointer-events-auto opacity-100' : 'pointer-events-none opacity-0'
-      }`}
-      aria-hidden={!open}
-    >
-      <div
-        className="fixed inset-0 bg-slate-950/55 backdrop-blur-xs transition-opacity duration-200"
-        onClick={onClose}
-      />
-      <div
-        className={`fixed inset-y-0 left-0 z-10 h-full shadow-2xl transition-transform duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] ${
-          open ? 'translate-x-0' : '-translate-x-full'
-        }`}
-      >
-        {content}
-      </div>
-    </div>,
-    document.body
+  return (
+    <>
+      {createPortal(
+        <div
+          ref={mobileOverlayRef}
+          className={`fixed inset-0 z-40 overflow-hidden transition-opacity duration-200 ease-out ${
+            open ? 'pointer-events-auto opacity-100' : 'pointer-events-none opacity-0'
+          }`}
+          aria-hidden={!open}
+        >
+          <div
+            className="fixed inset-0 bg-slate-950/55 backdrop-blur-xs transition-opacity duration-200"
+            onClick={onClose}
+          />
+          <div
+            className={`fixed inset-y-0 left-0 z-10 h-full shadow-2xl transition-transform duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] ${
+              open ? 'translate-x-0' : '-translate-x-full'
+            }`}
+          >
+            {content}
+          </div>
+        </div>,
+        document.body
+      )}
+      {addWorkspaceModal}
+    </>
   );
 }

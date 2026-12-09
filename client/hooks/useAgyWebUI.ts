@@ -1717,6 +1717,29 @@ export function useAgyWebUI() {
     [showError]
   );
 
+  const addWorkspace = useCallback(
+    async (targetPath: string) => {
+      const res = await api.addWorkspace(targetPath);
+      setStatus((prev) => (prev ? { ...prev, workspaces: res.workspaces } : prev));
+      setSelectedWorkspaceSync(res.workspace.path);
+      return res.workspace;
+    },
+    [setSelectedWorkspaceSync]
+  );
+
+  const removeWorkspace = useCallback(
+    async (targetPath: string) => {
+      const res = await api.removeWorkspace(targetPath);
+      setStatus((prev) => (prev ? { ...prev, workspaces: res.workspaces } : prev));
+      if (selectedWorkspaceRef.current === targetPath) {
+        const next = res.workspaces.find((w) => w.exists)?.path || res.workspaces[0]?.path || '';
+        setSelectedWorkspaceSync(next);
+      }
+      return res.workspaces;
+    },
+    [setSelectedWorkspaceSync]
+  );
+
   return {
     authChecked,
     authenticated,
@@ -1730,6 +1753,8 @@ export function useAgyWebUI() {
     refreshUsage,
     selectedWorkspace,
     setSelectedWorkspace: setSelectedWorkspaceSync,
+    addWorkspace,
+    removeWorkspace,
     showAllWorkspacesSessions,
     setShowAllWorkspacesSessions: setShowAllWorkspacesSessionsSync,
     sessions,

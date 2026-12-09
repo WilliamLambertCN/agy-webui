@@ -15,6 +15,8 @@ import type {
   UpdateJobStatus,
   UpdateStartResponse,
   UsageSummary,
+  WorkspaceBrowseResponse,
+  WorkspaceInfo,
 } from '@shared/protocol';
 
 export class ApiError extends Error {
@@ -336,6 +338,20 @@ export const api = {
     ),
   getAttachmentUrl: (attachmentId: string, download = false) =>
     `/api/attachments/${encodeURIComponent(attachmentId)}${download ? '?download=1' : ''}`,
+  browseWorkspaces: (targetPath?: string) => {
+    const qs = targetPath && targetPath.trim() ? `?path=${encodeURIComponent(targetPath.trim())}` : '';
+    return fetchJson<WorkspaceBrowseResponse>(`/api/workspaces/browse${qs}`);
+  },
+  addWorkspace: (targetPath: string) =>
+    fetchJson<{ workspace: WorkspaceInfo; workspaces: WorkspaceInfo[] }>('/api/workspaces', {
+      method: 'POST',
+      body: JSON.stringify({ path: targetPath }),
+    }),
+  removeWorkspace: (targetPath: string) =>
+    fetchJson<{ workspaces: WorkspaceInfo[] }>('/api/workspaces', {
+      method: 'DELETE',
+      body: JSON.stringify({ path: targetPath }),
+    }),
   getGitStatus: (cwd: string) =>
     fetchJson<GitStatusSummary>(`/api/workspaces/git/status?cwd=${encodeURIComponent(cwd)}`),
   getGitDiff: (cwd: string, file?: string) => {

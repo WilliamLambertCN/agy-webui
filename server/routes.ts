@@ -604,6 +604,43 @@ export function createApiRouter(deps: RouteDeps): Router {
     }
   });
 
+  router.get('/workspaces/browse', async (req: Request, res: Response) => {
+    try {
+      const targetPath = typeof req.query.path === 'string' ? req.query.path : undefined;
+      const result = await workspaces.browseDirectory(targetPath);
+      res.json(result);
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  router.post('/workspaces', async (req: Request, res: Response) => {
+    try {
+      const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+      const targetPath = typeof body.path === 'string' ? body.path : '';
+      const result = await workspaces.addTrustedWorkspace(targetPath);
+      res.status(201).json(result);
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  router.delete('/workspaces', async (req: Request, res: Response) => {
+    try {
+      const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+      const targetPath =
+        typeof body.path === 'string'
+          ? body.path
+          : typeof req.query.path === 'string'
+            ? req.query.path
+            : '';
+      const list = await workspaces.removeTrustedWorkspace(targetPath);
+      res.json({ workspaces: list });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
   router.get('/workspaces/git/status', async (req: Request, res: Response) => {
     try {
       const cwd = typeof req.query.cwd === 'string' ? req.query.cwd : '';

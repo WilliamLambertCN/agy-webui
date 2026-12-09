@@ -1166,7 +1166,9 @@ export class SessionManager {
         this.knownSessionCwds.set(sessionId, nativeCwd);
       }
       const ws = normCwd ? trustedMap.get(normCwd) : undefined;
-      const isTrustedWorkspace = Boolean(ws);
+      const allowAny =
+        typeof this.workspaces.allowsAnyWorkspace === 'function' && this.workspaces.allowsAnyWorkspace();
+      const isTrustedWorkspace = Boolean(ws) || (allowAny && Boolean(nativeCwd));
 
       const active = this.sessions.get(sessionId);
       if (active && !isTrustedWorkspace) {

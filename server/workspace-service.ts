@@ -1,10 +1,24 @@
 import { execFile } from 'node:child_process';
+import crypto from 'node:crypto';
+import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import type { FilePreviewResponse, GitStatusSummary, WorkspaceInfo } from '../shared/protocol.js';
-import { loadTrustedWorkspaces, normalizeWorkspacePath, toNativePath, type ServerConfig } from './config.js';
+import type {
+  FilePreviewResponse,
+  GitStatusSummary,
+  WorkspaceBrowseEntry,
+  WorkspaceBrowseResponse,
+  WorkspaceInfo,
+} from '../shared/protocol.js';
+import {
+  loadTrustedWorkspaces,
+  normalizeWorkspacePath,
+  readAgySettingsFile,
+  toNativePath,
+  type ServerConfig,
+} from './config.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -46,6 +60,10 @@ export class WorkspaceService {
     this.config = config;
   }
 
+  allowsAnyWorkspace(): boolean {
+    return Boolean(this.config.allowAnyWorkspace);
+  }
+
   listTrusted(): WorkspaceInfo[] {
     return loadTrustedWorkspaces(this.config);
   }
@@ -57,22 +75,176 @@ export class WorkspaceService {
     const targetNorm = normalizeWorkspacePath(rawPath);
     const trusted = this.listTrusted();
     const match = trusted.find((w) => w.normalizedPath === targetNorm);
-    if (!match) {
+    if (match) {
+      if (!match.exists) {
+        throw new WorkspaceError(`Workspace directory does not exist on disk: ${match.path}`, 404);
+      }
+      return match;
+    }
+    if (!this.config.allowAnyWorkspace) {
       throw new WorkspaceError(
         `Workspace is not in trustedWorkspaces allowlist: ${toNativePath(rawPath)}`,
         403
       );
     }
-    if (!match.exists) {
-      throw new WorkspaceError(`Workspace directory does not exist on disk: ${match.path}`, 404);
+    const nativePath = toNativePath(rawPath);
+    let stat: fsSync.Stats;
+    try {
+      stat = fsSync.statSync(nativePath);
+    } catch {
+      throw new WorkspaceError(`Workspace directory does not exist on disk: ${nativePath}`, 404);
     }
-    return match;
+    if (!stat.isDirectory()) {
+      throw new WorkspaceError(`Workspace path is not a directory: ${nativePath}`, 400);
+    }
+    return {
+      id: crypto.createHash('sha1').update(targetNorm).digest('hex').slice(0, 12),
+      name: path.basename(nativePath) || nativePath,
+      path: nativePath,
+      normalizedPath: targetNorm,
+      exists: true,
+      source: 'any',
+    };
   }
 
   isTrusted(rawPath: string): boolean {
     if (!rawPath) return false;
+    if (this.config.allowAnyWorkspace) {
+      const nativePath = toNativePath(rawPath);
+      try {
+        return fsSync.statSync(nativePath).isDirectory();
+      } catch {
+        return false;
+      }
+    }
     const targetNorm = normalizeWorkspacePath(rawPath);
     return this.listTrusted().some((w) => w.normalizedPath === targetNorm);
+  }
+
+  async browseDirectory(rawPath?: string): Promise<WorkspaceBrowseResponse> {
+    const trimmed = rawPath?.trim() || '';
+    if (!trimmed) {
+      if (process.platform === 'win32') {
+        const letters = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'.split('');
+        const checks = await Promise.all(
+          letters.map(async (letter): Promise<WorkspaceBrowseEntry | null> => {
+            const drivePath = `${letter}:\\`;
+            try {
+              const st = await fs.stat(drivePath);
+              if (st.isDirectory()) return { name: `${letter}:`, path: drivePath };
+            } catch {
+              // Drive not available
+            }
+            return null;
+          })
+        );
+        return {
+          currentPath: '',
+          parentPath: null,
+          entries: checks.filter((e): e is WorkspaceBrowseEntry => e !== null),
+        };
+      }
+      return this.browseDirectory('/');
+    }
+
+    const nativePath = toNativePath(trimmed);
+    let st: fsSync.Stats;
+    try {
+      st = await fs.stat(nativePath);
+    } catch {
+      throw new WorkspaceError(`目录不存在：${nativePath}`, 404);
+    }
+    if (!st.isDirectory()) {
+      throw new WorkspaceError(`目标路径不是文件夹：${nativePath}`, 400);
+    }
+
+    const dirents = await fs.readdir(nativePath, { withFileTypes: true });
+    const skipSystem = new Set(['$recycle.bin', 'system volume information']);
+    const entries: WorkspaceBrowseEntry[] = [];
+    for (const d of dirents) {
+      if (!d.isDirectory()) continue;
+      if (process.platform === 'win32' && skipSystem.has(d.name.toLowerCase())) continue;
+      entries.push({
+        name: d.name,
+        path: path.join(nativePath, d.name),
+      });
+    }
+    entries.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }));
+
+    const parent = path.dirname(nativePath);
+    const parentPath =
+      parent === nativePath
+        ? process.platform === 'win32'
+          ? ''
+          : null
+        : parent;
+
+    return {
+      currentPath: nativePath,
+      parentPath,
+      entries,
+    };
+  }
+
+  async addTrustedWorkspace(rawPath: string): Promise<{ workspace: WorkspaceInfo; workspaces: WorkspaceInfo[] }> {
+    if (!rawPath || typeof rawPath !== 'string' || !rawPath.trim()) {
+      throw new WorkspaceError('请输入有效的工作空间路径', 400);
+    }
+    const nativePath = toNativePath(rawPath);
+    let st: fsSync.Stats;
+    try {
+      st = await fs.stat(nativePath);
+    } catch {
+      throw new WorkspaceError(`文件夹不存在：${nativePath}`, 404);
+    }
+    if (!st.isDirectory()) {
+      throw new WorkspaceError(`目标路径不是文件夹：${nativePath}`, 400);
+    }
+
+    const targetNorm = normalizeWorkspacePath(nativePath);
+    const settingsPath = this.config.agySettingsPath;
+    const settings = readAgySettingsFile(settingsPath);
+    const existing = Array.isArray(settings.trustedWorkspaces)
+      ? settings.trustedWorkspaces.filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+      : [];
+
+    const alreadyPresent = existing.some((p) => normalizeWorkspacePath(p) === targetNorm);
+    if (!alreadyPresent) {
+      settings.trustedWorkspaces = [...existing, nativePath];
+      await fs.mkdir(path.dirname(settingsPath), { recursive: true });
+      await fs.writeFile(settingsPath, `${JSON.stringify(settings, null, 2)}\n`, 'utf8');
+    }
+
+    const workspaces = this.listTrusted();
+    const workspace =
+      workspaces.find((w) => w.normalizedPath === targetNorm) || {
+        id: crypto.createHash('sha1').update(targetNorm).digest('hex').slice(0, 12),
+        name: path.basename(nativePath) || nativePath,
+        path: nativePath,
+        normalizedPath: targetNorm,
+        exists: true,
+        source: 'settings',
+      };
+    return { workspace, workspaces };
+  }
+
+  async removeTrustedWorkspace(rawPath: string): Promise<WorkspaceInfo[]> {
+    if (!rawPath || typeof rawPath !== 'string' || !rawPath.trim()) {
+      throw new WorkspaceError('Workspace path is required', 400);
+    }
+    const targetNorm = normalizeWorkspacePath(rawPath);
+    const settingsPath = this.config.agySettingsPath;
+    const settings = readAgySettingsFile(settingsPath);
+    const existing = Array.isArray(settings.trustedWorkspaces)
+      ? settings.trustedWorkspaces.filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+      : [];
+    const filtered = existing.filter((p) => normalizeWorkspacePath(p) !== targetNorm);
+    if (filtered.length !== existing.length) {
+      settings.trustedWorkspaces = filtered;
+      await fs.mkdir(path.dirname(settingsPath), { recursive: true });
+      await fs.writeFile(settingsPath, `${JSON.stringify(settings, null, 2)}\n`, 'utf8');
+    }
+    return this.listTrusted();
   }
 
   private async getGitRepoPrefix(wsPath: string): Promise<string> {
@@ -688,6 +860,13 @@ export class WorkspaceService {
           // log dir may not exist
         }
       }
+    }
+
+    if (this.config.allowAnyWorkspace) {
+      return {
+        displayPath: realTarget.replace(/\\/g, '/'),
+        workspaceName: path.basename(path.dirname(realTarget)) || 'Local File',
+      };
     }
 
     return null;
