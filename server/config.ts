@@ -4,7 +4,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import dotenv from 'dotenv';
-import type { SelfUpdateRestartMode, WorkspaceInfo } from '../shared/protocol.js';
+import type {
+  ContextUsage,
+  SelfUpdateRestartMode,
+  WebuiContextSettings,
+  WorkspaceInfo,
+} from '../shared/protocol.js';
 import { parseTrustProxyMode, type TrustProxyMode } from './auth.js';
 
 export interface ServerConfig {
@@ -22,6 +27,7 @@ export interface ServerConfig {
   sessionSizeRefreshWaitMs?: number;
   agyBin: string;
   agySettingsPath: string;
+  webuiSettingsPath?: string;
   applyCliPermissions: boolean;
   extraWorkspaces: string[];
   allowAnyWorkspace?: boolean;
@@ -291,6 +297,7 @@ export function loadServerConfig(argv: string[] = process.argv.slice(2)): Server
     sessionSizeRefreshWaitMs,
     agyBin,
     agySettingsPath,
+    webuiSettingsPath: path.join(projectRoot, '.agy-webui.settings.json'),
     applyCliPermissions,
     allowAnyWorkspace,
     extraWorkspaces,
@@ -420,6 +427,120 @@ export function readAgySettingsFile(settingsPath: string): Record<string, unknow
   } catch {
     return {};
   }
+}
+
+export async function writeAgySettingsFile(settingsPath: string, next: Record<string, unknown>): Promise<void> {
+  const dir = path.dirname(settingsPath);
+  await fs.promises.mkdir(dir, { recursive: true });
+  const tmpPath = `${settingsPath}.tmp.${process.pid}.${Date.now()}`;
+  const serialized = `${JSON.stringify(next, null, 2)}\n`;
+  await fs.promises.writeFile(tmpPath, serialized, 'utf8');
+  try {
+    await fs.promises.rename(tmpPath, settingsPath);
+  } catch (err) {
+    await fs.promises.unlink(tmpPath).catch(() => {});
+    // Fallback for environments where atomic rename over an existing file fails
+    await fs.promises.writeFile(settingsPath, serialized, 'utf8');
+    if (err && typeof err === 'object' && 'code' in err && err.code === 'EACCES') {
+      throw err;
+    }
+  }
+}
+
+export const MIN_CONTEXT_LIMIT_TOKENS = 4096;
+export const MAX_CONTEXT_LIMIT_TOKENS = 10_000_000;
+
+export function normalizeModelContextKey(modelId?: string | null): string {
+  if (!modelId || typeof modelId !== 'string') return '';
+  const trimmed = modelId.trim();
+  if (!trimmed) return '';
+  if (/gpt-oss/i.test(trimmed)) return trimmed.toLowerCase();
+  return trimmed
+    .replace(/\s*\((low|medium|high|xhigh|extra|max)\)\s*$/i, '')
+    .replace(/-(low|medium|high|xhigh|max)$/i, '')
+    .trim()
+    .toLowerCase();
+}
+
+export function sanitizeContextLimitNumber(raw: unknown): number | null {
+  if (raw === null || raw === undefined || raw === '') return null;
+  const num = typeof raw === 'number' ? raw : Number(raw);
+  if (!Number.isFinite(num) || num <= 0) return null;
+  const rounded = Math.round(num);
+  if (rounded < MIN_CONTEXT_LIMIT_TOKENS || rounded > MAX_CONTEXT_LIMIT_TOKENS) return null;
+  return rounded;
+}
+
+export function readWebuiSettingsFile(filePath?: string): WebuiContextSettings {
+  const empty: WebuiContextSettings = { defaultContextLimit: null, modelContextLimits: {}, autoCompact: true };
+  if (!filePath) return empty;
+  try {
+    if (!fs.existsSync(filePath)) return empty;
+    const raw = fs.readFileSync(filePath, 'utf8');
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object') return empty;
+    const defaultContextLimit = sanitizeContextLimitNumber(parsed.defaultContextLimit);
+    const modelContextLimits: Record<string, number> = {};
+    if (parsed.modelContextLimits && typeof parsed.modelContextLimits === 'object' && !Array.isArray(parsed.modelContextLimits)) {
+      for (const [k, v] of Object.entries(parsed.modelContextLimits as Record<string, unknown>)) {
+        const key = normalizeModelContextKey(k);
+        const val = sanitizeContextLimitNumber(v);
+        if (key && val !== null) {
+          modelContextLimits[key] = val;
+        }
+      }
+    }
+    const autoCompact = typeof parsed.autoCompact === 'boolean' ? parsed.autoCompact : true;
+    return { defaultContextLimit, modelContextLimits, autoCompact };
+  } catch {
+    return empty;
+  }
+}
+
+export async function writeWebuiSettingsFile(filePath: string, next: WebuiContextSettings): Promise<void> {
+  const cleaned: WebuiContextSettings = {
+    defaultContextLimit: sanitizeContextLimitNumber(next.defaultContextLimit),
+    modelContextLimits: {},
+    autoCompact: typeof next.autoCompact === 'boolean' ? next.autoCompact : true,
+  };
+  for (const [k, v] of Object.entries(next.modelContextLimits || {})) {
+    const key = normalizeModelContextKey(k);
+    const val = sanitizeContextLimitNumber(v);
+    if (key && val !== null) {
+      cleaned.modelContextLimits[key] = val;
+    }
+  }
+  await writeAgySettingsFile(filePath, cleaned as unknown as Record<string, unknown>);
+}
+
+export function resolveEffectiveContextLimit(
+  webuiSettings: WebuiContextSettings,
+  modelId?: string | null
+): number | null {
+  const key = normalizeModelContextKey(modelId);
+  if (key && typeof webuiSettings.modelContextLimits[key] === 'number') {
+    return webuiSettings.modelContextLimits[key];
+  }
+  return typeof webuiSettings.defaultContextLimit === 'number' && webuiSettings.defaultContextLimit > 0
+    ? webuiSettings.defaultContextLimit
+    : null;
+}
+
+export function applyContextLimitToUsage(
+  rawUsage: ContextUsage | null,
+  limitOverride: number | null
+): ContextUsage | null {
+  if (!rawUsage) return null;
+  const used = Math.max(0, Number(rawUsage.used) || 0);
+  const effectiveSize =
+    limitOverride && limitOverride > 0 ? limitOverride : Math.max(0, Number(rawUsage.size) || 0);
+  const percentage =
+    effectiveSize > 0 ? Math.min(100, Math.round((used / effectiveSize) * 1000) / 10) : 0;
+  return {
+    used,
+    size: effectiveSize,
+    percentage,
+  };
 }
 
 export function loadTrustedWorkspaces(config: ServerConfig): WorkspaceInfo[] {

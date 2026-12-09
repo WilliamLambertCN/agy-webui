@@ -22,6 +22,387 @@
   }
 }
 
+/* ============================================================================
+   OKW Atmospheric Themes (Nocturne / Aurora / Twilight / Ember / Mineral)
+   ============================================================================ */
+html[data-okw-theme] {
+  color-scheme: dark;
+  --color-text: rgba(247, 250, 255, 0.92);
+  --color-text-muted: rgba(235, 242, 252, 0.65);
+  --color-text-faint: rgba(227, 236, 249, 0.46);
+  --color-line: rgba(226, 238, 255, 0.13);
+  --color-line-strong: rgba(230, 241, 255, 0.22);
+  --color-hover: rgba(239, 247, 255, 0.08);
+  --color-accent: var(--okw-accent);
+}
+
+html[data-okw-theme='aurora'] {
+  --okw-bg: rgba(6, 24, 38, 0.84);
+  --okw-surface: rgba(8, 39, 51, 0.72);
+  --okw-raised: rgba(12, 52, 65, 0.88);
+  --okw-deep: rgba(3, 17, 28, 0.9);
+  --okw-sidebar: rgba(3, 22, 34, 0.78);
+  --okw-topbar: rgba(5, 27, 41, 0.6);
+  --okw-composer: rgba(10, 45, 58, 0.68);
+  --okw-menu: rgba(10, 43, 56, 0.95);
+  --okw-bubble: rgba(34, 112, 126, 0.34);
+  --okw-accent: #25c6d3;
+  --okw-accent-hover: #50dbe1;
+  --okw-accent-ink: #032128;
+  --okw-accent-soft: rgba(37, 198, 211, 0.19);
+  --okw-accent-line: rgba(70, 222, 224, 0.46);
+  --okw-selected: rgba(38, 188, 199, 0.2);
+  --okw-selected-hover: rgba(51, 207, 215, 0.27);
+  --okw-atmosphere: url('/backgrounds/aurora.png');
+}
+
+html[data-okw-theme='twilight'] {
+  --okw-bg: rgba(24, 24, 43, 0.84);
+  --okw-surface: rgba(39, 38, 69, 0.72);
+  --okw-raised: rgba(48, 47, 82, 0.89);
+  --okw-deep: rgba(17, 17, 35, 0.9);
+  --okw-sidebar: rgba(20, 20, 42, 0.78);
+  --okw-topbar: rgba(30, 29, 58, 0.6);
+  --okw-composer: rgba(45, 43, 78, 0.68);
+  --okw-menu: rgba(44, 42, 76, 0.95);
+  --okw-bubble: rgba(133, 123, 203, 0.28);
+  --okw-accent: #8f91ff;
+  --okw-accent-hover: #aaa9ff;
+  --okw-accent-ink: #11122d;
+  --okw-accent-soft: rgba(143, 145, 255, 0.19);
+  --okw-accent-line: rgba(168, 163, 255, 0.44);
+  --okw-selected: rgba(131, 127, 221, 0.22);
+  --okw-selected-hover: rgba(157, 144, 235, 0.29);
+  --okw-atmosphere: url('/backgrounds/twilight.png');
+}
+
+html[data-okw-theme='ember'] {
+  --okw-bg: rgba(27, 17, 32, 0.85);
+  --okw-surface: rgba(52, 29, 48, 0.74);
+  --okw-raised: rgba(68, 35, 56, 0.89);
+  --okw-deep: rgba(20, 12, 25, 0.91);
+  --okw-sidebar: rgba(24, 14, 31, 0.78);
+  --okw-topbar: rgba(39, 23, 43, 0.6);
+  --okw-composer: rgba(59, 31, 51, 0.68);
+  --okw-menu: rgba(57, 31, 52, 0.95);
+  --okw-bubble: rgba(197, 91, 101, 0.28);
+  --okw-accent: #f27872;
+  --okw-accent-hover: #ff9586;
+  --okw-accent-ink: #2b1016;
+  --okw-accent-soft: rgba(242, 120, 114, 0.19);
+  --okw-accent-line: rgba(255, 142, 130, 0.46);
+  --okw-selected: rgba(223, 94, 101, 0.2);
+  --okw-selected-hover: rgba(239, 113, 109, 0.28);
+  --okw-atmosphere: url('/backgrounds/ember.png');
+}
+
+html[data-okw-theme='mineral'] {
+  --okw-bg: rgba(10, 35, 34, 0.85);
+  --okw-surface: rgba(24, 63, 59, 0.73);
+  --okw-raised: rgba(31, 78, 70, 0.88);
+  --okw-deep: rgba(7, 26, 27, 0.91);
+  --okw-sidebar: rgba(7, 32, 32, 0.78);
+  --okw-topbar: rgba(17, 48, 47, 0.6);
+  --okw-composer: rgba(27, 68, 63, 0.68);
+  --okw-menu: rgba(25, 65, 60, 0.95);
+  --okw-bubble: rgba(85, 173, 147, 0.25);
+  --okw-accent: #73d7b3;
+  --okw-accent-hover: #91e6c7;
+  --okw-accent-ink: #08291f;
+  --okw-accent-soft: rgba(115, 215, 179, 0.19);
+  --okw-accent-line: rgba(145, 230, 199, 0.44);
+  --okw-selected: rgba(86, 183, 153, 0.2);
+  --okw-selected-hover: rgba(109, 203, 171, 0.27);
+  --okw-atmosphere: url('/backgrounds/mineral.png');
+}
+
+html[data-okw-theme='nocturne'] {
+  --okw-bg: rgba(8, 12, 18, 0.87);
+  --okw-surface: rgba(15, 23, 36, 0.76);
+  --okw-raised: rgba(23, 34, 51, 0.9);
+  --okw-deep: rgba(5, 9, 15, 0.93);
+  --okw-sidebar: rgba(5, 10, 17, 0.8);
+  --okw-topbar: rgba(11, 17, 28, 0.62);
+  --okw-composer: rgba(20, 31, 47, 0.68);
+  --okw-menu: rgba(20, 30, 47, 0.96);
+  --okw-bubble: rgba(79, 105, 156, 0.26);
+  --okw-accent: #83b8e8;
+  --okw-accent-hover: #9cc9f0;
+  --okw-accent-ink: #08131f;
+  --okw-accent-soft: rgba(131, 184, 232, 0.17);
+  --okw-accent-line: rgba(146, 191, 235, 0.4);
+  --okw-selected: rgba(92, 126, 180, 0.2);
+  --okw-selected-hover: rgba(112, 143, 195, 0.27);
+  --okw-atmosphere: url('/backgrounds/nocturne.png');
+}
+
+html[data-okw-theme] body,
+html[data-okw-theme] .okw-app-shell {
+  background-color: var(--okw-bg);
+  background-image: var(--okw-atmosphere);
+  background-position: center;
+  background-size: cover;
+  background-attachment: fixed;
+  color: var(--color-text);
+}
+
+@media (max-width: 640px) {
+  html[data-okw-theme] body,
+  html[data-okw-theme] .okw-app-shell {
+    background-image:
+      linear-gradient(rgba(3, 10, 17, 0.22), rgba(3, 10, 17, 0.22)),
+      var(--okw-atmosphere);
+    background-position: 72% center;
+    background-attachment: scroll;
+  }
+}
+
+html[data-okw-theme] .okw-sidebar {
+  background: var(--okw-sidebar);
+  border-color: var(--color-line);
+  backdrop-filter: blur(18px) saturate(125%);
+}
+
+html[data-okw-theme] .okw-topbar {
+  background: var(--okw-topbar);
+  border-color: var(--color-line);
+  backdrop-filter: blur(18px) saturate(125%);
+}
+
+html[data-okw-theme] .okw-composer-dock {
+  background: transparent;
+  border-color: transparent;
+}
+
+html[data-okw-theme] .okw-composer-card {
+  background: color-mix(in srgb, var(--okw-composer) 66%, transparent);
+  border-color: var(--color-line-strong);
+  box-shadow:
+    inset 0 1px rgba(255, 255, 255, 0.04),
+    0 18px 54px rgba(0, 0, 0, 0.22);
+  backdrop-filter: blur(22px) saturate(120%);
+}
+
+html[data-okw-theme] .okw-composer-card:focus-within {
+  border-color: var(--okw-accent-line);
+  box-shadow:
+    inset 0 1px rgba(255, 255, 255, 0.05),
+    0 0 0 1px var(--okw-accent-soft),
+    0 18px 54px rgba(0, 0, 0, 0.26);
+}
+
+html[data-okw-theme] .okw-user-bubble {
+  background: color-mix(in srgb, var(--okw-bubble) 86%, transparent);
+  border-color: var(--color-line-strong);
+  box-shadow: inset 0 1px rgba(255, 255, 255, 0.03);
+  backdrop-filter: blur(18px) saturate(118%);
+  color: var(--color-text);
+}
+
+html[data-okw-theme] .okw-assistant-prose {
+  background: transparent;
+  border-color: transparent;
+  color: var(--color-text);
+}
+
+html[data-okw-theme] .okw-glass-card {
+  background: color-mix(in srgb, var(--okw-surface) 74%, transparent);
+  border-color: var(--color-line);
+  backdrop-filter: blur(16px) saturate(118%);
+}
+
+html[data-okw-theme] .okw-dialog,
+html[data-okw-theme] .okw-menu {
+  background: color-mix(in srgb, var(--okw-raised) 86%, transparent);
+  border-color: var(--color-line-strong);
+  color: var(--color-text);
+  backdrop-filter: blur(22px) saturate(125%);
+}
+
+html[data-okw-theme] .okw-btn-new-chat {
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid var(--color-line-strong);
+  color: var(--color-text);
+}
+
+html[data-okw-theme] .okw-btn-new-chat:hover {
+  background: var(--color-hover);
+  border-color: var(--okw-accent-line);
+}
+
+html[data-okw-theme] .okw-session-row {
+  position: relative;
+  color: var(--color-text-muted);
+}
+
+html[data-okw-theme] .okw-session-row:hover {
+  background: var(--color-hover);
+  color: var(--color-text);
+}
+
+html[data-okw-theme] .okw-session-row.okw-session-active {
+  background: var(--okw-selected);
+  border: 1px solid var(--okw-accent-line);
+  color: #ffffff;
+}
+
+html[data-okw-theme] .okw-session-row.okw-session-active::before {
+  content: '';
+  position: absolute;
+  top: 5px;
+  bottom: 5px;
+  left: 0;
+  width: 2px;
+  border-radius: 0 2px 2px 0;
+  background: var(--okw-accent);
+}
+
+.okw-session-row.okw-session-active {
+  position: relative;
+}
+
+.okw-session-row.okw-session-active::before {
+  content: '';
+  position: absolute;
+  top: 5px;
+  bottom: 5px;
+  left: 0;
+  width: 2.5px;
+  border-radius: 0 2px 2px 0;
+  background: var(--okw-accent, #6366f1);
+}
+
+.okw-hex-mark {
+  color: var(--okw-accent, #6366f1);
+}
+
+html[data-okw-theme] .okw-hex-mark {
+  filter: drop-shadow(0 0 9px color-mix(in srgb, var(--okw-accent) 34%, transparent));
+}
+
+html[data-okw-theme] .okw-send-btn {
+  background: var(--okw-accent);
+  color: var(--okw-accent-ink);
+}
+
+html[data-okw-theme] .okw-send-btn:hover:not(:disabled) {
+  background: var(--okw-accent-hover);
+}
+
+html[data-okw-theme] .okw-send-btn:disabled {
+  background: rgba(237, 245, 255, 0.12);
+  color: rgba(235, 242, 252, 0.34);
+}
+
+html[data-okw-theme] .okw-pill {
+  background: rgba(255, 255, 255, 0.03);
+  border-color: var(--color-line-strong);
+  color: var(--color-text);
+}
+
+html[data-okw-theme] .okw-pill:hover {
+  background: var(--color-hover);
+  border-color: var(--okw-accent-line);
+}
+
+/* Original mode defaults */
+html:not([data-okw-theme]) .okw-app-shell {
+  background-color: #f8fafc;
+}
+html.dark:not([data-okw-theme]) .okw-app-shell {
+  background-color: #020617;
+}
+html:not([data-okw-theme]) .okw-sidebar {
+  background: rgba(248, 250, 252, 0.96);
+  border-color: rgb(226 232 240);
+}
+html.dark:not([data-okw-theme]) .okw-sidebar {
+  background: rgba(15, 23, 42, 0.94);
+  border-color: rgb(30 41 59);
+}
+html:not([data-okw-theme]) .okw-topbar {
+  background: rgba(255, 255, 255, 0.95);
+  border-color: rgb(226 232 240);
+  backdrop-filter: blur(12px);
+}
+html.dark:not([data-okw-theme]) .okw-topbar {
+  background: rgba(15, 23, 42, 0.95);
+  border-color: rgb(30 41 59);
+}
+html:not([data-okw-theme]) .okw-dialog,
+html:not([data-okw-theme]) .okw-menu {
+  background: rgba(255, 255, 255, 0.98);
+  border-color: rgb(226 232 240);
+  color: rgb(15 23 42);
+}
+html.dark:not([data-okw-theme]) .okw-dialog,
+html.dark:not([data-okw-theme]) .okw-menu {
+  background: rgba(15, 23, 42, 0.98);
+  border-color: rgb(51 65 85);
+  color: rgb(241 245 249);
+}
+html:not([data-okw-theme]) .okw-composer-card {
+  background: rgb(248 250 252);
+  border-color: rgb(203 213 225);
+}
+html.dark:not([data-okw-theme]) .okw-composer-card {
+  background: rgb(2 6 23);
+  border-color: rgb(51 65 85);
+}
+html:not([data-okw-theme]) .okw-user-bubble {
+  background: #e8f3fe;
+  border-color: #c7dffb;
+  color: rgb(15 23 42);
+}
+html.dark:not([data-okw-theme]) .okw-user-bubble {
+  background: #1a2942;
+  border-color: #2a3f63;
+  color: rgb(241 245 249);
+}
+html:not([data-okw-theme]) .okw-assistant-prose {
+  background: rgb(255 255 255);
+  border-color: rgb(226 232 240 / 0.8);
+}
+html.dark:not([data-okw-theme]) .okw-assistant-prose {
+  background: rgb(15 23 42 / 0.75);
+  border-color: rgb(30 41 59 / 0.8);
+}
+html:not([data-okw-theme]) .okw-glass-card {
+  background: rgb(241 245 249 / 0.8);
+  border-color: rgb(226 232 240);
+}
+html.dark:not([data-okw-theme]) .okw-glass-card {
+  background: rgb(15 23 42 / 0.65);
+  border-color: rgb(30 41 59);
+}
+html:not([data-okw-theme]) .okw-btn-new-chat {
+  background: rgb(255 255 255);
+  border: 1px solid rgb(203 213 225);
+  color: rgb(15 23 42);
+}
+html.dark:not([data-okw-theme]) .okw-btn-new-chat {
+  background: rgb(30 41 59 / 0.6);
+  border: 1px solid rgb(51 65 85);
+  color: rgb(241 245 249);
+}
+html:not([data-okw-theme]) .okw-session-row.okw-session-active {
+  background: rgba(99, 102, 241, 0.12);
+  border: 1px solid rgba(99, 102, 241, 0.35);
+  color: rgb(67 56 202);
+}
+html.dark:not([data-okw-theme]) .okw-session-row.okw-session-active {
+  background: rgba(99, 102, 241, 0.18);
+  border: 1px solid rgba(129, 140, 248, 0.35);
+  color: rgb(199 210 254);
+}
+html:not([data-okw-theme]) .okw-send-btn {
+  background: rgb(79 70 229);
+  color: #ffffff;
+}
+html:not([data-okw-theme]) .okw-send-btn:disabled {
+  opacity: 0.4;
+}
+
 /* Smooth GPU micro-animations */
 @keyframes agy-fade-in {
   from { opacity: 0; }
@@ -218,7 +599,7 @@
 .agy-md li { margin: 0.2em 0; }
 
 .agy-md blockquote {
-  border-left: 3px solid rgb(99 102 241 / 0.6);
+  border-left: 3px solid var(--okw-accent-line, rgb(99 102 241 / 0.6));
   padding-left: 0.85em;
   margin: 0.6em 0;
   opacity: 0.9;
@@ -246,7 +627,7 @@
 }
 
 .agy-md a {
-  color: rgb(56 189 248);
+  color: var(--okw-accent, rgb(56 189 248));
   text-decoration: underline;
   text-underline-offset: 2px;
 }
@@ -258,4 +639,21 @@
 
 .safe-pb {
   padding-bottom: max(0.75rem, env(safe-area-inset-bottom));
+}
+
+.okw-request-metrics {
+  max-width: 100%;
+  color: var(--color-text-muted, rgba(148, 163, 184, 0.85));
+  font-size: 11px;
+  line-height: 1.55;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.okw-workspace-video {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  background: rgba(2, 6, 23, 0.88);
 }

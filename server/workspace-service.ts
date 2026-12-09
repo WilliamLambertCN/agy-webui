@@ -11,6 +11,8 @@ import type {
   WorkspaceBrowseEntry,
   WorkspaceBrowseResponse,
   WorkspaceInfo,
+  WorkspaceTreeEntry,
+  WorkspaceTreeResponse,
 } from '../shared/protocol.js';
 import {
   loadTrustedWorkspaces,
@@ -668,6 +670,91 @@ export class WorkspaceService {
     return results.slice(0, limit);
   }
 
+  async listDirectoryTree(rawWorkspacePath: string, rawRelPath = ''): Promise<WorkspaceTreeResponse> {
+    const ws = this.assertTrusted(rawWorkspacePath);
+    const cleanedRel = rawRelPath.trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+    if (cleanedRel && (isRelativePathOutsideRoot(cleanedRel) || path.isAbsolute(cleanedRel))) {
+      throw new WorkspaceError('Invalid directory path', 400);
+    }
+
+    const realWs = await fs.realpath(ws.path);
+    const targetDir = cleanedRel ? path.resolve(ws.path, cleanedRel) : ws.path;
+    const relFromWs = path.relative(ws.path, targetDir);
+    if (relFromWs && isRelativePathOutsideRoot(relFromWs)) {
+      throw new WorkspaceError('Directory escapes workspace root', 403);
+    }
+
+    let realTarget: string;
+    try {
+      realTarget = await fs.realpath(targetDir);
+    } catch {
+      throw new WorkspaceError(`目录不存在：${cleanedRel || ws.path}`, 404);
+    }
+    const realRel = path.relative(realWs, realTarget);
+    if (realRel && isRelativePathOutsideRoot(realRel)) {
+      throw new WorkspaceError('Directory symlink escapes workspace root', 403);
+    }
+
+    const st = await fs.stat(realTarget);
+    if (!st.isDirectory()) {
+      throw new WorkspaceError('目标路径不是目录', 400);
+    }
+
+    const dirents = await fs.readdir(realTarget, { withFileTypes: true });
+    const entries: WorkspaceTreeEntry[] = [];
+    for (const d of dirents) {
+      const name = d.name;
+      if (d.isDirectory()) {
+        if (name === '.git' || name === 'node_modules') continue;
+      }
+      const entryRel = cleanedRel ? `${cleanedRel}/${name}` : name;
+      const fullEntryPath = path.join(realTarget, name);
+      if (isSensitiveFilePath(fullEntryPath)) continue;
+
+      let isDirectory = d.isDirectory();
+      let size: number | undefined;
+      if (d.isSymbolicLink()) {
+        try {
+          const linkReal = await fs.realpath(fullEntryPath);
+          const linkRel = path.relative(realWs, linkReal);
+          if (linkRel && isRelativePathOutsideRoot(linkRel)) continue;
+          const lst = await fs.stat(linkReal);
+          isDirectory = lst.isDirectory();
+          if (!isDirectory) size = lst.size;
+        } catch {
+          continue;
+        }
+      } else if (!isDirectory && d.isFile()) {
+        try {
+          const fst = await fs.stat(fullEntryPath);
+          size = fst.size;
+        } catch {
+          // ignore stat errors
+        }
+      } else if (!isDirectory) {
+        continue;
+      }
+
+      entries.push({
+        name,
+        relPath: entryRel,
+        isDirectory,
+        ...(size !== undefined ? { size } : {}),
+      });
+    }
+
+    entries.sort((a, b) => {
+      if (a.isDirectory !== b.isDirectory) return a.isDirectory ? -1 : 1;
+      return a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' });
+    });
+
+    return {
+      cwd: ws.path,
+      relPath: cleanedRel,
+      entries: entries.slice(0, 500),
+    };
+  }
+
   private async listGitFiles(wsPath: string): Promise<string[] | null> {
     try {
       const { stdout } = await execFileAsync(
@@ -684,7 +771,10 @@ export class WorkspaceService {
     }
   }
 
-  async readFilePreview(rawFilePath: string, rawCwd?: string): Promise<FilePreviewResponse> {
+  private async validateReadableTarget(
+    rawFilePath: string,
+    rawCwd?: string
+  ): Promise<{ realTarget: string; allowed: { displayPath: string; workspaceName: string } }> {
     if (!rawFilePath || typeof rawFilePath !== 'string') {
       throw new WorkspaceError('File path is required', 400);
     }
@@ -739,6 +829,45 @@ export class WorkspaceService {
         403
       );
     }
+
+    return { realTarget, allowed };
+  }
+
+  async resolveMediaFile(
+    rawFilePath: string,
+    rawCwd?: string
+  ): Promise<{
+    filePath: string;
+    fileName: string;
+    size: number;
+    mimeType: string;
+    kind: 'image' | 'video';
+    displayPath: string;
+    workspaceName: string;
+  }> {
+    const { realTarget, allowed } = await this.validateReadableTarget(rawFilePath, rawCwd);
+    const ext = path.extname(realTarget).toLowerCase();
+    const media = SAFE_WORKSPACE_MEDIA_MIMES[ext];
+    if (!media) {
+      throw new WorkspaceError('该文件格式暂不支持内联媒体预览', 415);
+    }
+    const stat = await fs.stat(realTarget);
+    if (!stat.isFile()) {
+      throw new WorkspaceError('目标路径不是普通文件', 400);
+    }
+    return {
+      filePath: realTarget,
+      fileName: path.basename(realTarget),
+      size: stat.size,
+      mimeType: media.mimeType,
+      kind: media.kind,
+      displayPath: allowed.displayPath,
+      workspaceName: allowed.workspaceName,
+    };
+  }
+
+  async readFilePreview(rawFilePath: string, rawCwd?: string): Promise<FilePreviewResponse> {
+    const { realTarget, allowed } = await this.validateReadableTarget(rawFilePath, rawCwd);
 
     const maxBytes = 512 * 1024;
     const handle = await fs.open(realTarget, 'r');
@@ -872,6 +1001,20 @@ export class WorkspaceService {
     return null;
   }
 }
+
+const SAFE_WORKSPACE_MEDIA_MIMES: Record<string, { mimeType: string; kind: 'image' | 'video' }> = {
+  '.png': { mimeType: 'image/png', kind: 'image' },
+  '.jpg': { mimeType: 'image/jpeg', kind: 'image' },
+  '.jpeg': { mimeType: 'image/jpeg', kind: 'image' },
+  '.webp': { mimeType: 'image/webp', kind: 'image' },
+  '.gif': { mimeType: 'image/gif', kind: 'image' },
+  '.avif': { mimeType: 'image/avif', kind: 'image' },
+  '.mp4': { mimeType: 'video/mp4', kind: 'video' },
+  '.m4v': { mimeType: 'video/mp4', kind: 'video' },
+  '.webm': { mimeType: 'video/webm', kind: 'video' },
+  '.mov': { mimeType: 'video/quicktime', kind: 'video' },
+  '.ogv': { mimeType: 'video/ogg', kind: 'video' },
+};
 
 const SENSITIVE_EXACT_NAMES = new Set([
   'local.properties',

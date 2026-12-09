@@ -11,6 +11,7 @@ import {
   Slash,
   Square,
   X,
+  Zap,
 } from 'lucide-react';
 import type {
   AcpConfigOption,
@@ -30,12 +31,15 @@ interface ComposerProps {
   disabled: boolean;
   configOptions: AcpConfigOption[];
   modes: AcpModesState | null;
+  turboEnabled?: boolean;
   availableCommands: AcpSlashCommand[];
   onSend: (text: string, files: File[], clientMessageId?: string) => Promise<boolean>;
   onCancel: () => void;
   onSetConfig: (configId: string, value: string) => void;
   onSetMode: (modeId: string) => void;
+  onToggleTurbo?: () => void;
   onOpenResume: () => void;
+  onOpenSideChat?: (initialQuestion?: string) => void;
   onPreviewImage: (img: ImagePreviewTarget) => void;
   onOpenFile: (req: FilePreviewRequest, sourceEl?: HTMLElement) => void;
   onError?: (msg: string) => void;
@@ -104,12 +108,15 @@ export function Composer({
   disabled,
   configOptions,
   modes,
+  turboEnabled = false,
   availableCommands,
   onSend,
   onCancel,
   onSetConfig,
   onSetMode,
+  onToggleTurbo,
   onOpenResume,
+  onOpenSideChat,
   onPreviewImage,
   onOpenFile,
   onError,
@@ -254,6 +261,11 @@ export function Composer({
       onOpenResume();
       return;
     }
+    if (cmd.name === 'btw') {
+      setText('/btw ');
+      textareaRef.current?.focus();
+      return;
+    }
     if (cmd.source === 'webui') {
       setText('');
       void onSend(`/${cmd.name}`, []);
@@ -281,6 +293,13 @@ export function Composer({
     if (trimmed === '/resume' && attachments.length === 0) {
       setText('');
       onOpenResume();
+      return;
+    }
+    const btwMatch = trimmed.match(/^\/btw(?:\s+([\s\S]+))?$/i);
+    if (btwMatch && attachments.length === 0 && onOpenSideChat) {
+      const sideQuestion = btwMatch[1]?.trim() || undefined;
+      setText('');
+      onOpenSideChat(sideQuestion);
       return;
     }
     const payloadText = text;
@@ -520,11 +539,11 @@ export function Composer({
   };
 
   return (
-    <div className="safe-pb relative shrink-0 border-t border-slate-200 bg-white px-3 pt-2.5 dark:border-slate-800 dark:bg-slate-900 sm:px-6">
+    <div className="okw-composer-dock safe-pb relative shrink-0 border-t px-3 pt-2.5 sm:px-6">
       <div className="relative mx-auto max-w-4xl">
         {/* Slash Commands Popover */}
         {matchedCommands.length > 0 && (
-          <div className="agy-pop-up absolute right-0 bottom-full left-0 z-30 mb-2 max-h-64 overflow-y-auto rounded-xl border border-slate-200 bg-white/95 p-1.5 shadow-xl backdrop-blur-md dark:border-slate-700 dark:bg-slate-900/95">
+          <div className="okw-menu agy-pop-up absolute right-0 bottom-full left-0 z-30 mb-2 max-h-64 overflow-y-auto rounded-xl border p-1.5 shadow-xl">
             <div className="flex items-center gap-1.5 px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
               <Slash className="h-3 w-3" />
               指令补全
@@ -560,7 +579,7 @@ export function Composer({
 
         {/* @ File Mention Popover */}
         {activeMention && fileSuggestions.length > 0 && (
-          <div className="agy-pop-up absolute right-0 bottom-full left-0 z-30 mb-2 max-h-60 overflow-y-auto rounded-xl border border-slate-200 bg-white/95 p-1.5 shadow-xl backdrop-blur-md dark:border-slate-700 dark:bg-slate-900/95">
+          <div className="okw-menu agy-pop-up absolute right-0 bottom-full left-0 z-30 mb-2 max-h-60 overflow-y-auto rounded-xl border p-1.5 shadow-xl">
             <div className="flex items-center gap-1.5 px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
               <FileCode2 className="h-3 w-3" />
               引用工作区文件
@@ -643,6 +662,27 @@ export function Composer({
                 }))}
               />
             )}
+
+            {onToggleTurbo && (
+              <button
+                type="button"
+                onClick={onToggleTurbo}
+                aria-pressed={turboEnabled}
+                className={`okw-pill inline-flex h-[28px] shrink-0 items-center gap-1 rounded-xl border px-2.5 text-xs font-medium transition ${
+                  turboEnabled
+                    ? 'border-amber-500/50 bg-amber-500/15 text-amber-600 dark:text-amber-300'
+                    : 'opacity-70 hover:opacity-100'
+                }`}
+                title={
+                  turboEnabled
+                    ? 'Turbo 常开中（toolPermission=always-proceed，除 deny/ask 规则外工具自动放行）；点击关闭'
+                    : '开启 Turbo（除 deny/ask 规则外自动批准命令与编辑，持久化写入 settings.json）'
+                }
+              >
+                <Zap className={`h-3.5 w-3.5 ${turboEnabled ? 'text-amber-500' : ''}`} />
+                <span className="hidden sm:inline">{turboEnabled ? 'Turbo 常开' : 'Turbo'}</span>
+              </button>
+            )}
           </div>
         )}
 
@@ -718,10 +758,8 @@ export function Composer({
           onDragOver={handleDragOver}
           onDragLeave={handleDragLeave}
           onDrop={handleDrop}
-          className={`flex items-end gap-2 rounded-2xl border bg-slate-50 px-2.5 py-2 transition focus-within:border-indigo-500 focus-within:ring-2 focus-within:ring-indigo-500/20 dark:bg-slate-950 ${
-            dragActive
-              ? 'border-indigo-500 ring-2 ring-indigo-500/30'
-              : 'border-slate-300 dark:border-slate-700'
+          className={`okw-composer-card flex items-end gap-2 rounded-[15px] border px-3 py-2.5 transition ${
+            dragActive ? 'border-[var(--okw-accent-line,#6366f1)] ring-2 ring-[var(--okw-accent-soft,rgba(99,102,241,0.2))]' : ''
           }`}
         >
           <input
@@ -750,21 +788,21 @@ export function Composer({
 
           <div ref={attachMenuRef} className="relative shrink-0">
             {attachMenuOpen && (
-              <div className="agy-pop-up absolute bottom-full left-0 z-30 mb-2 w-40 rounded-xl border border-slate-200 bg-white/95 p-1 shadow-xl backdrop-blur-md dark:border-slate-700 dark:bg-slate-900/95">
+              <div className="okw-menu agy-pop-up absolute bottom-full left-0 z-30 mb-2 w-40 rounded-xl border p-1 shadow-xl">
                 <button
                   type="button"
                   onClick={() => openPicker(imageInputRef)}
-                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-slate-700 transition hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
+                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-medium transition hover:bg-[var(--color-hover,rgba(148,163,184,0.12))]"
                 >
-                  <ImageIcon className="h-3.5 w-3.5 text-sky-500" />
+                  <ImageIcon className="h-3.5 w-3.5 text-sky-400" />
                   <span>图片 / 相册</span>
                 </button>
                 <button
                   type="button"
                   onClick={() => openPicker(fileInputRef)}
-                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-slate-700 transition hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
+                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-medium transition hover:bg-[var(--color-hover,rgba(148,163,184,0.12))]"
                 >
-                  <FileText className="h-3.5 w-3.5 text-indigo-500" />
+                  <FileText className="h-3.5 w-3.5 text-[var(--okw-accent,#6366f1)]" />
                   <span>选择文件</span>
                 </button>
               </div>
@@ -773,16 +811,12 @@ export function Composer({
               type="button"
               disabled={disabled || sending}
               onClick={() => setAttachMenuOpen((v) => !v)}
-              className={`flex h-8 w-8 items-center justify-center rounded-xl transition disabled:cursor-not-allowed disabled:opacity-40 ${
-                attachMenuOpen
-                  ? 'bg-indigo-600/15 text-indigo-600 dark:text-indigo-300'
-                  : 'text-slate-500 hover:bg-slate-200 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100'
-              }`}
+              className="okw-pill flex h-8 w-8 items-center justify-center rounded-full border transition disabled:cursor-not-allowed disabled:opacity-40"
               title="添加图片或文件附件"
               aria-label="添加图片或文件附件"
               aria-expanded={attachMenuOpen}
             >
-              <Paperclip className="h-4 w-4" />
+              <Paperclip className="h-3.5 w-3.5" />
             </button>
           </div>
 
@@ -815,7 +849,7 @@ export function Composer({
                     ? '输入任务、/指令 或 @文件...（回车换行，点右侧按钮发送）'
                     : '输入任务、/指令 或 @文件...（Enter 发送，Shift+Enter 换行）'
               }
-              className="col-start-1 row-start-1 h-full max-h-32 min-w-0 w-full resize-none overflow-y-auto bg-transparent py-1.5 text-sm leading-5 text-slate-900 outline-none placeholder:text-slate-400 dark:text-slate-100 sm:max-h-44"
+              className="col-start-1 row-start-1 h-full max-h-32 min-w-0 w-full resize-none overflow-y-auto bg-transparent py-1.5 text-sm leading-5 outline-none placeholder:opacity-45 sm:max-h-44"
             />
           </div>
 
@@ -836,13 +870,11 @@ export function Composer({
               type="button"
               onClick={() => void handleSend()}
               disabled={disabled || sending || (!text.trim() && attachments.length === 0)}
-              className="flex h-8 items-center gap-1 rounded-xl bg-indigo-600 px-3 text-xs font-medium text-white transition hover:bg-indigo-500 disabled:cursor-not-allowed disabled:opacity-40"
+              className="okw-send-btn flex h-9 w-9 items-center justify-center rounded-full shadow-sm transition active:scale-95 disabled:cursor-not-allowed"
               title={isRunning ? '插话纠偏 (Steer)' : '发送'}
+              aria-label={sending ? '发送中' : isRunning ? '插话' : '发送'}
             >
-              <Send className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">
-                {sending ? '发送中...' : isRunning ? '插话' : '发送'}
-              </span>
+              <Send className="h-4 w-4 -translate-x-0.5 translate-y-0.25" />
             </button>
           </div>
         </div>

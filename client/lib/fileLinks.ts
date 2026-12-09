@@ -240,3 +240,14 @@ export function formatToolCardTitle(
 
   return result.replace(/(^|[\s"'`([{:;,])\/([A-Za-z]:[\\/])/g, '$1$2');
 }
+
+const IMAGE_MEDIA_EXT_RE = /\.(png|jpe?g|webp|gif|avif)$/i;
+const VIDEO_MEDIA_EXT_RE = /\.(mp4|m4v|webm|mov|ogv)$/i;
+
+export function getMediaKindFromPath(filePath?: string | null): 'image' | 'video' | null {
+  if (!filePath || typeof filePath !== 'string') return null;
+  const cleaned = filePath.split(/[?#]/)[0].trim();
+  if (IMAGE_MEDIA_EXT_RE.test(cleaned)) return 'image';
+  if (VIDEO_MEDIA_EXT_RE.test(cleaned)) return 'video';
+  return null;
+}

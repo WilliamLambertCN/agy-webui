@@ -1,4 +1,11 @@
-import type { QuotaBucket, UsageSummary } from '@shared/protocol';
+import type { QuotaBucket, TurnRequestMetrics, UsageSummary } from '@shared/protocol';
+
+export function formatRequestMetricsSummary(metrics: TurnRequestMetrics): string {
+  const ttft = typeof metrics.ttftMs === 'number' ? `${(metrics.ttftMs / 1000).toFixed(2)} s` : '—';
+  const tps = typeof metrics.tps === 'number' ? `${metrics.tps.toFixed(1)} tok/s` : '—';
+  const cache = typeof metrics.cacheHitRate === 'number' ? `${(metrics.cacheHitRate * 100).toFixed(2)}%` : '—';
+  return `TTFT ${ttft} · 平均 TPS ${tps} · 缓存命中 ${cache}`;
+}
 
 export function formatTokens(n: number): string {
   if (!Number.isFinite(n) || n <= 0) return '0';

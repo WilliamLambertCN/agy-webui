@@ -1,9 +1,10 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { Check, ChevronLeft, ChevronRight, Code2, Copy, Eye, FileCode2, Loader2, X } from 'lucide-react';
+import { Check, ChevronLeft, ChevronRight, Code2, Copy, Download, Eye, FileCode2, Film, Image as ImageIcon, Loader2, Maximize2, X } from 'lucide-react';
 import type { FilePreviewRequest, FilePreviewResponse } from '@shared/protocol';
 import { api } from '../lib/api';
 import { copyText } from '../lib/clipboard';
-import { toDisplayRelativePath } from '../lib/fileLinks';
+import { getMediaKindFromPath, toDisplayRelativePath } from '../lib/fileLinks';
+import type { ImagePreviewTarget } from './ImageLightbox';
 import { MarkdownContent } from './MarkdownContent';
 
 const MAX_HISTORY_ENTRIES = 30;
@@ -42,6 +43,7 @@ type PendingScrollAction =
 interface FileViewerDrawerProps {
   request: FilePreviewRequest | null;
   onClose: () => void;
+  onPreviewImage?: (img: ImagePreviewTarget) => void;
 }
 
 function getPreviewCacheKey(req: FilePreviewRequest): string | null {
@@ -71,7 +73,7 @@ function getShortFileName(req: FilePreviewRequest | undefined): string {
   return req.startLine ? `${base}:L${req.startLine}` : base;
 }
 
-export function FileViewerDrawer({ request, onClose }: FileViewerDrawerProps) {
+export function FileViewerDrawer({ request, onClose, onPreviewImage }: FileViewerDrawerProps) {
   const [navState, setNavState] = useState<FileNavState>(() =>
     request
       ? { sourceRequest: request, entries: [{ id: 1, request }], index: 0 }
@@ -80,6 +82,8 @@ export function FileViewerDrawer({ request, onClose }: FileViewerDrawerProps) {
   const [loadedView, setLoadedView] = useState<LoadedFileView | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [mediaDims, setMediaDims] = useState<{ width: number; height: number } | null>(null);
+  const [mediaLoadError, setMediaLoadError] = useState(false);
   const [copiedTarget, setCopiedTarget] = useState<'relative' | 'full' | null>(null);
   const [renderMd, setRenderMd] = useState(false);
   const [pathPopoverOpen, setPathPopoverOpen] = useState(false);
@@ -315,6 +319,15 @@ export function FileViewerDrawer({ request, onClose }: FileViewerDrawerProps) {
     }
 
     const cacheKey = getPreviewCacheKey(req);
+    const mediaKind = !req.localContent ? getMediaKindFromPath(req.path) : null;
+    if (mediaKind) {
+      setLoading(false);
+      setLoadedView(null);
+      setMediaDims(null);
+      setMediaLoadError(false);
+      return;
+    }
+
     if (cacheKey) {
       const cached = cacheRef.current.get(cacheKey);
       if (cached) {
@@ -435,6 +448,20 @@ export function FileViewerDrawer({ request, onClose }: FileViewerDrawerProps) {
     return () => document.removeEventListener('keydown', onKey);
   }, [open, pathPopoverOpen, onClose, canGoBack, canGoForward, navigateDelta]);
 
+  const activeMediaKind = activeRequest && !activeRequest.localContent ? getMediaKindFromPath(activeRequest.path) : null;
+  const activeMediaUrl =
+    activeMediaKind && activeRequest
+      ? activeRequest.attachmentId
+        ? api.getAttachmentUrl(activeRequest.attachmentId)
+        : api.getWorkspaceMediaUrl(activeRequest.path, activeRequest.cwd)
+      : null;
+  const activeMediaDownloadUrl =
+    activeMediaKind && activeRequest
+      ? activeRequest.attachmentId
+        ? api.getAttachmentUrl(activeRequest.attachmentId, true)
+        : api.getWorkspaceMediaUrl(activeRequest.path, activeRequest.cwd, true)
+      : null;
+
   const lines = useMemo(() => {
     if (!data) return [];
     return data.content.split(/\r?\n/);
@@ -507,7 +534,13 @@ export function FileViewerDrawer({ request, onClose }: FileViewerDrawerProps) {
                 </button>
               </div>
             )}
-            <FileCode2 className="h-4 w-4 shrink-0 text-indigo-500" />
+            {activeMediaKind === 'image' ? (
+              <ImageIcon className="h-4 w-4 shrink-0 text-sky-500" />
+            ) : activeMediaKind === 'video' ? (
+              <Film className="h-4 w-4 shrink-0 text-indigo-500" />
+            ) : (
+              <FileCode2 className="h-4 w-4 shrink-0 text-indigo-500" />
+            )}
             <button
               type="button"
               onClick={() => setPathPopoverOpen((v) => !v)}
@@ -551,6 +584,39 @@ export function FileViewerDrawer({ request, onClose }: FileViewerDrawerProps) {
           </div>
 
           <div className="flex shrink-0 items-center gap-1">
+            {activeMediaKind && mediaDims && (
+              <span className="hidden rounded-md border border-slate-200 px-2 py-0.5 font-mono text-[11px] text-slate-500 sm:inline dark:border-slate-700 dark:text-slate-300">
+                {mediaDims.width} × {mediaDims.height}
+              </span>
+            )}
+            {activeMediaKind === 'image' && activeMediaUrl && onPreviewImage && (
+              <button
+                type="button"
+                onClick={() =>
+                  onPreviewImage({
+                    src: activeMediaUrl,
+                    name: getShortFileName(activeRequest ?? undefined),
+                    downloadUrl: activeMediaDownloadUrl || undefined,
+                  })
+                }
+                className="flex items-center gap-1 rounded-lg border border-slate-200 px-2 py-1 text-[11px] font-medium text-slate-600 transition hover:bg-slate-100 active:scale-95 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                title="全屏原图查看"
+              >
+                <Maximize2 className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">原图放大</span>
+              </button>
+            )}
+            {activeMediaDownloadUrl && (
+              <a
+                href={activeMediaDownloadUrl}
+                download={getShortFileName(activeRequest ?? undefined) || 'media'}
+                className="flex items-center gap-1 rounded-lg border border-slate-200 px-2 py-1 text-[11px] font-medium text-slate-600 transition hover:bg-slate-100 active:scale-95 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                title="下载文件"
+              >
+                <Download className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">下载</span>
+              </a>
+            )}
             {data?.isMarkdown && (
               <button
                 type="button"
@@ -609,6 +675,62 @@ export function FileViewerDrawer({ request, onClose }: FileViewerDrawerProps) {
                 {copiedTarget === 'full' ? '已复制路径' : '复制完整路径'}
               </button>
             </div>
+          ) : activeMediaKind === 'image' && activeMediaUrl ? (
+            <div className="flex h-full items-center justify-center p-4">
+              {mediaLoadError ? (
+                <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-4 py-3 text-xs text-rose-400">
+                  图片无法读取或不在允许的工作空间范围内
+                </div>
+              ) : (
+                <img
+                  key={activeMediaUrl}
+                  src={activeMediaUrl}
+                  alt={activeRequest?.path || 'image preview'}
+                  onLoad={(e) => {
+                    const img = e.currentTarget;
+                    if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+                      setMediaDims({ width: img.naturalWidth, height: img.naturalHeight });
+                    }
+                  }}
+                  onError={() => setMediaLoadError(true)}
+                  onClick={() =>
+                    onPreviewImage?.({
+                      src: activeMediaUrl,
+                      name: getShortFileName(activeRequest ?? undefined),
+                      downloadUrl: activeMediaDownloadUrl || undefined,
+                    })
+                  }
+                  className={`max-h-full max-w-full rounded-xl object-contain shadow-xl ${
+                    onPreviewImage ? 'cursor-zoom-in' : ''
+                  }`}
+                />
+              )}
+            </div>
+          ) : activeMediaKind === 'video' && activeMediaUrl ? (
+            <div className="flex h-full items-center justify-center p-4">
+              {mediaLoadError ? (
+                <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-4 py-3 text-xs text-rose-400">
+                  视频无法加载或编码不受浏览器支持（可点击右上角下载本地播放）
+                </div>
+              ) : (
+                <video
+                  key={activeMediaUrl}
+                  src={activeMediaUrl}
+                  controls
+                  playsInline
+                  preload="metadata"
+                  aria-label={activeRequest?.path || 'video preview'}
+                  onLoadedMetadata={(e) => {
+                    const v = e.currentTarget;
+                    if (v.videoWidth > 0 && v.videoHeight > 0) {
+                      setMediaDims({ width: v.videoWidth, height: v.videoHeight });
+                    }
+                  }}
+                  onError={() => setMediaLoadError(true)}
+                  className="okw-workspace-video max-h-full max-w-full rounded-xl shadow-xl"
+                />
+              )}
+            </div>
           ) : data && renderMd ? (
             <div
               ref={mdScrollRef}
@@ -617,7 +739,9 @@ export function FileViewerDrawer({ request, onClose }: FileViewerDrawerProps) {
               <MarkdownContent
                 text={data.content}
                 onOpenFile={handleNestedOpenFile}
+                onPreviewImage={onPreviewImage}
                 baseFilePath={markdownBaseFilePath}
+                cwd={activeRequest?.cwd}
               />
             </div>
           ) : data ? (

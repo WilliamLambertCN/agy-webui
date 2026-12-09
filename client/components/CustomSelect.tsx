@@ -102,22 +102,20 @@ export function CustomSelect({
         aria-label={ariaLabel}
         aria-haspopup="listbox"
         aria-expanded={open}
-        className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-medium transition active:scale-[0.98] ${
-          open
-            ? 'border-indigo-500 bg-white text-slate-900 ring-2 ring-indigo-500/20 dark:bg-slate-950 dark:text-slate-100'
-            : 'border-slate-200 bg-slate-50 text-slate-700 hover:border-indigo-400/60 hover:bg-white dark:border-slate-800 dark:bg-slate-950/80 dark:text-slate-200 dark:hover:border-indigo-500/50 dark:hover:bg-slate-900'
+        className={`okw-pill inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] font-medium transition active:scale-[0.98] ${
+          open ? 'border-[var(--okw-accent-line,#6366f1)]' : ''
         } ${triggerClassName}`}
       >
-        {icon && <span className="shrink-0 text-indigo-500 dark:text-indigo-400">{icon}</span>}
+        {icon && <span className="shrink-0 text-[var(--okw-accent,#6366f1)]">{icon}</span>}
         {prefix && (
-          <span className={`shrink-0 text-slate-400 ${hidePrefixOnMobile ? 'hidden sm:inline' : ''}`}>
+          <span className={`shrink-0 opacity-55 ${hidePrefixOnMobile ? 'hidden sm:inline' : ''}`}>
             {prefix}
           </span>
         )}
         <span className="min-w-0 truncate">{current?.label || placeholder}</span>
         <ChevronDown
-          className={`h-3 w-3 shrink-0 text-slate-400 transition-transform duration-150 ${
-            open ? 'rotate-180 text-indigo-500' : ''
+          className={`h-3 w-3 shrink-0 opacity-55 transition-transform duration-150 ${
+            open ? 'rotate-180 text-[var(--okw-accent,#6366f1)] opacity-100' : ''
           }`}
         />
       </button>
@@ -125,7 +123,7 @@ export function CustomSelect({
       {open && (
         <div
           role="listbox"
-          className={`absolute z-40 max-h-64 overflow-y-auto rounded-xl border border-slate-200 bg-white/95 p-1 shadow-xl shadow-slate-900/15 backdrop-blur-md dark:border-slate-700/90 dark:bg-slate-900/95 dark:shadow-slate-950/60 ${menuWidthClass} ${
+          className={`okw-menu absolute z-40 max-h-64 overflow-y-auto rounded-xl border p-1 shadow-xl ${menuWidthClass} ${
             placement === 'top' ? 'agy-pop-up bottom-full mb-1.5' : 'agy-pop-down top-full mt-1.5'
           } ${align === 'right' ? 'right-0' : 'left-0'}`}
         >
@@ -148,21 +146,21 @@ export function CustomSelect({
                   opt.disabled
                     ? 'cursor-not-allowed opacity-45'
                     : isSelected
-                      ? 'bg-indigo-600/15 text-indigo-700 dark:bg-indigo-500/20 dark:text-indigo-200'
+                      ? 'bg-[var(--okw-selected,rgba(99,102,241,0.16))]'
                       : isHighlighted
-                        ? 'bg-slate-100 text-slate-900 dark:bg-slate-800/90 dark:text-slate-100'
-                        : 'text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800/90'
+                        ? 'bg-[var(--color-hover,rgba(148,163,184,0.12))]'
+                        : 'hover:bg-[var(--color-hover,rgba(148,163,184,0.12))]'
                 }`}
               >
                 <div className="min-w-0 flex-1">
                   <div className="truncate text-xs font-medium">{opt.label}</div>
                   {opt.description && (
-                    <div className="mt-0.5 line-clamp-2 text-[10px] leading-snug text-slate-400">
+                    <div className="mt-0.5 line-clamp-2 text-[10px] leading-snug opacity-55">
                       {opt.description}
                     </div>
                   )}
                 </div>
-                {isSelected && <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-indigo-500 dark:text-indigo-300" />}
+                {isSelected && <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--okw-accent,#6366f1)]" />}
               </button>
             );
           })}

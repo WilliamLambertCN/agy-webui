@@ -3,6 +3,9 @@ import type {
   ChatMessage,
   CliCommandResult,
   ClientWsMessage,
+  CompactSessionResponse,
+  ConfigResponse,
+  EditableConfigPayload,
   FilePreviewResponse,
   GitStatusSummary,
   ServerWsMessage,
@@ -17,6 +20,7 @@ import type {
   UsageSummary,
   WorkspaceBrowseResponse,
   WorkspaceInfo,
+  WorkspaceTreeResponse,
 } from '@shared/protocol';
 
 export class ApiError extends Error {
@@ -128,8 +132,12 @@ export const api = {
     fetchJson<SystemStatus>('/api/status', signal ? { signal } : undefined),
   getUsage: (refresh = false) =>
     fetchJson<UsageSummary>(`/api/usage${refresh ? '?refresh=1' : ''}`),
-  getConfig: () =>
-    fetchJson<{ settingsPath: string; settings: Record<string, unknown> }>('/api/config'),
+  getConfig: () => fetchJson<ConfigResponse>('/api/config'),
+  updateConfig: (payload: EditableConfigPayload) =>
+    fetchJson<ConfigResponse>('/api/config', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
   runCliCommand: (cmd: string, refresh = false) =>
     fetchJson<CliCommandResult>(
       `/api/cli/${encodeURIComponent(cmd)}${refresh ? '?refresh=1' : ''}`
@@ -153,6 +161,22 @@ export const api = {
         ...(prefs || {}),
         ...(clientRequestId ? { clientRequestId } : {}),
       }),
+    }),
+  forkSession: (payload: {
+    parentSessionId?: string;
+    cwd: string;
+    model?: string;
+    thoughtLevel?: string;
+    mode?: string;
+  }) =>
+    fetchJson<SessionSnapshot & { forked?: boolean }>('/api/sessions/fork', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  compactSession: (sessionId: string, cwd?: string) =>
+    fetchJson<CompactSessionResponse>(`/api/sessions/${encodeURIComponent(sessionId)}/compact`, {
+      method: 'POST',
+      body: JSON.stringify(cwd ? { cwd } : {}),
     }),
   loadSession: (
     sessionId: string,
@@ -363,6 +387,11 @@ export const api = {
     const params = new URLSearchParams({ cwd, q });
     return fetchJson<{ files: string[] }>(`/api/workspaces/files?${params.toString()}`);
   },
+  getWorkspaceTree: (cwd: string, relPath = '') => {
+    const params = new URLSearchParams({ cwd });
+    if (relPath) params.set('path', relPath);
+    return fetchJson<WorkspaceTreeResponse>(`/api/workspaces/tree?${params.toString()}`);
+  },
   getFilePreview: (filePath: string, cwd?: string, signal?: AbortSignal) => {
     const params = new URLSearchParams({ path: filePath });
     if (cwd) params.set('cwd', cwd);
@@ -370,6 +399,12 @@ export const api = {
       `/api/workspaces/file?${params.toString()}`,
       signal ? { signal } : undefined
     );
+  },
+  getWorkspaceMediaUrl: (filePath: string, cwd?: string, download = false) => {
+    const params = new URLSearchParams({ path: filePath });
+    if (cwd) params.set('cwd', cwd);
+    if (download) params.set('download', '1');
+    return `/api/workspaces/media?${params.toString()}`;
   },
   checkUpdates: async (refresh = false, timeoutMs = 35_000): Promise<UpdateCheckResponse> => {
     const controller = new AbortController();

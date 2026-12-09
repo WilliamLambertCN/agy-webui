@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { TurnFinishStatus } from '../shared/protocol.js';
+import type { TurnFinishStatus, TurnRequestMetrics } from '../shared/protocol.js';
 
 export const TURN_METRICS_FILE_NAME = '.agy-webui.turn-metrics.json';
 const TURN_METRICS_SCHEMA_VERSION = 1;
@@ -46,6 +46,7 @@ export interface StoredTurnMetric {
   textBlocks: StoredTextBlockMetric[];
   thoughtBlocks?: StoredThoughtBlockMetric[];
   tools?: StoredToolMetric[];
+  metrics?: TurnRequestMetrics;
   updatedAt: number;
 }
 
@@ -68,6 +69,36 @@ function isValidDuration(val: unknown): val is number {
 
 function isValidTurnStatus(val: unknown): val is TurnFinishStatus {
   return val === 'completed' || val === 'cancelled' || val === 'failed';
+}
+
+function sanitizeTurnRequestMetrics(raw: unknown): TurnRequestMetrics | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const r = raw as Record<string, unknown>;
+  const cleanNum = (val: unknown, max = Number.MAX_SAFE_INTEGER): number | undefined =>
+    typeof val === 'number' && Number.isFinite(val) && val >= 0 && val <= max ? val : undefined;
+  const out: TurnRequestMetrics = {};
+  const ttftMs = cleanNum(r.ttftMs);
+  if (ttftMs !== undefined) out.ttftMs = ttftMs;
+  const llmDurationMs = cleanNum(r.llmDurationMs);
+  if (llmDurationMs !== undefined) out.llmDurationMs = llmDurationMs;
+  const outputTokens = cleanNum(r.outputTokens);
+  if (outputTokens !== undefined) out.outputTokens = Math.round(outputTokens);
+  const thoughtTokens = cleanNum(r.thoughtTokens);
+  if (thoughtTokens !== undefined) out.thoughtTokens = Math.round(thoughtTokens);
+  const inputTokens = cleanNum(r.inputTokens);
+  if (inputTokens !== undefined) out.inputTokens = Math.round(inputTokens);
+  const cacheReadTokens = cleanNum(r.cacheReadTokens);
+  if (cacheReadTokens !== undefined) out.cacheReadTokens = Math.round(cacheReadTokens);
+  const cacheWriteTokens = cleanNum(r.cacheWriteTokens);
+  if (cacheWriteTokens !== undefined) out.cacheWriteTokens = Math.round(cacheWriteTokens);
+  const tps = cleanNum(r.tps, 1_000_000);
+  if (tps !== undefined) out.tps = Math.round(tps * 10) / 10;
+  const cacheHitRate = cleanNum(r.cacheHitRate, 1);
+  if (cacheHitRate !== undefined) out.cacheHitRate = cacheHitRate;
+  if (typeof r.model === 'string' && r.model.trim()) {
+    out.model = r.model.trim().slice(0, 128);
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
 }
 
 function sanitizeStoredEntry(raw: unknown): StoredTurnMetric | null {
@@ -164,6 +195,8 @@ function sanitizeStoredEntry(raw: unknown): StoredTurnMetric | null {
     if (cleanedTools.length > 0) tools = cleanedTools;
   }
 
+  const metrics = sanitizeTurnRequestMetrics(r.metrics);
+
   const updatedAt =
     typeof r.updatedAt === 'number' && Number.isFinite(r.updatedAt)
       ? r.updatedAt
@@ -182,6 +215,7 @@ function sanitizeStoredEntry(raw: unknown): StoredTurnMetric | null {
     textBlocks,
     ...(thoughtBlocks ? { thoughtBlocks } : {}),
     ...(tools ? { tools } : {}),
+    ...(metrics ? { metrics } : {}),
     updatedAt,
   };
 }

@@ -24,6 +24,7 @@ export function ImageLightbox({ image, onClose }: ImageLightboxProps) {
   const [loaded, setLoaded] = useState(false);
   const [error, setError] = useState(false);
   const [zoomed, setZoomed] = useState(false);
+  const [dimensions, setDimensions] = useState<{ width: number; height: number } | null>(null);
   const imgRef = useRef<HTMLImageElement | null>(null);
   const onCloseRef = useRef(onClose);
 
@@ -41,8 +42,10 @@ export function ImageLightbox({ image, onClose }: ImageLightboxProps) {
     const el = imgRef.current;
     if (el && el.complete && el.naturalWidth > 0) {
       setLoaded(true);
+      setDimensions({ width: el.naturalWidth, height: el.naturalHeight });
     } else {
       setLoaded(false);
+      setDimensions(null);
     }
   }, [imageSrc]);
 
@@ -74,7 +77,13 @@ export function ImageLightbox({ image, onClose }: ImageLightboxProps) {
       >
         <div className="min-w-0">
           <div className="truncate text-sm font-medium">{image.name || '原图预览'}</div>
-          {sizeLabel && <div className="font-mono text-[11px] text-slate-400">{sizeLabel}</div>}
+          {(sizeLabel || dimensions) && (
+            <div className="flex items-center gap-2 font-mono text-[11px] text-slate-400">
+              {dimensions && <span>{dimensions.width} × {dimensions.height}</span>}
+              {dimensions && sizeLabel && <span className="opacity-50">·</span>}
+              {sizeLabel && <span>{sizeLabel}</span>}
+            </div>
+          )}
         </div>
         <div className="flex shrink-0 items-center gap-1.5">
           {loaded && !error && (
@@ -136,7 +145,13 @@ export function ImageLightbox({ image, onClose }: ImageLightboxProps) {
             key={image.src}
             src={image.src}
             alt={image.name || '原图'}
-            onLoad={() => setLoaded(true)}
+            onLoad={(e) => {
+              setLoaded(true);
+              const img = e.currentTarget;
+              if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+                setDimensions({ width: img.naturalWidth, height: img.naturalHeight });
+              }
+            }}
             onError={() => {
               setLoaded(false);
               setError(true);

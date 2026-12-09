@@ -1,17 +1,37 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import os from 'node:os';
 import express, { Router, type NextFunction, type Request, type Response } from 'express';
-import type { SystemStatus } from '../shared/protocol.js';
+import type {
+  ApprovalModeOption,
+  ConfigResponse,
+  SystemStatus,
+  ThinkingLevelOption,
+  ToolPermissionOption,
+  VerbosityOption,
+} from '../shared/protocol.js';
 import type { AcpClient } from './acp-client.js';
 import {
   AttachmentError,
   isSafeInlineImageMime,
+  isSafeInlineMediaMime,
   MAX_ATTACHMENT_BYTES,
   type AttachmentStore,
 } from './attachment-store.js';
 import { isHttpsRequest, type AuthService } from './auth.js';
-import type { CliBridge } from './cli-bridge.js';
-import { readAgySettingsFile, readWebuiVersion, type ServerConfig } from './config.js';
+import { extractSettingsModelPrefs, type CliBridge } from './cli-bridge.js';
+import {
+  MAX_CONTEXT_LIMIT_TOKENS,
+  MIN_CONTEXT_LIMIT_TOKENS,
+  normalizeModelContextKey,
+  readAgySettingsFile,
+  readWebuiSettingsFile,
+  readWebuiVersion,
+  sanitizeContextLimitNumber,
+  writeAgySettingsFile,
+  writeWebuiSettingsFile,
+  type ServerConfig,
+} from './config.js';
 import { DEFAULT_SESSION_PAGE_LIMIT, type SessionManager, type SessionMessageLimit } from './session-manager.js';
 import { UpdateError, type UpdateService } from './update-service.js';
 import { WorkspaceError, type WorkspaceService } from './workspace-service.js';
@@ -221,6 +241,18 @@ export function createApiRouter(deps: RouteDeps): Router {
             : await cli.getVersion();
       const learned = sessions.getLearnedDefaults();
       const fallback = cli.getDefaultSessionOptions();
+      const statusSettings = readAgySettingsFile(config.agySettingsPath);
+      const rawStatusToolPerm =
+        typeof statusSettings.toolPermission === 'string' ? statusSettings.toolPermission.trim() : '';
+      const statusToolPermission: ToolPermissionOption =
+        rawStatusToolPerm === 'proceed-in-sandbox' ||
+        rawStatusToolPerm === 'always-proceed' ||
+        rawStatusToolPerm === 'strict' ||
+        rawStatusToolPerm === 'request-review'
+          ? rawStatusToolPerm
+          : 'request-review';
+      const webuiSettingsPath =
+        config.webuiSettingsPath || `${config.projectRoot}/.agy-webui.settings.json`;
       const payload: SystemStatus = {
         bootId,
         webuiVersion: runningWebuiVersion,
@@ -234,6 +266,8 @@ export function createApiRouter(deps: RouteDeps): Router {
         defaultConfigOptions: learned.configOptions || fallback.configOptions,
         defaultModes: learned.modes || fallback.modes,
         cachedUsage: typeof cli.getCachedUsage === 'function' ? cli.getCachedUsage() : null,
+        toolPermission: statusToolPermission,
+        contextLimits: readWebuiSettingsFile(webuiSettingsPath),
       };
       res.json(payload);
     } catch (err) {
@@ -252,12 +286,250 @@ export function createApiRouter(deps: RouteDeps): Router {
     }
   });
 
-  router.get('/config', (_req: Request, res: Response) => {
+  const resolvedWebuiSettingsPath = () =>
+    config.webuiSettingsPath || `${config.projectRoot}/.agy-webui.settings.json`;
+
+  const buildConfigResponse = async (): Promise<ConfigResponse> => {
+    const prewarmed =
+      typeof cli.prewarmModels === 'function' ? await cli.prewarmModels().catch(() => []) : [];
+    const fallbackOpts = cli.getDefaultSessionOptions();
+    const fallbackModelOpt = fallbackOpts.configOptions.find((o) => o.id === 'model' || o.category === 'model');
+    const availableModels = prewarmed.length > 0 ? prewarmed : fallbackModelOpt?.options || [];
+    const thoughtOpt = fallbackOpts.configOptions.find(
+      (o) => o.id === 'thought_level' || o.category === 'thought_level'
+    );
+    const availableThoughtLevels = thoughtOpt?.options || [
+      { value: 'low', name: 'Low' },
+      { value: 'medium', name: 'Medium' },
+      { value: 'high', name: 'High' },
+      { value: 'xhigh', name: 'Xhigh' },
+    ];
+
     const settings = readAgySettingsFile(config.agySettingsPath);
-    res.json({
+    const webuiSettings = readWebuiSettingsFile(resolvedWebuiSettingsPath());
+    const prefs = extractSettingsModelPrefs(settings, availableModels);
+
+    const rawMode =
+      typeof settings.approvalMode === 'string'
+        ? settings.approvalMode
+        : typeof settings.agentMode === 'string'
+          ? settings.agentMode
+          : 'default';
+    const normMode = rawMode.trim().toLowerCase();
+    const approvalMode: ApprovalModeOption =
+      normMode === 'auto'
+        ? 'auto'
+        : normMode === 'auto-edit' || normMode === 'accept-edits'
+          ? 'auto-edit'
+          : normMode === 'plan'
+            ? 'plan'
+            : 'default';
+
+    const rawThought = prefs.thoughtLevel || 'high';
+    const thoughtLevel: ThinkingLevelOption =
+      rawThought === 'low' || rawThought === 'medium' || rawThought === 'high' || rawThought === 'xhigh'
+        ? rawThought
+        : 'high';
+
+    const rawToolPerm = typeof settings.toolPermission === 'string' ? settings.toolPermission.trim() : '';
+    const toolPermission: ToolPermissionOption =
+      rawToolPerm === 'proceed-in-sandbox' ||
+      rawToolPerm === 'always-proceed' ||
+      rawToolPerm === 'strict' ||
+      rawToolPerm === 'request-review'
+        ? rawToolPerm
+        : 'request-review';
+
+    const rawVerbosity = typeof settings.verbosity === 'string' ? settings.verbosity.trim() : '';
+    const verbosity: VerbosityOption =
+      rawVerbosity === 'low' || rawVerbosity === 'medium' || rawVerbosity === 'high'
+        ? rawVerbosity
+        : 'medium';
+
+    return {
       settingsPath: config.agySettingsPath,
-      settings: sanitizeSettingsForDisplay(settings),
-    });
+      webuiSettingsPath: resolvedWebuiSettingsPath(),
+      settings: sanitizeSettingsForDisplay(settings) as Record<string, unknown>,
+      availableModels,
+      availableThoughtLevels,
+      effective: {
+        model: prefs.model || availableModels[0]?.value || 'gemini-4-neon',
+        thoughtLevel,
+        approvalMode,
+        toolPermission,
+        verbosity,
+        allowNonWorkspaceAccess: settings.allowNonWorkspaceAccess === true,
+        useG1Credits: settings.useG1Credits === true,
+        enableTerminalSandbox: settings.enableTerminalSandbox === true,
+        defaultContextLimit: webuiSettings.defaultContextLimit ?? null,
+        modelContextLimits: webuiSettings.modelContextLimits,
+        autoCompact: webuiSettings.autoCompact !== false,
+      },
+    };
+  };
+
+  router.get('/config', async (_req: Request, res: Response) => {
+    try {
+      const payload = await buildConfigResponse();
+      res.json(payload);
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  router.put('/config', async (req: Request, res: Response) => {
+    try {
+      const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : null;
+      if (!body || Array.isArray(body)) {
+        res.status(400).json({ error: 'Invalid config payload' });
+        return;
+      }
+
+      const nextAgy = { ...readAgySettingsFile(config.agySettingsPath) };
+      let agyDirty = false;
+
+      if (body.model !== undefined) {
+        if (typeof body.model !== 'string' || !body.model.trim() || body.model.trim().length > 128) {
+          res.status(400).json({ error: 'Invalid model value' });
+          return;
+        }
+        nextAgy.model = body.model.trim();
+        agyDirty = true;
+      }
+
+      if (body.thoughtLevel !== undefined) {
+        if (
+          typeof body.thoughtLevel !== 'string' ||
+          !['low', 'medium', 'high', 'xhigh'].includes(body.thoughtLevel)
+        ) {
+          res.status(400).json({ error: 'Invalid thoughtLevel (expected low|medium|high|xhigh)' });
+          return;
+        }
+        nextAgy.thoughtLevel = body.thoughtLevel;
+        agyDirty = true;
+      }
+
+      if (body.approvalMode !== undefined) {
+        if (
+          typeof body.approvalMode !== 'string' ||
+          !['default', 'auto-edit', 'auto', 'plan'].includes(body.approvalMode)
+        ) {
+          res.status(400).json({ error: 'Invalid approvalMode (expected default|auto-edit|auto|plan)' });
+          return;
+        }
+        nextAgy.approvalMode = body.approvalMode;
+        nextAgy.agentMode =
+          body.approvalMode === 'auto'
+            ? 'auto'
+            : body.approvalMode === 'auto-edit'
+              ? 'accept-edits'
+              : body.approvalMode === 'plan'
+                ? 'plan'
+                : '';
+        agyDirty = true;
+      }
+
+      if (body.toolPermission !== undefined) {
+        if (
+          typeof body.toolPermission !== 'string' ||
+          !['request-review', 'proceed-in-sandbox', 'always-proceed', 'strict'].includes(body.toolPermission)
+        ) {
+          res.status(400).json({ error: 'Invalid toolPermission' });
+          return;
+        }
+        nextAgy.toolPermission = body.toolPermission;
+        agyDirty = true;
+      }
+
+      if (body.verbosity !== undefined) {
+        if (typeof body.verbosity !== 'string' || !['low', 'medium', 'high'].includes(body.verbosity)) {
+          res.status(400).json({ error: 'Invalid verbosity (expected low|medium|high)' });
+          return;
+        }
+        nextAgy.verbosity = body.verbosity;
+        agyDirty = true;
+      }
+
+      for (const boolKey of ['allowNonWorkspaceAccess', 'useG1Credits', 'enableTerminalSandbox'] as const) {
+        if (body[boolKey] !== undefined) {
+          if (typeof body[boolKey] !== 'boolean') {
+            res.status(400).json({ error: `Invalid ${boolKey} (expected boolean)` });
+            return;
+          }
+          nextAgy[boolKey] = body[boolKey];
+          agyDirty = true;
+        }
+      }
+
+      const webuiPath = resolvedWebuiSettingsPath();
+      const nextWebui = readWebuiSettingsFile(webuiPath);
+      let webuiDirty = false;
+
+      if (body.defaultContextLimit !== undefined) {
+        if (body.defaultContextLimit === null || body.defaultContextLimit === 0 || body.defaultContextLimit === '') {
+          nextWebui.defaultContextLimit = null;
+          webuiDirty = true;
+        } else {
+          const parsed = sanitizeContextLimitNumber(body.defaultContextLimit);
+          if (parsed === null) {
+            res.status(400).json({
+              error: `上下文长度须为 ${MIN_CONTEXT_LIMIT_TOKENS.toLocaleString()} ~ ${MAX_CONTEXT_LIMIT_TOKENS.toLocaleString()} tokens，或设为 null（跟随模型默认）`,
+            });
+            return;
+          }
+          nextWebui.defaultContextLimit = parsed;
+          webuiDirty = true;
+        }
+      }
+
+      if (body.modelContextLimits !== undefined) {
+        if (!body.modelContextLimits || typeof body.modelContextLimits !== 'object' || Array.isArray(body.modelContextLimits)) {
+          res.status(400).json({ error: 'Invalid modelContextLimits map' });
+          return;
+        }
+        const merged = { ...nextWebui.modelContextLimits };
+        for (const [rawKey, rawVal] of Object.entries(body.modelContextLimits as Record<string, unknown>)) {
+          const modelKey = normalizeModelContextKey(rawKey);
+          if (!modelKey) continue;
+          if (rawVal === null || rawVal === 0 || rawVal === '') {
+            delete merged[modelKey];
+          } else {
+            const parsed = sanitizeContextLimitNumber(rawVal);
+            if (parsed === null) {
+              res.status(400).json({
+                error: `模型 ${modelKey} 的上下文长度无效（有效范围 ${MIN_CONTEXT_LIMIT_TOKENS.toLocaleString()} ~ ${MAX_CONTEXT_LIMIT_TOKENS.toLocaleString()}）`,
+              });
+              return;
+            }
+            merged[modelKey] = parsed;
+          }
+        }
+        nextWebui.modelContextLimits = merged;
+        webuiDirty = true;
+      }
+
+      if (body.autoCompact !== undefined) {
+        if (typeof body.autoCompact !== 'boolean') {
+          res.status(400).json({ error: 'Invalid autoCompact (expected boolean)' });
+          return;
+        }
+        nextWebui.autoCompact = body.autoCompact;
+        webuiDirty = true;
+      }
+
+      if (agyDirty) {
+        await writeAgySettingsFile(config.agySettingsPath, nextAgy);
+      }
+      if (webuiDirty) {
+        await writeWebuiSettingsFile(webuiPath, nextWebui);
+        sessions.refreshContextLimits();
+      }
+
+      const payload = await buildConfigResponse();
+      res.json(payload);
+    } catch (err) {
+      handleRouteError(res, err);
+    }
   });
 
   router.get('/cli/:command', async (req: Request, res: Response) => {
@@ -323,6 +595,36 @@ export function createApiRouter(deps: RouteDeps): Router {
       };
       const snapshot = await sessions.createSession(cwd, initialPrefs, clientRequestId);
       res.status(201).json({ ...snapshot, bootId });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  router.post('/sessions/fork', async (req: Request, res: Response) => {
+    try {
+      if (rejectIfUpdating(res)) return;
+      const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+      const cwd = typeof body.cwd === 'string' ? body.cwd : '';
+      const parentSessionId = typeof body.parentSessionId === 'string' ? body.parentSessionId : undefined;
+      const initialPrefs = {
+        model: typeof body.model === 'string' ? body.model : undefined,
+        thoughtLevel: typeof body.thoughtLevel === 'string' ? body.thoughtLevel : undefined,
+        mode: typeof body.mode === 'string' ? body.mode : undefined,
+      };
+      const result = await sessions.forkOrCreateSideSession({ parentSessionId, cwd, initialPrefs });
+      res.status(201).json({ ...result.snapshot, forked: result.forked, bootId });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  router.post('/sessions/:id/compact', async (req: Request, res: Response) => {
+    try {
+      if (rejectIfUpdating(res)) return;
+      const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+      const cwd = typeof body.cwd === 'string' ? body.cwd : undefined;
+      const result = await sessions.compactSession(req.params.id, cwd, false);
+      res.status(201).json(result);
     } catch (err) {
       handleRouteError(res, err);
     }
@@ -576,15 +878,35 @@ export function createApiRouter(deps: RouteDeps): Router {
       }
 
       const forceDownload = req.query.download === '1' || req.query.download === 'true';
-      const allowInline = !forceDownload && isSafeInlineImageMime(meta.mimeType);
+      const allowInline = !forceDownload && isSafeInlineMediaMime(meta.mimeType);
+      const isVideoInline = allowInline && !isSafeInlineImageMime(meta.mimeType);
       const encodedName = encodeURIComponent(meta.name);
       res.setHeader('X-Content-Type-Options', 'nosniff');
       res.setHeader('Cache-Control', isWorkspaceScoped ? 'private, no-store' : 'private, max-age=3600');
       res.setHeader('Content-Type', meta.mimeType || 'application/octet-stream');
       if (allowInline) {
         res.setHeader('Content-Disposition', `inline; filename*=UTF-8''${encodedName}`);
+        if (isVideoInline) {
+          res.setHeader('Accept-Ranges', 'bytes');
+          const rangeHeader = typeof req.headers.range === 'string' ? req.headers.range : '';
+          if (rangeHeader) {
+            const parsedRange = parseByteRange(rangeHeader, buf.length);
+            if (!parsedRange) {
+              res.status(416);
+              res.setHeader('Content-Range', `bytes */${buf.length}`);
+              res.end();
+              return;
+            }
+            const chunk = buf.subarray(parsedRange.start, parsedRange.end + 1);
+            res.status(206);
+            res.setHeader('Content-Range', `bytes ${parsedRange.start}-${parsedRange.end}/${buf.length}`);
+            res.setHeader('Content-Length', String(chunk.length));
+            res.end(chunk);
+            return;
+          }
+        }
       } else {
-        // Force sandbox + attachment disposition for non-raster files (prevents SVG/HTML stored XSS)
+        // Force sandbox + attachment disposition for non-media files (prevents SVG/HTML stored XSS)
         res.setHeader('Content-Security-Policy', 'sandbox');
         res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodedName}`);
       }
@@ -673,12 +995,35 @@ export function createApiRouter(deps: RouteDeps): Router {
     }
   });
 
+  router.get('/workspaces/tree', async (req: Request, res: Response) => {
+    try {
+      const cwd = typeof req.query.cwd === 'string' ? req.query.cwd : '';
+      const relPath = typeof req.query.path === 'string' ? req.query.path : '';
+      const tree = await workspaces.listDirectoryTree(cwd, relPath);
+      res.json(tree);
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
   router.get('/workspaces/file', async (req: Request, res: Response) => {
     try {
       const filePath = typeof req.query.path === 'string' ? req.query.path : '';
       const cwd = typeof req.query.cwd === 'string' ? req.query.cwd : undefined;
       const preview = await workspaces.readFilePreview(filePath, cwd);
       res.json(preview);
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  router.get('/workspaces/media', async (req: Request, res: Response) => {
+    try {
+      const filePath = typeof req.query.path === 'string' ? req.query.path : '';
+      const cwd = typeof req.query.cwd === 'string' ? req.query.cwd : undefined;
+      const forceDownload = req.query.download === '1' || req.query.download === 'true';
+      const media = await workspaces.resolveMediaFile(filePath, cwd);
+      streamWorkspaceMediaFile(req, res, { ...media, forceDownload });
     } catch (err) {
       handleRouteError(res, err);
     }
@@ -794,6 +1139,95 @@ export function sanitizeSettingsForDisplay(value: unknown, parentKey = ''): unkn
   return value;
 }
 
+function parseByteRange(rangeHeader: string, totalSize: number): { start: number; end: number } | null {
+  if (!Number.isFinite(totalSize) || totalSize <= 0) return null;
+  const match = rangeHeader.trim().match(/^bytes=(\d*)-(\d*)$/i);
+  if (!match) return null;
+  const [, rawStart, rawEnd] = match;
+  if (!rawStart && !rawEnd) return null;
+
+  let start: number;
+  let end: number;
+  if (!rawStart) {
+    const suffixLen = Number(rawEnd);
+    if (!Number.isFinite(suffixLen) || suffixLen <= 0) return null;
+    start = Math.max(0, totalSize - suffixLen);
+    end = totalSize - 1;
+  } else {
+    start = Number(rawStart);
+    end = rawEnd ? Math.min(totalSize - 1, Number(rawEnd)) : totalSize - 1;
+  }
+  if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || start > end || start >= totalSize) {
+    return null;
+  }
+  return { start, end };
+}
+
+function streamWorkspaceMediaFile(
+  req: Request,
+  res: Response,
+  media: {
+    filePath: string;
+    fileName: string;
+    size: number;
+    mimeType: string;
+    forceDownload: boolean;
+  }
+): void {
+  const encodedName = encodeURIComponent(media.fileName);
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Cache-Control', 'private, no-store');
+  res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+  res.setHeader('Content-Type', media.mimeType);
+  res.setHeader('Accept-Ranges', 'bytes');
+  res.setHeader(
+    'Content-Disposition',
+    `${media.forceDownload ? 'attachment' : 'inline'}; filename*=UTF-8''${encodedName}`
+  );
+
+  const rangeHeader = typeof req.headers.range === 'string' ? req.headers.range : '';
+  let streamStart = 0;
+  let streamEnd = media.size > 0 ? media.size - 1 : 0;
+
+  if (rangeHeader) {
+    const parsed = parseByteRange(rangeHeader, media.size);
+    if (!parsed) {
+      res.status(416);
+      res.setHeader('Content-Range', `bytes */${media.size}`);
+      res.end();
+      return;
+    }
+    streamStart = parsed.start;
+    streamEnd = parsed.end;
+    res.status(206);
+    res.setHeader('Content-Range', `bytes ${streamStart}-${streamEnd}/${media.size}`);
+    res.setHeader('Content-Length', String(streamEnd - streamStart + 1));
+  } else {
+    res.status(200);
+    res.setHeader('Content-Length', String(media.size));
+  }
+
+  if (media.size === 0 || req.method === 'HEAD') {
+    res.end();
+    return;
+  }
+
+  const stream = fs.createReadStream(media.filePath, { start: streamStart, end: streamEnd });
+  const cleanup = () => {
+    if (!stream.destroyed) stream.destroy();
+  };
+  res.once('close', cleanup);
+  stream.on('error', () => {
+    cleanup();
+    if (!res.headersSent) {
+      res.status(500).json({ error: '读取媒体文件失败' });
+    } else if (!res.writableEnded) {
+      res.end();
+    }
+  });
+  stream.pipe(res);
+}
+
 function decodeHeaderFileName(raw: string): string {
   try {
     return decodeURIComponent(raw);
@@ -818,8 +1252,10 @@ function handleRouteError(res: Response, err: unknown): void {
   }
   const statusCode = /^Session not found:/i.test(msg)
     ? 404
-    : /unsupported|^Prompt cannot be empty$|附件已失效/i.test(msg)
-      ? 400
-      : 500;
+    : /仍在执行中/.test(msg)
+      ? 409
+      : /unsupported|^Prompt cannot be empty$|附件已失效/i.test(msg)
+        ? 400
+        : 500;
   res.status(statusCode).json({ error: msg });
 }

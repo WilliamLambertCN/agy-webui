@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import type {
   CliCommandResult,
+  ConfigResponse,
   UpdateCheckResponse,
   UpdateJobKind,
   UpdateJobStatus,
@@ -27,6 +28,7 @@ import { ApiError, api } from '../lib/api';
 import { copyText } from '../lib/clipboard';
 import { formatMessageTime, formatResetCountdown, quotaBarClass, quotaColorClass } from '../lib/format';
 import type { InfoModalTab } from '../hooks/useAgyWebUI';
+import { ConfigSettingsTab } from './ConfigSettingsTab';
 import { MarkdownContent } from './MarkdownContent';
 
 const MANUAL_WEBUI_UPDATE_CMD = 'git pull --ff-only && npm run build';
@@ -76,6 +78,7 @@ interface InfoModalProps {
   onEnsureUsage: () => void;
   onRefreshUsage: () => void;
   onRefreshStatus?: () => void;
+  onOpenThemePicker?: () => void;
 }
 
 const TABS: Array<{ id: Exclude<InfoModalTab, null>; label: string }> = [
@@ -150,9 +153,10 @@ export function InfoModal({
   onEnsureUsage,
   onRefreshUsage,
   onRefreshStatus,
+  onOpenThemePicker,
 }: InfoModalProps) {
   const [loading, setLoading] = useState(false);
-  const [configData, setConfigData] = useState<{ settingsPath: string; settings: Record<string, unknown> } | null>(null);
+  const [configData, setConfigData] = useState<ConfigResponse | null>(null);
   const [cliData, setCliData] = useState<CliCommandResult | null>(null);
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -732,9 +736,9 @@ export function InfoModal({
           if (!dismissLocked) onSelectTab(null);
         }}
       />
-      <div className="agy-modal-in relative z-10 flex max-h-[85vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl dark:border-slate-800 dark:bg-slate-900">
+      <div className="agy-modal-in okw-dialog relative z-10 flex max-h-[86vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border shadow-2xl">
         {/* Header + Tabs */}
-        <div className="flex items-center justify-between border-b border-slate-200 px-4 py-3 dark:border-slate-800">
+        <div className="flex items-center justify-between border-b border-slate-200/80 px-4 py-3 dark:border-white/10">
           <div className="flex items-center gap-1 overflow-x-auto pr-2">
             {TABS.map((t) => (
               <button
@@ -743,8 +747,8 @@ export function InfoModal({
                 onClick={() => onSelectTab(t.id)}
                 className={`shrink-0 rounded-lg px-2.5 py-1.5 text-xs font-medium transition ${
                   tab === t.id
-                    ? 'bg-indigo-600 text-white'
-                    : 'text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800'
+                    ? 'bg-[var(--okw-accent,#4f46e5)] text-[var(--okw-accent-ink,#ffffff)]'
+                    : 'opacity-75 hover:bg-black/5 hover:opacity-100 dark:hover:bg-white/10'
                 }`}
               >
                 {t.label}
@@ -1412,14 +1416,14 @@ export function InfoModal({
               {error}
             </div>
           ) : tab === 'config' && configData ? (
-            <div className="space-y-2">
-              <div className="font-mono text-xs text-slate-500 dark:text-slate-400">
-                配置文件：{configData.settingsPath}
-              </div>
-              <pre className="overflow-auto rounded-xl bg-slate-950 p-3.5 font-mono text-xs text-slate-200">
-                {JSON.stringify(configData.settings, null, 2)}
-              </pre>
-            </div>
+            <ConfigSettingsTab
+              configData={configData}
+              onSaved={(next) => {
+                setConfigData(next);
+                onRefreshStatusRef.current?.();
+              }}
+              onOpenThemePicker={onOpenThemePicker}
+            />
           ) : cliData ? (
             <div className="space-y-3">
               {cliData.error && (

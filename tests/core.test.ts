@@ -38,9 +38,13 @@ import {
 import type { CliBridge } from '../server/cli-bridge.js';
 import { acceptsGzip, createJsonGzipMiddleware } from '../server/compression.js';
 import {
+  applyContextLimitToUsage,
   isWeakAuthToken,
+  normalizeModelContextKey,
   normalizeWorkspacePath,
   parseWindowsProxyServer,
+  readWebuiSettingsFile,
+  resolveEffectiveContextLimit,
   resolveProjectRoot,
   type ServerConfig,
 } from '../server/config.js';
@@ -2828,4 +2832,296 @@ test('resolveDisplayUsage locally restores elapsed 5H/7D buckets to 100% without
   assert.equal(freshRes.hasLocalReset, false);
   assert.equal(freshRes.nextResetAtMs, null);
   assert.equal(formatResetCountdown(bUnconsumed.resetTime, afterAllMs), '未消耗');
+});
+
+test('Context limit helpers normalize model slugs and recalculate ContextUsage accurately', () => {
+  assert.equal(normalizeModelContextKey('gemini-4-neon-xhigh'), 'gemini-4-neon');
+  assert.equal(normalizeModelContextKey('Gemini 4 Neon (High)'), 'gemini 4 neon');
+  assert.equal(normalizeModelContextKey('gpt-oss-120b-medium'), 'gpt-oss-120b-medium');
+
+  const webuiCfg = {
+    defaultContextLimit: 256_000,
+    modelContextLimits: { 'claude-opus-5-5': 200_000 },
+  };
+  assert.equal(resolveEffectiveContextLimit(webuiCfg, 'claude-opus-5-5-high'), 200_000);
+  assert.equal(resolveEffectiveContextLimit(webuiCfg, 'gemini-4-neon'), 256_000);
+
+  const raw = { used: 100_000, size: 1_000_000, percentage: 10 };
+  const overridden = applyContextLimitToUsage(raw, 200_000);
+  assert.deepEqual(overridden, { used: 100_000, size: 200_000, percentage: 50 });
+
+  const restored = applyContextLimitToUsage(raw, null);
+  assert.deepEqual(restored, raw);
+});
+
+test('GET/PUT /api/config persists CLI defaults & WebUI context limits while preserving existing settings.json keys', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-config-api-'));
+  try {
+    const agySettingsPath = path.join(tmpDir, 'settings.json');
+    const webuiSettingsPath = path.join(tmpDir, '.agy-webui.settings.json');
+    await fs.writeFile(
+      agySettingsPath,
+      JSON.stringify({
+        trustedWorkspaces: ['F:\\Projects\\App'],
+        permissions: { allow: ['command(git status)'] },
+      }),
+      'utf8'
+    );
+
+    const token = 'config-api-strong-token-987654';
+    const auth = new AuthService(token);
+    let refreshContextCalls = 0;
+
+    const app = express();
+    app.use(express.json());
+    app.use(
+      '/api',
+      createApiRouter({
+        config: {
+          projectRoot: tmpDir,
+          agySettingsPath,
+          webuiSettingsPath,
+          processPerSession: false,
+          allowedOrigins: [],
+          trustProxy: 'loopback',
+        } as unknown as ServerConfig,
+        auth,
+        acp: { getStatus: () => ({ connected: true, serverName: 'Test', version: '1.5.27', stderrTail: [] }) } as never,
+        cli: {
+          getVersion: async () => '1.5.27',
+          prewarmModels: async () => [
+            { value: 'gemini-4-neon', name: 'Gemini 4 Neon' },
+            { value: 'claude-opus-5-5', name: 'Claude Opus 5.5' },
+          ],
+          getDefaultSessionOptions: () => ({
+            configOptions: [
+              {
+                id: 'model',
+                name: 'Model',
+                category: 'model',
+                type: 'select',
+                currentValue: 'gemini-4-neon',
+                options: [
+                  { value: 'gemini-4-neon', name: 'Gemini 4 Neon' },
+                  { value: 'claude-opus-5-5', name: 'Claude Opus 5.5' },
+                ],
+              },
+            ],
+            modes: { currentModeId: 'default', availableModes: [] },
+          }),
+        } as never,
+        workspaces: { listTrusted: () => [] } as never,
+        sessions: {
+          getLearnedDefaults: () => ({ configOptions: null, modes: null }),
+          refreshContextLimits: () => {
+            refreshContextCalls += 1;
+          },
+        } as never,
+      })
+    );
+
+    const server = http.createServer(app);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const addr = server.address() as { port: number };
+    const base = `http://127.0.0.1:${addr.port}`;
+    const headers = {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    };
+
+    try {
+      // 1. Initial GET returns defaults and models
+      const getRes1 = await fetch(`${base}/api/config`, { headers });
+      assert.equal(getRes1.status, 200);
+      const data1 = (await getRes1.json()) as Record<string, unknown> & {
+        availableModels: Array<{ value: string; name: string }>;
+        effective: Record<string, unknown>;
+      };
+      assert.equal(data1.availableModels.length, 2);
+      assert.equal(data1.effective.thoughtLevel, 'high');
+      assert.equal(data1.effective.defaultContextLimit, null);
+
+      // 2. Reject invalid thoughtLevel and out-of-range context limit
+      const badThought = await fetch(`${base}/api/config`, {
+        method: 'PUT',
+        headers,
+        body: JSON.stringify({ thoughtLevel: 'ultra' }),
+      });
+      assert.equal(badThought.status, 400);
+
+      const badCtx = await fetch(`${base}/api/config`, {
+        method: 'PUT',
+        headers,
+        body: JSON.stringify({ defaultContextLimit: 100 }),
+      });
+      assert.equal(badCtx.status, 400);
+
+      // 3. Valid PUT saves CLI settings + context overrides and invokes refreshContextLimits
+      const putRes = await fetch(`${base}/api/config`, {
+        method: 'PUT',
+        headers,
+        body: JSON.stringify({
+          model: 'claude-opus-5-5',
+          thoughtLevel: 'xhigh',
+          approvalMode: 'auto',
+          toolPermission: 'always-proceed',
+          verbosity: 'high',
+          allowNonWorkspaceAccess: true,
+          useG1Credits: true,
+          enableTerminalSandbox: true,
+          defaultContextLimit: 256_000,
+          modelContextLimits: { 'claude-opus-5-5': 200_000 },
+          autoCompact: false,
+        }),
+      });
+      assert.equal(putRes.status, 200);
+      const saved = (await putRes.json()) as { effective: Record<string, unknown> };
+      assert.equal(saved.effective.model, 'claude-opus-5-5');
+      assert.equal(saved.effective.thoughtLevel, 'xhigh');
+      assert.equal(saved.effective.approvalMode, 'auto');
+      assert.equal(saved.effective.toolPermission, 'always-proceed');
+      assert.equal(saved.effective.verbosity, 'high');
+      assert.equal(saved.effective.allowNonWorkspaceAccess, true);
+      assert.equal(saved.effective.useG1Credits, true);
+      assert.equal(saved.effective.enableTerminalSandbox, true);
+      assert.equal(saved.effective.defaultContextLimit, 256_000);
+      assert.equal(saved.effective.autoCompact, false);
+      assert.deepEqual(saved.effective.modelContextLimits, { 'claude-opus-5-5': 200_000 });
+      assert.equal(refreshContextCalls, 1);
+
+      // Verify trustedWorkspaces and permissions were preserved in settings.json
+      const rawAgy = JSON.parse(await fs.readFile(agySettingsPath, 'utf8')) as Record<string, unknown>;
+      assert.deepEqual(rawAgy.trustedWorkspaces, ['F:\\Projects\\App']);
+      assert.deepEqual(rawAgy.permissions, { allow: ['command(git status)'] });
+      assert.equal(rawAgy.agentMode, 'auto');
+
+      // Verify .agy-webui.settings.json persistence
+      const persistedWebui = readWebuiSettingsFile(webuiSettingsPath);
+      assert.equal(persistedWebui.defaultContextLimit, 256_000);
+      assert.deepEqual(persistedWebui.modelContextLimits, { 'claude-opus-5-5': 200_000 });
+
+      // 4. Clearing per-model & default limits via null works cleanly
+      const clearRes = await fetch(`${base}/api/config`, {
+        method: 'PUT',
+        headers,
+        body: JSON.stringify({
+          defaultContextLimit: null,
+          modelContextLimits: { 'claude-opus-5-5': null },
+          autoCompact: true,
+        }),
+      });
+      assert.equal(clearRes.status, 200);
+      const cleared = (await clearRes.json()) as { effective: Record<string, unknown> };
+      assert.equal(cleared.effective.defaultContextLimit, null);
+      assert.equal(cleared.effective.autoCompact, true);
+      assert.deepEqual(cleared.effective.modelContextLimits, {});
+      assert.equal(refreshContextCalls, 2);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('GET /api/workspaces/media serves safe inline images and HTTP Range videos while blocking SVG/secrets', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-media-api-'));
+  try {
+    const pngPath = path.join(tmpDir, 'frame.png');
+    const mp4Path = path.join(tmpDir, 'demo.mp4');
+    const svgPath = path.join(tmpDir, 'vector.svg');
+    const envPath = path.join(tmpDir, '.env');
+
+    await fs.writeFile(pngPath, Buffer.from('PNGDATA12345678'));
+    await fs.writeFile(mp4Path, Buffer.from('0123456789ABCDEF'));
+    await fs.writeFile(svgPath, '<svg></svg>', 'utf8');
+    await fs.writeFile(envPath, 'SECRET=1', 'utf8');
+
+    const token = 'media-api-strong-token-12345678';
+    const auth = new AuthService(token);
+    const cfg: ServerConfig = {
+      host: '127.0.0.1',
+      port: 3080,
+      authToken: token,
+      authTokenGenerated: false,
+      authTokenWeak: false,
+      authTokenFile: path.join(tmpDir, '.agy-webui.token'),
+      allowedOrigins: [],
+      agyBin: 'agy',
+      agySettingsPath: path.join(tmpDir, 'settings.json'),
+      applyCliPermissions: false,
+      extraWorkspaces: [tmpDir],
+      processPerSession: false,
+      quotaCacheTtlMs: 300_000,
+      projectRoot: tmpDir,
+      childEnv: process.env,
+      proxySummary: 'none',
+    };
+    const workspaces = new WorkspaceService(cfg);
+
+    const app = express();
+    app.use(express.json());
+    app.use(
+      '/api',
+      createApiRouter({
+        config: cfg,
+        auth,
+        acp: { getStatus: () => ({ connected: true, serverName: 'Test', version: '1.5.27', stderrTail: [] }) } as never,
+        cli: {
+          getVersion: async () => '1.5.27',
+          getDefaultSessionOptions: () => ({ configOptions: [], modes: { currentModeId: 'default', availableModes: [] } }),
+        } as never,
+        workspaces,
+        sessions: { getLearnedDefaults: () => ({ configOptions: null, modes: null }) } as never,
+      })
+    );
+
+    const server = http.createServer(app);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const addr = server.address() as { port: number };
+    const base = `http://127.0.0.1:${addr.port}`;
+    const headers = { Authorization: `Bearer ${token}` };
+
+    try {
+      const pngRes = await fetch(
+        `${base}/api/workspaces/media?cwd=${encodeURIComponent(tmpDir)}&path=${encodeURIComponent('frame.png')}`,
+        { headers }
+      );
+      assert.equal(pngRes.status, 200);
+      assert.equal(pngRes.headers.get('content-type'), 'image/png');
+      assert.equal(await pngRes.text(), 'PNGDATA12345678');
+
+      const rangeRes = await fetch(
+        `${base}/api/workspaces/media?cwd=${encodeURIComponent(tmpDir)}&path=${encodeURIComponent('demo.mp4')}`,
+        { headers: { ...headers, Range: 'bytes=4-9' } }
+      );
+      assert.equal(rangeRes.status, 206);
+      assert.equal(rangeRes.headers.get('content-type'), 'video/mp4');
+      assert.equal(rangeRes.headers.get('content-range'), 'bytes 4-9/16');
+      assert.equal(rangeRes.headers.get('accept-ranges'), 'bytes');
+      assert.equal(await rangeRes.text(), '456789');
+
+      const badRangeRes = await fetch(
+        `${base}/api/workspaces/media?cwd=${encodeURIComponent(tmpDir)}&path=${encodeURIComponent('demo.mp4')}`,
+        { headers: { ...headers, Range: 'bytes=999-1000' } }
+      );
+      assert.equal(badRangeRes.status, 416);
+
+      const svgRes = await fetch(
+        `${base}/api/workspaces/media?cwd=${encodeURIComponent(tmpDir)}&path=${encodeURIComponent('vector.svg')}`,
+        { headers }
+      );
+      assert.equal(svgRes.status, 415);
+
+      const envRes = await fetch(
+        `${base}/api/workspaces/media?cwd=${encodeURIComponent(tmpDir)}&path=${encodeURIComponent('.env')}`,
+        { headers }
+      );
+      assert.equal(envRes.status, 403);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
 });

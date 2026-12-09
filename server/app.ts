@@ -76,6 +76,7 @@ const acp = new AcpClient({
 });
 const sessions = new SessionManager(acp, workspaces, {
   agySettingsPath: config.agySettingsPath,
+  webuiSettingsPath: config.webuiSettingsPath,
   applyCliPermissions: config.applyCliPermissions,
   attachments,
   turnMetrics,

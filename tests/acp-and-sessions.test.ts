@@ -488,6 +488,125 @@ test('SessionManager applies settings.json permissions (allow_once / reject_once
   }
 });
 
+test('Turbo mode (toolPermission=always-proceed) auto-allows tools unless blocked by explicit deny or ask rules', async () => {
+  const { EventEmitter } = await import('node:events');
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-webui-turbo-'));
+  try {
+    const settingsPath = path.join(tmpDir, 'settings.json');
+    await fs.writeFile(
+      settingsPath,
+      JSON.stringify({
+        approvalMode: 'auto',
+        toolPermission: 'always-proceed',
+        permissions: {
+          deny: ['read_file(*.env*)'],
+          ask: ['command(regex:(?is)^.*?\\bgit\\b.*\\s+push\\b.*)'],
+        },
+      }),
+      'utf8'
+    );
+
+    const modeChanges: string[] = [];
+    const fakeAcp = Object.assign(new EventEmitter(), {
+      async recycle() {},
+      async request(method: string, params: Record<string, unknown>) {
+        if (method === 'session/new') {
+          return {
+            sessionId: 'sess-turbo-1',
+            modes: {
+              currentModeId: 'default',
+              availableModes: [
+                { id: 'default', name: 'Default' },
+                { id: 'accept-edits', name: 'Accept edits' },
+                { id: 'auto', name: 'Auto' },
+                { id: 'plan', name: 'Plan' },
+              ],
+            },
+            configOptions: [],
+          };
+        }
+        if (method === 'session/set_mode') {
+          modeChanges.push(String(params.modeId));
+          return {};
+        }
+        return {};
+      },
+    });
+    const norm = normalizeWorkspacePath(tmpDir);
+    const fakeWorkspaces = {
+      listTrusted: () => [{ id: '1', name: 'tmp', path: tmpDir, normalizedPath: norm, exists: true, source: 'env' as const }],
+      assertTrusted: () => ({ id: '1', name: 'tmp', path: tmpDir, normalizedPath: norm, exists: true, source: 'env' as const }),
+    };
+
+    const mgr = new SessionManager(fakeAcp as never, fakeWorkspaces as never, {
+      initialMetaWaitMs: 0,
+      agySettingsPath: settingsPath,
+      applyCliPermissions: true,
+    });
+    const created = await mgr.createSession(tmpDir);
+    assert.deepEqual(modeChanges, ['auto']);
+    assert.equal(created.modes?.currentModeId, 'auto');
+
+    const stdOptions = [
+      { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
+      { optionId: 'reject_once', name: 'Reject', kind: 'reject_once' },
+    ];
+
+    // 1. General command with no allow rule is auto-approved under Turbo
+    let cmdReply: unknown = null;
+    fakeAcp.emit('serverRequest', {
+      id: 20,
+      method: 'session/request_permission',
+      params: {
+        sessionId: 'sess-turbo-1',
+        toolCall: { toolCallId: 't1', kind: 'execute', title: 'npm test', rawInput: { CommandLine: 'npm test' } },
+        options: stdOptions,
+      },
+      respond: (r: unknown) => {
+        cmdReply = r;
+      },
+      reject: () => {},
+    });
+    assert.deepEqual(cmdReply, { outcome: { outcome: 'selected', optionId: 'allow_once' } });
+
+    // 2. Explicit deny rule still wins
+    let denyReply: unknown = null;
+    fakeAcp.emit('serverRequest', {
+      id: 21,
+      method: 'session/request_permission',
+      params: {
+        sessionId: 'sess-turbo-1',
+        toolCall: { toolCallId: 't2', kind: 'read', title: 'Read .env', rawInput: { Path: path.join(tmpDir, '.env') } },
+        options: stdOptions,
+      },
+      respond: (r: unknown) => {
+        denyReply = r;
+      },
+      reject: () => {},
+    });
+    assert.deepEqual(denyReply, { outcome: { outcome: 'selected', optionId: 'reject_once' } });
+
+    // 3. Explicit ask rule still prompts
+    let askReply: unknown = null;
+    fakeAcp.emit('serverRequest', {
+      id: 22,
+      method: 'session/request_permission',
+      params: {
+        sessionId: 'sess-turbo-1',
+        toolCall: { toolCallId: 't3', kind: 'execute', title: 'git push', rawInput: { CommandLine: 'git push origin main' } },
+        options: stdOptions,
+      },
+      respond: (r: unknown) => {
+        askReply = r;
+      },
+      reject: () => {},
+    });
+    assert.equal(askReply, null);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
 test('R2-02: createSession preserves explicit Default mode even when settings.json has approvalMode auto-edit', async () => {
   const { EventEmitter } = await import('node:events');
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-webui-r202-'));
@@ -4289,6 +4408,110 @@ test('R24-01 & R24-02: post-plan thought starts a fresh timed block and non-text
     assert.equal(finalThoughts.length, 2);
     assert.ok(typeof finalThoughts[0].durationMs === 'number' && finalThoughts[0].durationMs >= 35);
     assert.ok(typeof finalThoughts[1].durationMs === 'number' && finalThoughts[1].durationMs >= 50);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('SessionManager records TTFT, TPS, Cache Hit Rate & supports compactSession into a clean continuation session', async () => {
+  const { EventEmitter } = await import('node:events');
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-webui-metrics-compact-'));
+  try {
+    const metricsFile = path.join(tmpDir, TURN_METRICS_FILE_NAME);
+    const settingsPath = path.join(tmpDir, 'settings.json');
+    const webuiSettingsPath = path.join(tmpDir, '.agy-webui.settings.json');
+    await fs.writeFile(settingsPath, JSON.stringify({ model: 'gemini-4-neon', thoughtLevel: 'high' }), 'utf8');
+    await fs.writeFile(
+      webuiSettingsPath,
+      JSON.stringify({ defaultContextLimit: null, modelContextLimits: {}, autoCompact: false }),
+      'utf8'
+    );
+
+    const emitter = new EventEmitter();
+    let seq = 0;
+    const acp = Object.assign(emitter, {
+      async request(method: string, params: Record<string, unknown>) {
+        if (method === 'session/new') {
+          seq += 1;
+          return {
+            sessionId: seq === 1 ? 'sess-src-compact' : 'sess-new-compact',
+            modes: {
+              currentModeId: 'auto',
+              availableModes: [
+                { id: 'default', name: 'Default' },
+                { id: 'auto', name: 'Auto' },
+              ],
+            },
+            configOptions: [
+              {
+                id: 'model',
+                name: 'Model',
+                category: 'model',
+                type: 'select',
+                currentValue: 'gemini-4-neon',
+                options: [{ value: 'gemini-4-neon', name: 'Gemini 4 Neon' }],
+              },
+            ],
+          };
+        }
+        if (method === 'session/prompt') {
+          const targetSid = String(params.sessionId);
+          await new Promise((r) => setTimeout(r, 35));
+          emitter.emit('notification', {
+            method: 'session/update',
+            params: {
+              sessionId: targetSid,
+              update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Compacted summary ready.' } },
+            },
+          });
+          await new Promise((r) => setTimeout(r, 35));
+          return {
+            stopReason: 'end_turn',
+            usage: {
+              inputTokens: 2000,
+              cachedReadTokens: 8000,
+              cachedWriteTokens: 0,
+              outputTokens: 150,
+              thoughtTokens: 50,
+            },
+          };
+        }
+        return {};
+      },
+      getStatus: () => ({ connected: true, serverName: 'ACP', version: '1.5.27', stderrTail: [] }),
+    });
+
+    const norm = normalizeWorkspacePath(tmpDir);
+    const ws = {
+      listTrusted: () => [{ id: '1', name: 'tmp', path: tmpDir, normalizedPath: norm, exists: true, source: 'env' as const }],
+      assertTrusted: () => ({ id: '1', name: 'tmp', path: tmpDir, normalizedPath: norm, exists: true, source: 'env' as const }),
+    };
+
+    const store = new TurnMetricsStore({ filePath: metricsFile });
+    const mgr = new SessionManager(acp as never, ws as never, {
+      initialMetaWaitMs: 0,
+      agySettingsPath: settingsPath,
+      webuiSettingsPath,
+      turnMetrics: store,
+    });
+
+    await mgr.createSession(tmpDir);
+    const turn = await mgr.acceptAndStartPrompt('sess-src-compact', 'Analyze repo');
+    await turn.completion;
+
+    const snap = mgr.getCachedSnapshot('sess-src-compact')!;
+    const assistantMsg = snap.messages.find((m) => m.role === 'assistant');
+    assert.ok(assistantMsg?.metrics, 'Expected live TTFT/TPS/cache metrics on assistant message');
+    assert.ok((assistantMsg.metrics.ttftMs ?? -1) >= 20);
+    assert.ok((assistantMsg.metrics.tps ?? 0) > 0);
+    assert.equal(assistantMsg.metrics.cacheHitRate, 0.8);
+    assert.equal(assistantMsg.metrics.outputTokens, 150);
+
+    // Compact idle session -> produces fresh continuation session
+    const compacted = await mgr.compactSession('sess-src-compact', tmpDir, false);
+    assert.equal(compacted.fromSessionId, 'sess-src-compact');
+    assert.equal(compacted.snapshot.sessionId, 'sess-new-compact');
+    assert.match(compacted.summaryText, /Compacted summary ready/);
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }

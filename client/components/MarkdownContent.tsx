@@ -1,28 +1,102 @@
 import React, { useState } from 'react';
 import ReactMarkdown, { defaultUrlTransform } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import { Check, Copy, FileCode2 } from 'lucide-react';
+import { Check, Copy, FileCode2, Film, Image as ImageIcon } from 'lucide-react';
 import type { FilePreviewRequest } from '@shared/protocol';
+import { api } from '../lib/api';
 import { copyText } from '../lib/clipboard';
-import { parseFileLinkHref } from '../lib/fileLinks';
+import { getMediaKindFromPath, parseFileLinkHref } from '../lib/fileLinks';
+import type { ImagePreviewTarget } from './ImageLightbox';
 
 export const MarkdownContent = React.memo(function MarkdownContent({
   text,
   onOpenFile,
+  onPreviewImage,
   baseFilePath,
+  cwd,
 }: {
   text: string;
   onOpenFile?: (req: FilePreviewRequest, sourceEl?: HTMLElement) => void;
+  onPreviewImage?: (img: ImagePreviewTarget) => void;
   baseFilePath?: string;
+  cwd?: string;
 }) {
   return (
     <ReactMarkdown
       remarkPlugins={[remarkGfm]}
       urlTransform={(url) => (/^file:\/\//i.test(url) ? url : defaultUrlTransform(url))}
       components={{
+        img({ src, alt }) {
+          const fileReq = parseFileLinkHref(src, baseFilePath);
+          if (fileReq) {
+            const mediaKind = getMediaKindFromPath(fileReq.path);
+            const targetCwd = fileReq.cwd || cwd;
+            const fileName = fileReq.path.replace(/\\/g, '/').split('/').pop() || fileReq.path;
+            if (mediaKind === 'image') {
+              const mediaUrl = api.getWorkspaceMediaUrl(fileReq.path, targetCwd);
+              const downloadUrl = api.getWorkspaceMediaUrl(fileReq.path, targetCwd, true);
+              return (
+                <span className="my-2 block">
+                  <img
+                    src={mediaUrl}
+                    alt={alt || fileName}
+                    loading="lazy"
+                    onClick={() =>
+                      onPreviewImage
+                        ? onPreviewImage({ src: mediaUrl, name: fileName, downloadUrl })
+                        : onOpenFile?.(fileReq)
+                    }
+                    className="max-h-80 max-w-full cursor-zoom-in rounded-xl border border-slate-200/80 object-contain shadow-xs transition hover:opacity-95 dark:border-white/10"
+                    title={alt || fileName}
+                  />
+                </span>
+              );
+            }
+            if (mediaKind === 'video') {
+              const mediaUrl = api.getWorkspaceMediaUrl(fileReq.path, targetCwd);
+              return (
+                <span className="my-2 block overflow-hidden rounded-xl border border-slate-200/80 dark:border-white/10">
+                  <video
+                    src={mediaUrl}
+                    controls
+                    playsInline
+                    preload="metadata"
+                    aria-label={alt || fileName}
+                    className="okw-workspace-video max-h-96 w-full"
+                  />
+                </span>
+              );
+            }
+            return (
+              <span className="font-mono text-xs opacity-75">
+                [{alt || fileName}]
+              </span>
+            );
+          }
+
+          if (src && /^https?:\/\//i.test(src)) {
+            return (
+              <span className="my-2 block">
+                <img
+                  src={src}
+                  alt={alt || ''}
+                  loading="lazy"
+                  onClick={() => onPreviewImage?.({ src, name: alt || 'image' })}
+                  className={`max-h-80 max-w-full rounded-xl border border-slate-200/80 object-contain dark:border-white/10 ${
+                    onPreviewImage ? 'cursor-zoom-in' : ''
+                  }`}
+                />
+              </span>
+            );
+          }
+
+          return <span className="font-mono text-xs opacity-70">{alt ? `[${alt}]` : ''}</span>;
+        },
         a({ href, children }) {
           const fileReq = parseFileLinkHref(href, baseFilePath);
           if (fileReq && onOpenFile) {
+            const mediaKind = getMediaKindFromPath(fileReq.path);
+            const LinkIcon = mediaKind === 'image' ? ImageIcon : mediaKind === 'video' ? Film : FileCode2;
             const lineBadge = fileReq.startLine
               ? fileReq.endLine && fileReq.endLine !== fileReq.startLine
                 ? `L${fileReq.startLine}-${fileReq.endLine}`
@@ -36,7 +110,7 @@ export const MarkdownContent = React.memo(function MarkdownContent({
                 title={fileReq.path}
                 className="mx-0.5 inline-flex items-center gap-1 rounded-md border border-indigo-500/30 bg-indigo-500/10 px-1.5 py-0.5 align-baseline font-mono text-[0.82em] font-medium text-indigo-600 no-underline transition hover:bg-indigo-500/20 dark:text-sky-300"
               >
-                <FileCode2 className="h-3 w-3 shrink-0" />
+                <LinkIcon className="h-3 w-3 shrink-0" />
                 <span>{children}</span>
                 {lineBadge && !String(children).includes(lineBadge) && (
                   <span className="rounded bg-indigo-500/15 px-1 text-[0.88em] opacity-85">{lineBadge}</span>

@@ -259,14 +259,28 @@ export class CliBridge {
     const prefs = extractSettingsModelPrefs(settings, models);
     const currentThought = prefs.thoughtLevel || 'high';
 
-    const approval = typeof settings.approvalMode === 'string' ? settings.approvalMode : 'default';
-    const currentModeId = approval === 'auto-edit' ? 'accept-edits' : approval === 'plan' ? 'plan' : 'default';
+    const approval =
+      typeof settings.approvalMode === 'string'
+        ? settings.approvalMode
+        : typeof settings.agentMode === 'string'
+          ? settings.agentMode
+          : 'default';
+    const normApproval = approval.trim().toLowerCase();
+    const currentModeId =
+      normApproval === 'auto'
+        ? 'auto'
+        : normApproval === 'auto-edit' || normApproval === 'accept-edits'
+          ? 'accept-edits'
+          : normApproval === 'plan'
+            ? 'plan'
+            : 'default';
 
     const modes: AcpModesState = {
       currentModeId,
       availableModes: [
         { id: 'default', name: 'Default', description: 'Ask before edits and commands, per your permission settings.' },
         { id: 'accept-edits', name: 'Accept edits', description: 'Approve file edits in the workspace without asking.' },
+        { id: 'auto', name: 'Auto', description: 'Approve edits and safe commands; ask before irreversible actions.' },
         { id: 'plan', name: 'Plan', description: 'Plan carefully before executing a task.' },
       ],
     };

@@ -5,16 +5,22 @@ import { ChatArea } from './components/ChatArea';
 import { Composer } from './components/Composer';
 import { ElicitationBar } from './components/ElicitationBar';
 import { FileViewerDrawer } from './components/FileViewerDrawer';
-import { GitDrawer } from './components/GitDrawer';
 import { ImageLightbox, type ImagePreviewTarget } from './components/ImageLightbox';
 import { InfoModal } from './components/InfoModal';
 import { LoginScreen } from './components/LoginScreen';
 import { PermissionBar } from './components/PermissionBar';
+import { RightPanel, type RightPanelTab } from './components/RightPanel';
 import { Sidebar } from './components/Sidebar';
+import { ThemePicker } from './components/ThemePicker';
 import { TopBar } from './components/TopBar';
 import { useAgyWebUI } from './hooks/useAgyWebUI';
 import { computeNextQuotaTimerDelayMs, resolveDisplayUsage } from './lib/format';
-import { applyDocumentTheme, readStoredDarkTheme } from './lib/theme';
+import {
+  applyOkwTheme,
+  readStoredDarkTheme,
+  readStoredOkwTheme,
+  type OkwThemeId,
+} from './lib/theme';
 
 function isElementClippedOutsideView(el: HTMLElement): boolean {
   const rect = el.getBoundingClientRect();
@@ -70,8 +76,15 @@ function isElementClippedOutsideView(el: HTMLElement): boolean {
 export default function App() {
   const ui = useAgyWebUI();
   const [sidebarOpen, setSidebarOpen] = useState(false);
-  const [gitDrawerOpen, setGitDrawerOpen] = useState(false);
-  const [gitDrawerMounted, setGitDrawerMounted] = useState(false);
+  const [desktopCollapsed, setDesktopCollapsed] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('agy_webui.sidebar_collapsed') === '1';
+    } catch {
+      return false;
+    }
+  });
+  const [themePickerOpen, setThemePickerOpen] = useState(false);
+  const [rightPanelTab, setRightPanelTab] = useState<RightPanelTab | null>(null);
   const [filePreviewReq, setFilePreviewReq] = useState<FilePreviewRequest | null>(null);
   const [fileDrawerMounted, setFileDrawerMounted] = useState(false);
   const [previewImage, setPreviewImage] = useState<ImagePreviewTarget | null>(null);
@@ -111,9 +124,15 @@ export default function App() {
     },
     [clearFileReturnFlash]
   );
-  const closeGitDrawer = React.useCallback(() => {
-    setGitDrawerOpen(false);
+  const closeRightPanel = React.useCallback(() => {
+    setRightPanelTab(null);
   }, []);
+  const toggleRightPanelTab = React.useCallback((tab: RightPanelTab) => {
+    if (tab === 'git' && activeCwdRef.current) {
+      void ui.refreshGitStatus(activeCwdRef.current);
+    }
+    setRightPanelTab((curr) => (curr === tab ? null : tab));
+  }, [ui]);
   const closeFilePreview = React.useCallback(() => {
     setFilePreviewReq(null);
     const targetEl = fileReturnTargetRef.current;
@@ -141,13 +160,27 @@ export default function App() {
   const closeImagePreview = React.useCallback(() => {
     setPreviewImage(null);
   }, []);
+  const [okwTheme, setOkwTheme] = useState<OkwThemeId>(readStoredOkwTheme);
   const [dark, setDark] = useState<boolean>(readStoredDarkTheme);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const composerInputRef = useRef<HTMLTextAreaElement | null>(null);
+  const sideInputRef = useRef<HTMLTextAreaElement | null>(null);
 
   useEffect(() => {
-    applyDocumentTheme(dark, true);
-  }, [dark]);
+    applyOkwTheme(okwTheme, dark, true);
+  }, [okwTheme, dark]);
+
+  const toggleDesktopCollapsed = React.useCallback(() => {
+    setDesktopCollapsed((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem('agy_webui.sidebar_collapsed', next ? '1' : '0');
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  }, []);
 
   const activeSessionTitle = ui.authenticated ? ui.activeSession?.title?.trim() || '' : '';
   useEffect(() => {
@@ -193,21 +226,31 @@ export default function App() {
 
   if (!ui.authChecked) {
     return (
-      <div className="flex h-full w-full items-center justify-center bg-slate-50 text-slate-400 dark:bg-slate-950">
-        <Loader2 className="h-6 w-6 animate-spin text-indigo-500" />
+      <div className="okw-app-shell flex h-full w-full items-center justify-center">
+        <Loader2 className="h-6 w-6 animate-spin text-[var(--okw-accent,#6366f1)]" />
       </div>
     );
   }
 
   if (!ui.authenticated) {
     return (
-      <LoginScreen
-        onLogin={ui.login}
-        dark={dark}
-        onToggleDark={() => setDark((v) => !v)}
-        notice={ui.toastError}
-        onDismissNotice={ui.dismissError}
-      />
+      <>
+        <LoginScreen
+          onLogin={ui.login}
+          theme={okwTheme}
+          onOpenThemePicker={() => setThemePickerOpen(true)}
+          notice={ui.toastError}
+          onDismissNotice={ui.dismissError}
+        />
+        <ThemePicker
+          open={themePickerOpen}
+          theme={okwTheme}
+          originalDark={dark}
+          onSelectTheme={setOkwTheme}
+          onToggleOriginalDark={setDark}
+          onClose={() => setThemePickerOpen(false)}
+        />
+      </>
     );
   }
 
@@ -227,6 +270,16 @@ export default function App() {
     composerInputRef.current?.focus();
   };
 
+  const handleOpenSideChat = (initialQuestion?: string) => {
+    setRightPanelTab('sidechat');
+    if (initialQuestion) {
+      void ui.sendSidePrompt(initialQuestion, activeCwd);
+    } else {
+      void ui.ensureSideSession(activeCwd);
+      window.setTimeout(() => sideInputRef.current?.focus(), 140);
+    }
+  };
+
   const effectiveConfigOptions =
     ui.activeSession && ui.activeSession.configOptions.length > 0
       ? ui.activeSession.configOptions
@@ -238,9 +291,11 @@ export default function App() {
       : ui.draftCommands;
 
   return (
-    <div className="flex h-full w-full overflow-hidden bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
+    <div className="okw-app-shell flex h-full w-full overflow-hidden text-slate-900 dark:text-slate-100">
       <Sidebar
         open={sidebarOpen}
+        desktopCollapsed={desktopCollapsed}
+        onToggleDesktopCollapse={toggleDesktopCollapsed}
         onClose={() => setSidebarOpen(false)}
         webuiVersion={ui.status?.webuiVersion}
         agyVersion={ui.status?.agyVersion}
@@ -255,7 +310,8 @@ export default function App() {
         sessionsLoading={ui.sessionsLoading}
         activeSessionId={ui.activeSession?.sessionId || null}
         onRefreshSessions={() => void ui.refreshSessions(ui.selectedWorkspace, ui.showAllWorkspacesSessions, true)}
-        onCreateSession={() => {
+        onCreateSession={(cwdOverride) => {
+          if (cwdOverride) ui.setSelectedWorkspace(cwdOverride);
           ui.startDraftSession();
           window.setTimeout(() => composerInputRef.current?.focus(), 180);
         }}
@@ -264,15 +320,19 @@ export default function App() {
         usageLoading={ui.usageLoading}
         onRefreshUsage={() => void ui.refreshUsage(true)}
         onOpenInfoModal={ui.setInfoModalTab}
+        theme={okwTheme}
+        onOpenThemePicker={() => setThemePickerOpen(true)}
         searchInputRef={searchInputRef}
       />
 
-      <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
+      <main className="flex min-w-0 flex-1 flex-col overflow-hidden bg-transparent">
         <TopBar
           status={ui.status}
           usage={displayUsageState.usage}
           usageLoading={ui.usageLoading}
           sessionLoading={ui.sessionLoading}
+          isSessionRunning={Boolean(ui.activeSession?.isRunning)}
+          compacting={ui.compacting}
           contextUsage={ui.activeSession?.usage || null}
           gitStatus={ui.gitStatus}
           selectedWorkspaceName={selectedWorkspaceName}
@@ -280,20 +340,20 @@ export default function App() {
           sessionId={ui.activeSession?.sessionId || null}
           sessionTitle={ui.activeSession?.title || ''}
           wsConnected={ui.wsConnected}
-          dark={dark}
+          desktopSidebarCollapsed={desktopCollapsed}
+          rightPanelTab={rightPanelTab}
+          sideRunning={Boolean(ui.sideSession?.isRunning)}
           soundEnabled={ui.soundEnabled}
           pendingPermissionCount={ui.globalPermissions.length + ui.globalElicitations.length}
           onToggleSidebar={() => setSidebarOpen((v) => !v)}
-          onToggleDark={() => setDark((v) => !v)}
+          onExpandDesktopSidebar={toggleDesktopCollapsed}
+          onToggleRightPanel={toggleRightPanelTab}
+          onOpenThemePicker={() => setThemePickerOpen(true)}
           onToggleSound={() => ui.setSoundEnabled((v) => !v)}
-          onOpenGitDrawer={() => {
-            if (activeCwd) void ui.refreshGitStatus(activeCwd);
-            setGitDrawerMounted(true);
-            setGitDrawerOpen(true);
-          }}
           onOpenInfoModal={ui.setInfoModalTab}
           onRefreshUsage={() => void ui.refreshUsage(true)}
           onSyncSession={() => void ui.syncActiveSession()}
+          onCompactSession={() => void ui.compactSession()}
           onLogout={(scope, signal) => ui.logout(scope, signal)}
         />
 
@@ -348,12 +408,15 @@ export default function App() {
           disabled={false}
           configOptions={effectiveConfigOptions}
           modes={effectiveModes}
+          turboEnabled={ui.status?.toolPermission === 'always-proceed'}
           availableCommands={effectiveCommands}
           onSend={ui.sendPrompt}
           onCancel={ui.cancelTurn}
           onSetConfig={ui.setConfigOption}
           onSetMode={ui.setMode}
+          onToggleTurbo={() => void ui.toggleTurbo()}
           onOpenResume={handleOpenResume}
+          onOpenSideChat={handleOpenSideChat}
           onPreviewImage={setPreviewImage}
           onOpenFile={openFilePreview}
           onError={ui.showError}
@@ -361,22 +424,38 @@ export default function App() {
         />
       </main>
 
-      {gitDrawerMounted && (
-        <GitDrawer
-          open={gitDrawerOpen}
-          cwd={activeCwd}
-          gitStatus={ui.gitStatus}
-          onRefreshStatus={() => {
-            if (activeCwd) void ui.refreshGitStatus(activeCwd);
-          }}
-          onClose={closeGitDrawer}
-        />
-      )}
+      <RightPanel
+        openTab={rightPanelTab}
+        onSelectTab={(tab) => {
+          if (tab === 'git' && activeCwd) void ui.refreshGitStatus(activeCwd);
+          setRightPanelTab(tab);
+        }}
+        onClose={closeRightPanel}
+        cwd={activeCwd}
+        workspaceName={selectedWorkspaceName}
+        gitStatus={ui.gitStatus}
+        onRefreshGitStatus={() => {
+          if (activeCwd) void ui.refreshGitStatus(activeCwd);
+        }}
+        onOpenFile={openFilePreview}
+        onPreviewImage={setPreviewImage}
+        sideSession={ui.sideSession}
+        sideSessionForked={ui.sideSessionForked}
+        sideSessionLoading={ui.sideSessionLoading}
+        defaultConfigOptions={ui.status?.defaultConfigOptions || ui.draftConfigOptions}
+        onSendSidePrompt={(q) => ui.sendSidePrompt(q, activeCwd)}
+        onCancelSideTurn={ui.cancelSideTurn}
+        onResetSideChat={ui.resetSideChat}
+        onSetSideConfig={ui.setSideConfigOption}
+        onRespondPermission={ui.respondPermission}
+        sideInputRef={sideInputRef}
+      />
 
       {fileDrawerMounted && (
         <FileViewerDrawer
           request={filePreviewReq}
           onClose={closeFilePreview}
+          onPreviewImage={setPreviewImage}
         />
       )}
 
@@ -392,9 +471,21 @@ export default function App() {
           onEnsureUsage={() => void ui.refreshUsage(false)}
           onRefreshUsage={() => void ui.refreshUsage(true)}
           onRefreshStatus={ui.refreshStatus}
+          onOpenThemePicker={() => {
+            ui.setInfoModalTab(null);
+            setThemePickerOpen(true);
+          }}
         />
       )}
       <ImageLightbox image={previewImage} onClose={closeImagePreview} />
+      <ThemePicker
+        open={themePickerOpen}
+        theme={okwTheme}
+        originalDark={dark}
+        onSelectTheme={setOkwTheme}
+        onToggleOriginalDark={setDark}
+        onClose={() => setThemePickerOpen(false)}
+      />
     </div>
   );
 }

@@ -78,6 +78,7 @@ export function extractCliPermissionRules(settings: Record<string, unknown>): Cl
 export function mapApprovalModeToAcpModeId(approvalMode: unknown): string | null {
   if (typeof approvalMode !== 'string') return null;
   const lower = approvalMode.trim().toLowerCase();
+  if (lower === 'auto') return 'auto';
   if (lower === 'auto-edit' || lower === 'accept-edits') return 'accept-edits';
   if (lower === 'plan') return 'plan';
   return null;

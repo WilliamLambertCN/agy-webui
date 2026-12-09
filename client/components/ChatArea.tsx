@@ -12,6 +12,7 @@ import {
   Copy,
   Download,
   FileText,
+  Film,
   Image as ImageIcon,
   ListChecks,
   Loader2,
@@ -28,6 +29,7 @@ import type {
   TimingSource,
   ToolCallItem,
   TurnFinishStatus,
+  TurnRequestMetrics,
 } from '@shared/protocol';
 import { api } from '../lib/api';
 import {
@@ -36,16 +38,19 @@ import {
   resolvePrependScrollAction,
 } from '../lib/chatScroll';
 import { copyText } from '../lib/clipboard';
-import { formatToolCardTitle, toDisplayRelativePath } from '../lib/fileLinks';
+import { formatToolCardTitle, getMediaKindFromPath, toDisplayRelativePath } from '../lib/fileLinks';
 import {
   formatDuration,
   formatFullLocalTime,
   formatLiveDuration,
   formatMessageTime,
   formatRelativeTime,
+  formatRequestMetricsSummary,
+  formatTokens,
 } from '../lib/format';
 import type { ImagePreviewTarget } from './ImageLightbox';
 import { MarkdownContent } from './MarkdownContent';
+import { OkwHexMark } from './OkwHexMark';
 
 function formatAttachmentSize(bytes: number | undefined): string {
   if (!bytes || bytes <= 0) return '';
@@ -252,6 +257,102 @@ function TimingPopover({
                   来自 CLI 历史日志，不含末段生成与等待拆项
                 </div>
               )}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function RequestMetricsLine({ metrics }: { metrics?: TurnRequestMetrics }) {
+  const [pinnedOpen, setPinnedOpen] = useState(false);
+  const wrapRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!pinnedOpen) return;
+    const onDown = (e: PointerEvent) => {
+      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) {
+        setPinnedOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setPinnedOpen(false);
+    };
+    document.addEventListener('pointerdown', onDown);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('pointerdown', onDown);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [pinnedOpen]);
+
+  if (!metrics) return null;
+  const summary = formatRequestMetricsSummary(metrics);
+
+  return (
+    <div ref={wrapRef} className="relative inline-flex max-w-full">
+      <button
+        type="button"
+        onClick={(e) => {
+          e.stopPropagation();
+          setPinnedOpen((v) => !v);
+        }}
+        className="okw-request-metrics text-left transition hover:opacity-100"
+        title="点击查看本轮 TTFT、TPS、缓存命中与 Token 明细"
+      >
+        {summary}
+      </button>
+      {pinnedOpen && (
+        <div
+          role="tooltip"
+          className="absolute bottom-full left-0 z-30 mb-1.5 w-64 space-y-1 rounded-xl border border-slate-200 bg-white/95 p-2.5 text-[11px] text-slate-600 shadow-lg backdrop-blur dark:border-slate-700 dark:bg-slate-900/95 dark:text-slate-300"
+        >
+          <div className="font-medium text-slate-800 dark:text-slate-100">模型请求统计</div>
+          {metrics.model && (
+            <div className="flex items-center justify-between gap-2">
+              <span className="opacity-65">模型</span>
+              <span className="truncate font-mono">{metrics.model}</span>
+            </div>
+          )}
+          <div className="flex items-center justify-between gap-2">
+            <span className="opacity-65">首字延迟 (TTFT)</span>
+            <span className="font-mono">{typeof metrics.ttftMs === 'number' ? `${(metrics.ttftMs / 1000).toFixed(2)} s` : '—'}</span>
+          </div>
+          <div className="flex items-center justify-between gap-2">
+            <span className="opacity-65">平均 TPS</span>
+            <span className="font-mono">{typeof metrics.tps === 'number' ? `${metrics.tps.toFixed(1)} tok/s` : '—'}</span>
+          </div>
+          <div className="flex items-center justify-between gap-2">
+            <span className="opacity-65">缓存命中率</span>
+            <span className="font-mono">
+              {typeof metrics.cacheHitRate === 'number' ? `${(metrics.cacheHitRate * 100).toFixed(2)}%` : '—'}
+            </span>
+          </div>
+          {typeof metrics.llmDurationMs === 'number' && (
+            <div className="flex items-center justify-between gap-2">
+              <span className="opacity-65">模型生成净耗时</span>
+              <span className="font-mono">{(metrics.llmDurationMs / 1000).toFixed(2)} s</span>
+            </div>
+          )}
+          {(metrics.outputTokens !== undefined || metrics.thoughtTokens !== undefined) && (
+            <div className="flex items-center justify-between gap-2">
+              <span className="opacity-65">输出 tokens</span>
+              <span className="font-mono">
+                {metrics.outputTokens !== undefined ? formatTokens(metrics.outputTokens) : '—'}
+                {metrics.thoughtTokens !== undefined && metrics.thoughtTokens > 0
+                  ? ` (含思考 ${formatTokens(metrics.thoughtTokens)})`
+                  : ''}
+              </span>
+            </div>
+          )}
+          {(metrics.inputTokens !== undefined || metrics.cacheReadTokens !== undefined) && (
+            <div className="flex items-center justify-between gap-2">
+              <span className="opacity-65">输入 (未命中 / 缓存)</span>
+              <span className="font-mono">
+                {metrics.inputTokens !== undefined ? formatTokens(metrics.inputTokens) : '—'} /{' '}
+                {metrics.cacheReadTokens !== undefined ? formatTokens(metrics.cacheReadTokens) : '—'}
+              </span>
             </div>
           )}
         </div>
@@ -700,16 +801,14 @@ export function ChatArea({
     return (
       <div className="flex flex-1 flex-col items-center overflow-y-auto px-4 py-6 sm:py-8">
         <div className="my-auto w-full max-w-lg space-y-5 text-center sm:space-y-6">
-          <img
-            src="/icon.svg"
-            alt="AGY"
-            className="mx-auto h-14 w-14 rounded-2xl shadow-lg shadow-indigo-500/15 ring-1 ring-slate-900/10 dark:ring-indigo-500/30"
-          />
+          <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl border border-[var(--color-line-strong,rgba(148,163,184,0.25))] bg-[var(--okw-surface,rgba(99,102,241,0.08))] shadow-lg backdrop-blur-md">
+            <OkwHexMark className="h-8 w-8" />
+          </div>
           <div>
-            <h2 className="text-lg font-semibold text-slate-900 dark:text-slate-100">
+            <h2 className="text-lg font-semibold">
               工作空间：{selectedWorkspaceName || '未选择'}
             </h2>
-            <p className="mt-1 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
+            <p className="mt-1 text-xs leading-relaxed opacity-65">
               可直接先在下方选好模型、思考强度与执行模式，发送首条消息时才会正式创建会话（不会产生空会话）
             </p>
           </div>
@@ -718,16 +817,16 @@ export function ChatArea({
             <button
               type="button"
               onClick={onFocusComposer}
-              className="inline-flex items-center gap-2 rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-medium text-white shadow-sm transition hover:bg-indigo-500 active:scale-[0.98]"
+              className="okw-btn-new-chat inline-flex items-center gap-2 rounded-xl px-4 py-2.5 text-sm font-medium shadow-sm transition active:scale-[0.98]"
             >
-              <MessageSquarePlus className="h-4 w-4" />
+              <MessageSquarePlus className="h-4 w-4 text-[var(--okw-accent,#6366f1)]" />
               在 {selectedWorkspaceName || '当前目录'} 开始对话
             </button>
           </div>
 
           {recentSessions.length > 0 && (
             <div className="space-y-2 text-left">
-              <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
+              <div className="text-xs font-medium opacity-60">
                 最近会话
               </div>
               <div className="grid gap-2 sm:grid-cols-2">
@@ -740,17 +839,17 @@ export function ChatArea({
                       e.preventDefault();
                       onOpenSession(s.sessionId, s.cwd);
                     }}
-                    className="block rounded-xl border border-slate-200 bg-white p-3 text-left transition hover:border-indigo-400/60 dark:border-slate-800 dark:bg-slate-900/70"
+                    className="okw-glass-card block rounded-xl border p-3 text-left transition hover:border-[var(--okw-accent-line,rgba(99,102,241,0.5))]"
                   >
-                    <div className="line-clamp-2 text-xs font-medium text-slate-800 dark:text-slate-100">
+                    <div className="line-clamp-2 text-xs font-medium">
                       {s.title}
                     </div>
-                    <div className="mt-1.5 flex items-center justify-between gap-2 text-[10px] text-slate-400">
+                    <div className="mt-1.5 flex items-center justify-between gap-2 text-[10px] opacity-55">
                       <span className="min-w-0 truncate">{s.workspaceName}</span>
                       <span className="flex shrink-0 items-center gap-1 font-mono">
                         {s.size && (
                           <>
-                            <span className="text-slate-400/90 dark:text-slate-500">{s.size}</span>
+                            <span>{s.size}</span>
                             <span className="opacity-50">·</span>
                           </>
                         )}
@@ -918,7 +1017,7 @@ const MessageBubble = React.memo(function MessageBubble({
     const userTimeLabel = formatMessageTime(message.timestamp);
     return (
       <div data-message-id={message.id} className="flex flex-col items-end">
-        <div className="max-w-[90%] space-y-2 rounded-2xl rounded-tr-sm border border-[#c7dffb] bg-[#e8f3fe] px-4 py-2.5 text-sm text-slate-900 shadow-xs selection:bg-blue-500/30 dark:border-[#2a3f63] dark:bg-[#1a2942] dark:text-slate-100 dark:selection:bg-sky-400/35 sm:max-w-[78%]">
+        <div className="okw-user-bubble max-w-[90%] space-y-2 rounded-xl border px-4 py-2.5 text-sm shadow-xs selection:bg-blue-500/30 sm:max-w-[78%]">
           {message.blocks.map((block) => {
             if (block.kind === 'text') {
               return (
@@ -992,6 +1091,41 @@ const MessageBubble = React.memo(function MessageBubble({
                 );
               }
               if (block.attachmentId) {
+                const isVideo =
+                  getMediaKindFromPath(block.name) === 'video' ||
+                  block.mimeType?.toLowerCase().startsWith('video/');
+                if (isVideo) {
+                  return (
+                    <div
+                      key={block.id}
+                      className="w-full max-w-sm overflow-hidden rounded-xl border border-[#c7dffb] bg-white/80 dark:border-[#2e456b] dark:bg-slate-900/75"
+                    >
+                      <video
+                        src={api.getAttachmentUrl(block.attachmentId)}
+                        controls
+                        playsInline
+                        preload="metadata"
+                        aria-label={block.name}
+                        className="okw-workspace-video max-h-60 w-full"
+                      />
+                      <div className="flex items-center justify-between gap-2 px-3 py-1.5 text-xs text-slate-700 dark:text-slate-200">
+                        <span className="flex min-w-0 items-center gap-1.5">
+                          <Film className="h-3.5 w-3.5 shrink-0 text-indigo-500" />
+                          <span className="truncate font-medium">{block.name}</span>
+                        </span>
+                        <a
+                          href={api.getAttachmentUrl(block.attachmentId, true)}
+                          download={block.name}
+                          className="inline-flex shrink-0 items-center gap-1 text-[11px] opacity-75 hover:opacity-100"
+                          title="下载视频"
+                        >
+                          {sizeStr && <span className="font-mono">{sizeStr}</span>}
+                          <Download className="h-3.5 w-3.5" />
+                        </a>
+                      </div>
+                    </div>
+                  );
+                }
                 return (
                   <a
                     key={block.id}
@@ -1054,7 +1188,10 @@ const MessageBubble = React.memo(function MessageBubble({
       : '';
 
   return (
-    <div data-message-id={message.id} className="space-y-2.5">
+    <div data-message-id={message.id} className="relative space-y-2.5 pl-8 sm:pl-10">
+      <div className="absolute top-0.5 left-0">
+        <OkwHexMark className="h-6 w-6 sm:h-7 sm:w-7" />
+      </div>
       {message.blocks.map((block) => {
         if (block.kind === 'thought') {
           return (
@@ -1094,26 +1231,32 @@ const MessageBubble = React.memo(function MessageBubble({
               isTurnFinal={block.isTurnFinal}
               timingSource={block.timingSource}
               turnStatus={block.isTurnFinal ? message.turnStatus : undefined}
+              metrics={block.isTurnFinal ? message.metrics : undefined}
+              cwd={cwd}
               onOpenFile={onOpenFile}
+              onPreviewImage={onPreviewImage}
             />
           );
         }
         return null;
       })}
-      {turnSummaryLabel && (
-        <div className="flex items-center px-1 pt-0.5">
-          <TimingPopover
-            kind="assistant"
-            align="left"
-            emphasized
-            label={turnSummaryLabel}
-            timestamp={message.completedAt || message.timestamp}
-            durationMs={message.durationMs}
-            waitMs={message.waitMs}
-            isTurnFinal
-            timingSource={message.timingSource}
-            turnStatus={message.turnStatus}
-          />
+      {(turnSummaryLabel || (!hasFinalTextCard && message.metrics)) && (
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 px-1 pt-0.5">
+          {turnSummaryLabel && (
+            <TimingPopover
+              kind="assistant"
+              align="left"
+              emphasized
+              label={turnSummaryLabel}
+              timestamp={message.completedAt || message.timestamp}
+              durationMs={message.durationMs}
+              waitMs={message.waitMs}
+              isTurnFinal
+              timingSource={message.timingSource}
+              turnStatus={message.turnStatus}
+            />
+          )}
+          {!hasFinalTextCard && <RequestMetricsLine metrics={message.metrics} />}
         </div>
       )}
     </div>
@@ -1128,7 +1271,10 @@ const AssistantTextCard = React.memo(function AssistantTextCard({
   isTurnFinal,
   timingSource,
   turnStatus,
+  metrics,
+  cwd,
   onOpenFile,
+  onPreviewImage,
 }: {
   text: string;
   timestamp?: string;
@@ -1137,7 +1283,10 @@ const AssistantTextCard = React.memo(function AssistantTextCard({
   isTurnFinal?: boolean;
   timingSource?: TimingSource;
   turnStatus?: TurnFinishStatus;
+  metrics?: TurnRequestMetrics;
+  cwd: string;
   onOpenFile: (req: FilePreviewRequest, sourceEl?: HTMLElement) => void;
+  onPreviewImage: (img: ImagePreviewTarget) => void;
 }) {
   const [copied, setCopied] = useState(false);
   const handleCopy = () => {
@@ -1156,12 +1305,12 @@ const AssistantTextCard = React.memo(function AssistantTextCard({
   });
 
   return (
-    <div className="group rounded-2xl border border-slate-200/80 bg-white px-4 py-3 text-sm text-slate-800 shadow-xs dark:border-slate-800/80 dark:bg-slate-900/75 dark:text-slate-100">
+    <div className="okw-assistant-prose group rounded-2xl border px-4 py-3 text-sm">
       <div className="agy-md">
-        <MarkdownContent text={text} onOpenFile={onOpenFile} />
+        <MarkdownContent text={text} onOpenFile={onOpenFile} onPreviewImage={onPreviewImage} cwd={cwd} />
       </div>
-      <div className="mt-2 flex items-center justify-between gap-2 border-t border-slate-100 pt-1.5 dark:border-slate-800/70">
-        <div>
+      <div className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--color-line,rgba(148,163,184,0.16))] pt-1.5">
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5">
           {timingLabel && (
             <TimingPopover
               kind="assistant"
@@ -1176,6 +1325,7 @@ const AssistantTextCard = React.memo(function AssistantTextCard({
               turnStatus={turnStatus}
             />
           )}
+          {metrics && <RequestMetricsLine metrics={metrics} />}
         </div>
         <button
           type="button"
@@ -1215,11 +1365,11 @@ const ThoughtCard = React.memo(function ThoughtCard({
         : undefined;
 
   return (
-    <div className="rounded-xl border border-slate-200/80 bg-slate-100/70 dark:border-slate-800 dark:bg-slate-900/50">
+    <div className="okw-glass-card rounded-xl border">
       <button
         type="button"
         onClick={() => setExpanded((v) => !v)}
-        className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs text-slate-500 hover:text-slate-700 dark:text-slate-400 dark:hover:text-slate-200"
+        className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs opacity-75 transition hover:opacity-100"
       >
         {isThoughtRunning ? (
           <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-purple-400" />
@@ -1339,11 +1489,11 @@ const ToolCard = React.memo(function ToolCard({
   const displayTitle = formatToolCardTitle(tool.title, cwd, tool.name, tool.kind);
 
   return (
-    <div className="overflow-hidden rounded-xl border border-slate-200 bg-slate-50/90 dark:border-slate-800 dark:bg-slate-900/60">
+    <div className="okw-glass-card overflow-hidden rounded-xl border">
       <button
         type="button"
         onClick={() => setExpanded((v) => !v)}
-        className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs transition hover:bg-slate-100/80 dark:hover:bg-slate-800/60"
+        className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs transition hover:bg-[var(--color-hover,rgba(148,163,184,0.1))]"
       >
         {statusIcon}
         <Terminal className="h-3.5 w-3.5 shrink-0 text-slate-400" />
@@ -1482,8 +1632,8 @@ const ToolCard = React.memo(function ToolCard({
 const PlanCard = React.memo(function PlanCard({ entries }: { entries: PlanEntry[] }) {
   if (entries.length === 0) return null;
   return (
-    <div className="rounded-xl border border-indigo-500/25 bg-indigo-500/5 p-3">
-      <div className="mb-2 flex items-center gap-1.5 text-xs font-semibold text-indigo-600 dark:text-indigo-300">
+    <div className="okw-glass-card rounded-xl border border-[var(--okw-accent-line,rgba(99,102,241,0.28))] p-3">
+      <div className="mb-2 flex items-center gap-1.5 text-xs font-semibold text-[var(--okw-accent,#6366f1)]">
         <ListChecks className="h-4 w-4" />
         执行计划
       </div>
@@ -1497,9 +1647,9 @@ const PlanCard = React.memo(function PlanCard({ entries }: { entries: PlanEntry[
               ) : st === 'in_progress' ? (
                 <Loader2 className="mt-0.5 h-3.5 w-3.5 shrink-0 animate-spin text-sky-400" />
               ) : (
-                <Circle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-slate-400" />
+                <Circle className="mt-0.5 h-3.5 w-3.5 shrink-0 opacity-45" />
               )}
-              <span className={st === 'completed' || st === 'done' ? 'text-slate-400 line-through' : 'text-slate-700 dark:text-slate-200'}>
+              <span className={st === 'completed' || st === 'done' ? 'line-through opacity-50' : ''}>
                 {entry.content}
               </span>
             </div>

@@ -18,6 +18,19 @@ export interface WorkspaceBrowseResponse {
   entries: WorkspaceBrowseEntry[];
 }
 
+export interface WorkspaceTreeEntry {
+  name: string;
+  relPath: string;
+  isDirectory: boolean;
+  size?: number;
+}
+
+export interface WorkspaceTreeResponse {
+  cwd: string;
+  relPath: string;
+  entries: WorkspaceTreeEntry[];
+}
+
 export interface GitStatusSummary {
   isRepo: boolean;
   branch: string;
@@ -92,6 +105,59 @@ export interface UsageSummary {
   error?: string;
 }
 
+export interface WebuiContextSettings {
+  defaultContextLimit?: number | null;
+  modelContextLimits: Record<string, number>;
+  autoCompact?: boolean;
+}
+
+export interface CompactSessionResponse {
+  fromSessionId: string;
+  snapshot: SessionSnapshot;
+  summaryText: string;
+  auto?: boolean;
+}
+
+export type ThinkingLevelOption = 'low' | 'medium' | 'high' | 'xhigh';
+export type ApprovalModeOption = 'default' | 'auto-edit' | 'auto' | 'plan';
+export type ToolPermissionOption = 'request-review' | 'proceed-in-sandbox' | 'always-proceed' | 'strict';
+export type VerbosityOption = 'low' | 'medium' | 'high';
+
+export interface EditableConfigPayload {
+  model?: string;
+  thoughtLevel?: ThinkingLevelOption;
+  approvalMode?: ApprovalModeOption;
+  toolPermission?: ToolPermissionOption;
+  verbosity?: VerbosityOption;
+  allowNonWorkspaceAccess?: boolean;
+  useG1Credits?: boolean;
+  enableTerminalSandbox?: boolean;
+  defaultContextLimit?: number | null;
+  modelContextLimits?: Record<string, number | null>;
+  autoCompact?: boolean;
+}
+
+export interface ConfigResponse {
+  settingsPath: string;
+  webuiSettingsPath: string;
+  settings: Record<string, unknown>;
+  availableModels: AcpConfigOptionChoice[];
+  availableThoughtLevels: AcpConfigOptionChoice[];
+  effective: {
+    model: string;
+    thoughtLevel: ThinkingLevelOption;
+    approvalMode: ApprovalModeOption;
+    toolPermission: ToolPermissionOption;
+    verbosity: VerbosityOption;
+    allowNonWorkspaceAccess: boolean;
+    useG1Credits: boolean;
+    enableTerminalSandbox: boolean;
+    defaultContextLimit: number | null;
+    modelContextLimits: Record<string, number>;
+    autoCompact: boolean;
+  };
+}
+
 export interface SystemStatus {
   bootId?: string;
   webuiVersion?: string;
@@ -105,6 +171,8 @@ export interface SystemStatus {
   defaultConfigOptions: AcpConfigOption[];
   defaultModes: AcpModesState;
   cachedUsage?: UsageSummary | null;
+  toolPermission?: ToolPermissionOption;
+  contextLimits?: WebuiContextSettings;
 }
 
 export interface SessionSummary {
@@ -168,6 +236,19 @@ export interface ImageAttachment {
 
 export type TimingSource = 'live' | 'cache' | 'transcript';
 export type TurnFinishStatus = 'completed' | 'cancelled' | 'failed';
+
+export interface TurnRequestMetrics {
+  ttftMs?: number;
+  llmDurationMs?: number;
+  outputTokens?: number;
+  thoughtTokens?: number;
+  inputTokens?: number;
+  cacheReadTokens?: number;
+  cacheWriteTokens?: number;
+  tps?: number;
+  cacheHitRate?: number;
+  model?: string;
+}
 
 export interface ToolCallItem {
   toolCallId: string;
@@ -247,6 +328,7 @@ export interface ChatMessage {
   waitMs?: number;
   timingSource?: TimingSource;
   turnStatus?: TurnFinishStatus;
+  metrics?: TurnRequestMetrics;
   blocks: ChatBlock[];
 }
 
@@ -385,6 +467,7 @@ export type ServerWsMessage =
   | { type: 'pending_sync'; permissions: PendingPermission[]; elicitations: PendingElicitation[] }
   | { type: 'quota_updated'; usage: UsageSummary }
   | { type: 'acp_status'; connected: boolean; version: string; error?: string; bootId?: string }
+  | { type: 'session_compacted'; fromSessionId: string; snapshot: SessionSnapshot; auto?: boolean; bootId?: string }
   | { type: 'error'; sessionId?: string; message: string };
 
 export type SessionDeltaPatch =
@@ -418,6 +501,7 @@ export type SessionDeltaPatch =
         waitMs?: number;
         timingSource?: TimingSource;
         turnStatus?: TurnFinishStatus;
+        metrics?: TurnRequestMetrics;
       };
       blockMeta?: {
         blockId: string;
@@ -622,6 +706,8 @@ export class SessionStateVersionTracker {
 }
 
 export const WEBUI_BRIDGED_COMMANDS: AcpSlashCommand[] = [
+  { name: 'btw', description: '在右侧侧聊中临时提问（不影响主会话）', source: 'webui' },
+  { name: 'compact', description: '压缩总结当前会话上下文并创建轻量接续会话', source: 'webui' },
   { name: 'resume', description: '切换或恢复历史会话', source: 'webui' },
   { name: 'usage', description: '查看 5H / 7D 模型额度与 Credits', source: 'webui', aliases: ['quota'] },
   { name: 'credits', description: '查看 AI Credits 余额', source: 'webui' },

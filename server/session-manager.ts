@@ -5,27 +5,29 @@ import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
 import type { WebSocket } from 'ws';
-import {
-  WEBUI_BRIDGED_COMMANDS,
-  type AcpConfigOption,
-  type AcpModesState,
-  type AcpSlashCommand,
-  type ChatBlock,
-  type ChatMessage,
-  type ContextUsage,
-  type ImageAttachment,
-  type PendingElicitation,
-  type PendingPermission,
-  type PermissionOption,
-  type PlanEntry,
-  type ServerWsMessage,
-  type SessionDeltaPatch,
-  type SessionMessagesPage,
-  type SessionSnapshot,
-  type SessionSummary,
-  type ToolCallItem,
-  type TurnFinishStatus,
+import type {
+  AcpConfigOption,
+  AcpModesState,
+  AcpSlashCommand,
+  ChatBlock,
+  ChatMessage,
+  CompactSessionResponse,
+  ContextUsage,
+  ImageAttachment,
+  PendingElicitation,
+  PendingPermission,
+  PermissionOption,
+  PlanEntry,
+  ServerWsMessage,
+  SessionDeltaPatch,
+  SessionMessagesPage,
+  SessionSnapshot,
+  SessionSummary,
+  ToolCallItem,
+  TurnFinishStatus,
+  TurnRequestMetrics,
 } from '../shared/protocol.js';
+import { WEBUI_BRIDGED_COMMANDS } from '../shared/protocol.js';
 import type { AcpClient, AcpServerRequestEvent } from './acp-client.js';
 import {
   AttachmentError,
@@ -34,7 +36,14 @@ import {
   type StoredAttachment,
 } from './attachment-store.js';
 import { extractSettingsModelPrefs } from './cli-bridge.js';
-import { normalizeWorkspacePath, readAgySettingsFile, toNativePath } from './config.js';
+import {
+  applyContextLimitToUsage,
+  normalizeWorkspacePath,
+  readAgySettingsFile,
+  readWebuiSettingsFile,
+  resolveEffectiveContextLimit,
+  toNativePath,
+} from './config.js';
 import {
   evaluateCliPermission,
   extractCliPermissionRules,
@@ -147,6 +156,17 @@ export interface ActiveTurnTiming {
   lastStopReason: string | null;
   reasoningStartedAtMs: number;
   runningToolIds: Set<string>;
+  firstTokenAtMs: number | null;
+  waitAtFirstTokenMs: number;
+  toolBusySinceMs: number | null;
+  toolBusyMsAccumulated: number;
+  lastUsage: {
+    inputTokens?: number;
+    outputTokens?: number;
+    cachedReadTokens?: number;
+    cachedWriteTokens?: number;
+    thoughtTokens?: number;
+  } | null;
   lastOpenTextBlock: {
     messageId: string;
     blockId: string;
@@ -186,6 +206,7 @@ export interface SessionManagerOptions {
   textIdleFinalizeMs?: number;
   maxIdleSessions?: number;
   agySettingsPath?: string;
+  webuiSettingsPath?: string;
   applyCliPermissions?: boolean;
   attachments?: AttachmentStore;
   turnMetrics?: TurnMetricsStore;
@@ -347,6 +368,90 @@ function getCurrentWaitMs(turn: ActiveTurnTiming, nowMs: number): number {
   return Math.min(elapsed, turn.waitMsAccumulated + activeWait);
 }
 
+function syncToolBusyTimer(state: ManagedSessionState, nowMs = Date.now()): void {
+  const turn = state.activeTurn;
+  if (!turn) return;
+  if (turn.runningToolIds.size > 0 && turn.toolBusySinceMs === null) {
+    turn.toolBusySinceMs = nowMs;
+  } else if (turn.runningToolIds.size === 0 && turn.toolBusySinceMs !== null) {
+    turn.toolBusyMsAccumulated += Math.max(0, nowMs - turn.toolBusySinceMs);
+    turn.toolBusySinceMs = null;
+  }
+}
+
+function getCurrentToolBusyMs(turn: ActiveTurnTiming, nowMs: number): number {
+  const elapsed = Math.max(0, nowMs - turn.startedAtMs);
+  const activeTool = turn.toolBusySinceMs !== null ? Math.max(0, nowMs - turn.toolBusySinceMs) : 0;
+  return Math.min(elapsed, turn.toolBusyMsAccumulated + activeTool);
+}
+
+function normalizeAcpPromptUsage(raw: unknown): ActiveTurnTiming['lastUsage'] {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const r = raw as Record<string, unknown>;
+  const num = (val: unknown): number | undefined =>
+    typeof val === 'number' && Number.isFinite(val) && val >= 0 ? Math.round(val) : undefined;
+  const inputTokens = num(r.inputTokens ?? r.input_tokens);
+  const outputTokens = num(r.outputTokens ?? r.output_tokens);
+  const cachedReadTokens = num(r.cachedReadTokens ?? r.cacheReadTokens ?? r.cache_read_tokens);
+  const cachedWriteTokens = num(r.cachedWriteTokens ?? r.cacheCreationTokens ?? r.cache_creation_tokens);
+  const thoughtTokens = num(r.thoughtTokens ?? r.thinkingTokens ?? r.thinking_tokens);
+  if (
+    inputTokens === undefined &&
+    outputTokens === undefined &&
+    cachedReadTokens === undefined &&
+    cachedWriteTokens === undefined &&
+    thoughtTokens === undefined
+  ) {
+    return null;
+  }
+  return {
+    ...(inputTokens !== undefined ? { inputTokens } : {}),
+    ...(outputTokens !== undefined ? { outputTokens } : {}),
+    ...(cachedReadTokens !== undefined ? { cachedReadTokens } : {}),
+    ...(cachedWriteTokens !== undefined ? { cachedWriteTokens } : {}),
+    ...(thoughtTokens !== undefined ? { thoughtTokens } : {}),
+  };
+}
+
+function buildTurnRequestMetrics(
+  turn: ActiveTurnTiming,
+  endMs: number,
+  durationMs: number,
+  waitMs: number,
+  model?: string
+): TurnRequestMetrics | undefined {
+  const toolBusyMs = getCurrentToolBusyMs(turn, endMs);
+  const llmDurationMs = Math.max(0, durationMs - waitMs - toolBusyMs);
+  const ttftMs =
+    turn.firstTokenAtMs !== null
+      ? Math.max(0, turn.firstTokenAtMs - turn.startedAtMs - turn.waitAtFirstTokenMs)
+      : undefined;
+  const usage = turn.lastUsage;
+  if (ttftMs === undefined && !usage) return undefined;
+
+  const out: TurnRequestMetrics = {};
+  if (ttftMs !== undefined) out.ttftMs = ttftMs;
+  if (llmDurationMs > 0 || ttftMs !== undefined) out.llmDurationMs = llmDurationMs;
+
+  if (usage) {
+    if (usage.outputTokens !== undefined) out.outputTokens = usage.outputTokens;
+    if (usage.thoughtTokens !== undefined) out.thoughtTokens = usage.thoughtTokens;
+    if (usage.inputTokens !== undefined) out.inputTokens = usage.inputTokens;
+    if (usage.cachedReadTokens !== undefined) out.cacheReadTokens = usage.cachedReadTokens;
+    if (usage.cachedWriteTokens !== undefined) out.cacheWriteTokens = usage.cachedWriteTokens;
+    if (llmDurationMs >= 50 && usage.outputTokens !== undefined && usage.outputTokens > 0) {
+      out.tps = Math.round(((usage.outputTokens * 1000) / llmDurationMs) * 10) / 10;
+    }
+    const totalInput =
+      (usage.inputTokens ?? 0) + (usage.cachedReadTokens ?? 0) + (usage.cachedWriteTokens ?? 0);
+    if (totalInput > 0 && usage.cachedReadTokens !== undefined) {
+      out.cacheHitRate = usage.cachedReadTokens / totalInput;
+    }
+  }
+  if (model) out.model = model;
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
 function finalizeOpenThoughtBlock(
   state: ManagedSessionState,
   patches: SessionDeltaPatch[],
@@ -470,6 +575,10 @@ export function applyAcpSessionUpdate(
   const appendTextBlock = (role: 'user' | 'assistant', blockKind: 'text' | 'thought', text: string) => {
     if (!text) return;
     const nowMs = Date.now();
+    if (!state.isReplaying && role === 'assistant' && state.activeTurn && state.activeTurn.firstTokenAtMs === null) {
+      state.activeTurn.firstTokenAtMs = nowMs;
+      state.activeTurn.waitAtFirstTokenMs = getCurrentWaitMs(state.activeTurn, nowMs);
+    }
     if (!state.isReplaying) {
       if (role === 'user' || blockKind === 'thought') {
         finalizeOpenTextBlock(state, patches);
@@ -710,6 +819,7 @@ export function applyAcpSessionUpdate(
         } else {
           state.activeTurn.runningToolIds.add(toolCallId);
         }
+        syncToolBusyTimer(state, Date.now());
       }
       const merged: ToolCallItem = {
         toolCallId,
@@ -743,6 +853,7 @@ export function applyAcpSessionUpdate(
         } else if (state.activeTurn.runningToolIds.size === 0) {
           state.activeTurn.reasoningStartedAtMs = nowMs;
         }
+        syncToolBusyTimer(state, nowMs);
       }
       const tool: ToolCallItem = {
         toolCallId,
@@ -846,6 +957,7 @@ export class SessionManager {
   private readonly textIdleFinalizeMs: number;
   private readonly maxIdleSessions: number;
   private readonly agySettingsPath?: string;
+  private readonly webuiSettingsPath?: string;
   private readonly applyCliPermissions: boolean;
   private readonly attachments?: AttachmentStore;
   private readonly turnMetrics?: TurnMetricsStore;
@@ -865,6 +977,10 @@ export class SessionManager {
   private readonly knownSessionCwds = new Map<string, string>();
   private readonly lastSessionStateVersion = new Map<string, number>();
   private readonly sessionPreferredConfig = new Map<string, PreferredSessionConfig>();
+  private readonly rawUsageMap = new Map<string, ContextUsage>();
+  private readonly sideChatSessionIds = new Set<string>();
+  private readonly compactedSessionIds = new Set<string>();
+  private readonly compactPromises = new Map<string, Promise<CompactSessionResponse>>();
   private readonly promptIdempotency = new Map<
     string,
     | {
@@ -918,6 +1034,7 @@ export class SessionManager {
     this.textIdleFinalizeMs = Math.max(0, options.textIdleFinalizeMs ?? 1500);
     this.maxIdleSessions = options.maxIdleSessions ?? 15;
     this.agySettingsPath = options.agySettingsPath;
+    this.webuiSettingsPath = options.webuiSettingsPath;
     this.applyCliPermissions = options.applyCliPermissions ?? Boolean(options.agySettingsPath);
     this.attachments = options.attachments;
     this.turnMetrics = options.turnMetrics;
@@ -1159,6 +1276,7 @@ export class SessionManager {
     for (const item of rawSessions) {
       const sessionId = item.sessionId;
       if (!sessionId) continue;
+      if (this.sideChatSessionIds.has(sessionId)) continue;
       const rawCwd = item.cwd || '';
       const nativeCwd = rawCwd ? toNativePath(rawCwd) : '';
       const normCwd = nativeCwd ? normalizeWorkspacePath(nativeCwd) : '';
@@ -1340,6 +1458,68 @@ export class SessionManager {
     }
 
     return this.executeCreateSession(ws.path, initialPrefs);
+  }
+
+  async forkOrCreateSideSession(opts: {
+    parentSessionId?: string;
+    cwd: string;
+    initialPrefs?: { model?: string; thoughtLevel?: string; mode?: string };
+  }): Promise<{ snapshot: SessionSnapshot; forked: boolean }> {
+    const ws = this.workspaces.assertTrusted(opts.cwd);
+    const parentId = opts.parentSessionId?.trim();
+
+    if (parentId) {
+      this.activeCreateSessionCount += 1;
+      try {
+        if (!this.loadedInCurrentAcp.has(parentId)) {
+          await this.loadOrGetSession(parentId, ws.path).catch(() => {});
+        }
+        const resp = await this.acp.request<{
+          sessionId?: string;
+          modes?: AcpModesState;
+          configOptions?: unknown[];
+        }>('session/fork', {
+          sessionId: parentId,
+          cwd: ws.path,
+        });
+        if (resp?.sessionId) {
+          const sideId = resp.sessionId;
+          this.sideChatSessionIds.add(sideId);
+          const state = this.createEmptyState(sideId, ws.path, 0);
+          state.cwd = ws.path;
+          state.title = '侧聊 /btw';
+          this.knownSessionCwds.set(sideId, ws.path);
+          this.recordSessionStateVersion(sideId, state.stateVersion);
+          state.modes = resp.modes || state.modes;
+          state.configOptions = normalizeConfigOptions(resp.configOptions);
+          this.loadedInCurrentAcp.add(sideId);
+          state.lastActiveAt = Date.now();
+          this.sessions.set(sideId, state);
+          this.evictIdleSessionsIfNeeded(sideId);
+
+          await this.waitForInitialMeta(state, Math.min(this.initialMetaWaitMs, 400));
+          await this.applyPreferredConfigOptions(
+            state,
+            { model: opts.initialPrefs?.model, thoughtLevel: opts.initialPrefs?.thoughtLevel },
+            true
+          );
+          if (opts.initialPrefs?.mode && state.modes && state.modes.currentModeId !== opts.initialPrefs.mode) {
+            await this.applyModeOnAcp(state, opts.initialPrefs.mode, false).catch(() => {});
+          }
+          return { snapshot: this.buildSnapshot(state), forked: true };
+        }
+      } catch {
+        // Fallback cleanly to fresh isolated session below
+      } finally {
+        this.activeCreateSessionCount = Math.max(0, this.activeCreateSessionCount - 1);
+      }
+    }
+
+    const snapshot = await this.executeCreateSession(ws.path, opts.initialPrefs);
+    this.sideChatSessionIds.add(snapshot.sessionId);
+    const st = this.sessions.get(snapshot.sessionId);
+    if (st) st.title = '侧聊 /btw';
+    return { snapshot: { ...snapshot, title: '侧聊 /btw' }, forked: false };
   }
 
   private async executeCreateSession(
@@ -2387,6 +2567,11 @@ export class SessionManager {
           lastStopReason: null,
           reasoningStartedAtMs: promptStartMs,
           runningToolIds: new Set(),
+          firstTokenAtMs: null,
+          waitAtFirstTokenMs: 0,
+          toolBusySinceMs: null,
+          toolBusyMsAccumulated: 0,
+          lastUsage: null,
           lastOpenTextBlock: null,
           lastOpenThoughtBlock: null,
         };
@@ -2433,7 +2618,7 @@ export class SessionManager {
       const completion = (async () => {
         try {
           // No timeout: long-running agent tasks can run for tens of minutes
-          const promptRes = await this.acp.request<{ stopReason?: unknown } | undefined>(
+          const promptRes = await this.acp.request<{ stopReason?: unknown; usage?: Record<string, unknown> } | undefined>(
             'session/prompt',
             { sessionId, prompt: promptBlocks },
             0
@@ -2444,6 +2629,10 @@ export class SessionManager {
                 ? promptRes.stopReason.trim().toLowerCase()
                 : '';
             state.activeTurn.lastStopReason = rawStopReason || null;
+            const usage = promptRes && typeof promptRes === 'object' ? normalizeAcpPromptUsage(promptRes.usage) : null;
+            if (usage) {
+              state.activeTurn.lastUsage = usage;
+            }
           }
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
@@ -2477,6 +2666,7 @@ export class SessionManager {
           });
           if (!state.isRunning && !state.lastError) {
             this.onTurnFinished?.(sessionId);
+            this.maybeTriggerAutoCompact(state);
           }
         }
       })();
@@ -2547,6 +2737,13 @@ export class SessionManager {
       sessionId,
       patch: { kind: 'metadata_update', configOptions: state.configOptions },
     });
+    if (isModelChange && this.applyContextLimitOverride(state) && state.usage) {
+      this.broadcastSession(state, {
+        type: 'session_delta',
+        sessionId,
+        patch: { kind: 'usage_update', usage: state.usage },
+      });
+    }
   }
 
   private async applySingleConfigOptionOnAcp(
@@ -2784,6 +2981,15 @@ export class SessionManager {
     }
 
     const patches = applyAcpSessionUpdate(state, updateObj, this.attachments);
+    for (const patch of patches) {
+      if (patch.kind === 'usage_update') {
+        this.rawUsageMap.set(sessionId, { ...patch.usage });
+        this.applyContextLimitOverride(state);
+        if (state.usage) {
+          patch.usage = state.usage;
+        }
+      }
+    }
     if (state.isReplaying || state.silentRehydrate) return;
     if (!this.isCwdCurrentlyTrusted(state.cwd)) {
       this.revokeUntrustedSession(state);
@@ -2919,6 +3125,20 @@ export class SessionManager {
         if (allowOnce) {
           console.log(
             `[permission] auto-allowed allow_once (${decision.matchedRule}) tool=${resolvedName || resolvedKind || 'unknown'} session=${sessionId}`
+          );
+          evt.respond({ outcome: { outcome: 'selected', optionId: allowOnce.optionId } });
+          return;
+        }
+      } else if (
+        settings.toolPermission === 'always-proceed' &&
+        !decision.matchedRule &&
+        !/unresolvable symlink/i.test(decision.reason)
+      ) {
+        // Turbo mode (`toolPermission: always-proceed`): auto-approve unless blocked by deny/ask rules
+        const allowOnce = options.find((o) => o.kind === 'allow_once' || o.optionId === 'allow_once');
+        if (allowOnce) {
+          console.log(
+            `[permission] auto-allowed turbo (always-proceed) tool=${resolvedName || resolvedKind || 'unknown'} session=${sessionId}`
           );
           evt.respond({ outcome: { outcome: 'selected', optionId: allowOnce.optionId } });
           return;
@@ -3106,8 +3326,11 @@ export class SessionManager {
       });
     }
     syncWaitTimer(state, endMs);
+    syncToolBusyTimer(state, endMs);
     const durationMs = Math.max(0, endMs - turn.startedAtMs);
     const waitMs = getCurrentWaitMs(turn, endMs);
+    const activeModel = state.configOptions.find((o) => o.id === 'model' || o.category === 'model')?.currentValue;
+    const requestMetrics = buildTurnRequestMetrics(turn, endMs, durationMs, waitMs, activeModel);
     const isCancelledStopReason =
       turn.lastStopReason === 'cancelled' || turn.lastStopReason === 'canceled';
     const turnStatus: TurnFinishStatus =
@@ -3166,6 +3389,9 @@ export class SessionManager {
       lastAssistantMsg.waitMs = waitMs;
       lastAssistantMsg.timingSource = 'live';
       lastAssistantMsg.turnStatus = turnStatus;
+      if (requestMetrics) {
+        lastAssistantMsg.metrics = requestMetrics;
+      }
 
       let lastTextIdx = -1;
       let lastToolIdx = -1;
@@ -3215,6 +3441,7 @@ export class SessionManager {
             waitMs,
             timingSource: 'live',
             turnStatus,
+            ...(requestMetrics ? { metrics: requestMetrics } : {}),
           },
           ...(finalBlockMeta ? { blockMeta: finalBlockMeta } : {}),
         },
@@ -3272,6 +3499,7 @@ export class SessionManager {
         textBlocks,
         ...(thoughtBlocks.length > 0 ? { thoughtBlocks } : {}),
         ...(tools.length > 0 ? { tools } : {}),
+        ...(requestMetrics ? { metrics: requestMetrics } : {}),
       });
     }
 
@@ -3457,6 +3685,9 @@ export class SessionManager {
         lastAssistantMsg.timingSource = 'cache';
         lastAssistantMsg.turnStatus = entry.status;
       }
+      if (!lastAssistantMsg.metrics && entry.metrics) {
+        lastAssistantMsg.metrics = { ...entry.metrics };
+      }
     }
   }
 
@@ -3566,6 +3797,20 @@ export class SessionManager {
           lastAssistantMsg.timingSource = 'transcript';
         }
       }
+      if (!lastAssistantMsg.metrics && rec.usage) {
+        const totalIn = (rec.usage.inputTokens ?? 0) + (rec.usage.cacheReadTokens ?? 0);
+        const cacheHitRate =
+          totalIn > 0 && rec.usage.cacheReadTokens !== undefined
+            ? rec.usage.cacheReadTokens / totalIn
+            : undefined;
+        lastAssistantMsg.metrics = {
+          ...(rec.usage.inputTokens !== undefined ? { inputTokens: rec.usage.inputTokens } : {}),
+          ...(rec.usage.cacheReadTokens !== undefined ? { cacheReadTokens: rec.usage.cacheReadTokens } : {}),
+          ...(rec.usage.outputTokens !== undefined ? { outputTokens: rec.usage.outputTokens } : {}),
+          ...(cacheHitRate !== undefined ? { cacheHitRate } : {}),
+          ...(rec.usage.model ? { model: rec.usage.model } : {}),
+        };
+      }
     }
   }
 
@@ -3601,6 +3846,185 @@ export class SessionManager {
       subscribers: new Set(),
       lastError: null,
     };
+  }
+
+  private maybeTriggerAutoCompact(state: ManagedSessionState): void {
+    const sid = state.sessionId;
+    if (
+      state.isRunning ||
+      this.sideChatSessionIds.has(sid) ||
+      this.compactedSessionIds.has(sid) ||
+      this.compactPromises.has(sid)
+    ) {
+      return;
+    }
+    const webuiSettings = readWebuiSettingsFile(this.webuiSettingsPath);
+    if (webuiSettings.autoCompact === false) return;
+    const activeModel = state.configOptions.find((o) => o.id === 'model' || o.category === 'model')?.currentValue;
+    const limitOverride = resolveEffectiveContextLimit(webuiSettings, activeModel);
+    if (!limitOverride || limitOverride <= 0) return;
+    if (!state.usage || state.usage.used < limitOverride) return;
+
+    console.log(
+      `[compact] Auto-compacting session=${sid} (used=${state.usage.used} >= configuredLimit=${limitOverride})`
+    );
+    void this.compactSession(sid, state.cwd, true).catch((err) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.warn(`[compact] Auto-compact failed for session=${sid}: ${msg}`);
+    });
+  }
+
+  private buildFallbackCompactionDigest(state: ManagedSessionState): string {
+    const snippets: string[] = [];
+    for (const msg of state.messages.slice(-16)) {
+      const roleTag = msg.role === 'user' ? '用户' : '助手';
+      const texts: string[] = [];
+      for (const b of msg.blocks) {
+        if (b.kind === 'text' && b.text.trim()) {
+          texts.push(b.text.trim());
+        } else if (b.kind === 'tool') {
+          texts.push(`[工具 ${b.tool.title || b.tool.name}: ${b.tool.status}]`);
+        }
+      }
+      if (texts.length > 0) {
+        snippets.push(`- **${roleTag}**：${texts.join(' ').slice(0, 420)}`);
+      }
+    }
+    return snippets.length > 0
+      ? `### 最近上下文摘录（原会话 ${state.sessionId.slice(0, 8)}）\n${snippets.join('\n')}`
+      : `继承自原会话 ${state.sessionId.slice(0, 8)}（历史长度已超限）。`;
+  }
+
+  async compactSession(
+    sessionId: string,
+    rawCwd?: string,
+    auto = false
+  ): Promise<CompactSessionResponse> {
+    const inflight = this.compactPromises.get(sessionId);
+    if (inflight) return inflight;
+
+    const task = (async (): Promise<CompactSessionResponse> => {
+      await this.waitForInFlightLoad(sessionId);
+      let state = this.sessions.get(sessionId);
+      if (!state) {
+        await this.loadOrGetSession(sessionId, rawCwd, false);
+        state = this.sessions.get(sessionId);
+      }
+      if (!state) {
+        throw new Error(`Session not found: ${sessionId}`);
+      }
+      this.assertSessionTrusted(state);
+      if (state.isRunning || state.activePromptCount > 0) {
+        throw new Error('当前会话仍在执行中，请等待本轮结束后自动压缩或先停止后再压缩');
+      }
+
+      this.compactedSessionIds.add(sessionId);
+      await this.ensureSessionLoadedInAcp(state);
+
+      const compactPrompt =
+        '请仅依据当前已有对话内容，用结构化 Markdown 生成一份简洁完整的上下文压缩接续摘要（包括：1. 核心目标与约束 2. 已完成修改与核实路径 3. 当前结论或阻塞点 4. 待办下一步）。严禁调用任何工具，直接输出摘要文本。';
+
+      const beforeCount = state.messages.length;
+      let summaryText = '';
+      try {
+        await this.acp.request(
+          'session/prompt',
+          { sessionId, prompt: [{ type: 'text', text: compactPrompt }] },
+          120_000
+        );
+        const emitted = state.messages
+          .slice(beforeCount)
+          .filter((m) => m.role === 'assistant')
+          .flatMap((m) => m.blocks.filter((b): b is Extract<ChatBlock, { kind: 'text' }> => b.kind === 'text').map((b) => b.text.trim()))
+          .filter(Boolean);
+        summaryText = emitted.join('\n\n').trim();
+      } catch {
+        // Fallback summary generated below
+      }
+      if (!summaryText) {
+        summaryText = this.buildFallbackCompactionDigest(state);
+      }
+
+      const activeModel = state.configOptions.find((o) => o.id === 'model' || o.category === 'model')?.currentValue;
+      const activeThought = state.configOptions.find(
+        (o) => o.id === 'thought_level' || o.category === 'thought_level'
+      )?.currentValue;
+      const activeMode = state.modes?.currentModeId;
+
+      const freshSnap = await this.executeCreateSession(state.cwd, {
+        model: activeModel,
+        thoughtLevel: activeThought,
+        mode: activeMode,
+      });
+
+      const handoffPrompt =
+        `[上下文压缩接续 · 来自会话 ${sessionId.slice(0, 8)}]\n\n` +
+        `原会话上下文已接近或超过设定上限，以下为压缩摘要。请继承所有目标、修改状态、文件路径和约束并待命；现在只需简短回复「已载入压缩上下文，可以继续」，不要调用工具：\n\n` +
+        summaryText;
+
+      const seedResult = await this.acceptAndStartPrompt(
+        freshSnap.sessionId,
+        handoffPrompt,
+        [],
+        [],
+        state.cwd
+      );
+      await seedResult.completion.catch(() => {});
+
+      const freshState = this.sessions.get(freshSnap.sessionId);
+      const latestSnap = freshState ? this.buildSnapshot(freshState) : freshSnap;
+      this.broadcastGlobal({
+        type: 'session_compacted',
+        fromSessionId: sessionId,
+        snapshot: latestSnap,
+        auto,
+        ...(this.bootId ? { bootId: this.bootId } : {}),
+      });
+      return {
+        fromSessionId: sessionId,
+        snapshot: latestSnap,
+        summaryText,
+        auto,
+      };
+    })().finally(() => {
+      if (this.compactPromises.get(sessionId) === task) {
+        this.compactPromises.delete(sessionId);
+      }
+    });
+
+    this.compactPromises.set(sessionId, task);
+    return task;
+  }
+
+  refreshContextLimits(): void {
+    for (const state of this.sessions.values()) {
+      if (!this.applyContextLimitOverride(state) || !state.usage) continue;
+      this.broadcastSession(state, {
+        type: 'session_delta',
+        sessionId: state.sessionId,
+        patch: { kind: 'usage_update', usage: state.usage },
+      });
+    }
+  }
+
+  private applyContextLimitOverride(state: ManagedSessionState): boolean {
+    const rawUsage = this.rawUsageMap.get(state.sessionId) || state.usage;
+    if (!rawUsage) return false;
+    if (!this.rawUsageMap.has(state.sessionId)) {
+      this.rawUsageMap.set(state.sessionId, { ...rawUsage });
+    }
+    const modelId = state.configOptions.find((o) => o.id === 'model' || o.category === 'model')?.currentValue;
+    const webuiSettings = readWebuiSettingsFile(this.webuiSettingsPath);
+    const limitOverride = resolveEffectiveContextLimit(webuiSettings, modelId);
+    const nextUsage = applyContextLimitToUsage(rawUsage, limitOverride);
+    if (!nextUsage) return false;
+    const changed =
+      !state.usage ||
+      state.usage.used !== nextUsage.used ||
+      state.usage.size !== nextUsage.size ||
+      state.usage.percentage !== nextUsage.percentage;
+    state.usage = nextUsage;
+    return changed;
   }
 
   private buildSnapshot(state: ManagedSessionState, messageLimit?: SessionMessageLimit): SessionSnapshot {
@@ -3832,6 +4256,12 @@ interface TranscriptTimingRecord {
   sentAt: string;
   plannerTextTimes: string[];
   lastPlannerAt?: string;
+  usage?: {
+    inputTokens?: number;
+    cacheReadTokens?: number;
+    outputTokens?: number;
+    model?: string;
+  };
 }
 
 async function extractTranscriptTimingRecords(transcriptPath: string): Promise<TranscriptTimingRecord[]> {
@@ -3847,9 +4277,18 @@ async function extractTranscriptTimingRecords(transcriptPath: string): Promise<T
       const isPlannerLine = !isUserLine && line.includes('"PLANNER_RESPONSE"');
       if (!isUserLine && !isPlannerLine) continue;
 
-      let parsed: { type?: string; source?: string; created_at?: string; content?: string };
+      let parsed: {
+        type?: string;
+        source?: string;
+        created_at?: string;
+        content?: string;
+        model?: string;
+        input_tokens?: number;
+        cache_read_tokens?: number;
+        output_tokens?: number;
+      };
       try {
-        parsed = JSON.parse(line) as { type?: string; source?: string; created_at?: string; content?: string };
+        parsed = JSON.parse(line) as typeof parsed;
       } catch {
         continue;
       }
@@ -3879,6 +4318,21 @@ async function extractTranscriptTimingRecords(transcriptPath: string): Promise<T
           if (typeof parsed.content === 'string' && parsed.content.trim().length > 0) {
             current.plannerTextTimes.push(parsed.created_at);
           }
+        }
+        const hasUsageField =
+          typeof parsed.input_tokens === 'number' ||
+          typeof parsed.cache_read_tokens === 'number' ||
+          typeof parsed.output_tokens === 'number';
+        if (hasUsageField) {
+          const prev = current.usage ?? {};
+          const addCount = (a: number | undefined, b: unknown): number | undefined =>
+            typeof b === 'number' && Number.isFinite(b) && b >= 0 ? (a ?? 0) + Math.round(b) : a;
+          current.usage = {
+            inputTokens: addCount(prev.inputTokens, parsed.input_tokens),
+            cacheReadTokens: addCount(prev.cacheReadTokens, parsed.cache_read_tokens),
+            outputTokens: addCount(prev.outputTokens, parsed.output_tokens),
+            ...(typeof parsed.model === 'string' && parsed.model.trim() ? { model: parsed.model.trim() } : prev.model ? { model: prev.model } : {}),
+          };
         }
       }
     }

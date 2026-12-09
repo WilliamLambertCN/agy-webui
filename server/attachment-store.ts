@@ -20,6 +20,18 @@ const SAFE_INLINE_IMAGE_MIMES = new Set([
   'image/avif',
 ]);
 
+const SAFE_INLINE_VIDEO_MIMES = new Set([
+  'video/mp4',
+  'video/webm',
+  'video/quicktime',
+  'video/ogg',
+]);
+
+const SAFE_INLINE_MEDIA_MIMES = new Set([
+  ...SAFE_INLINE_IMAGE_MIMES,
+  ...SAFE_INLINE_VIDEO_MIMES,
+]);
+
 const EXT_TO_SAFE_IMAGE_MIME: Record<string, string> = {
   '.png': 'image/png',
   '.jpg': 'image/jpeg',
@@ -27,6 +39,14 @@ const EXT_TO_SAFE_IMAGE_MIME: Record<string, string> = {
   '.webp': 'image/webp',
   '.gif': 'image/gif',
   '.avif': 'image/avif',
+};
+
+const EXT_TO_SAFE_VIDEO_MIME: Record<string, string> = {
+  '.mp4': 'video/mp4',
+  '.m4v': 'video/mp4',
+  '.webm': 'video/webm',
+  '.mov': 'video/quicktime',
+  '.ogv': 'video/ogg',
 };
 
 const KNOWN_TEXT_EXTENSIONS = new Set([
@@ -118,6 +138,10 @@ const MIME_TO_EXT: Record<string, string> = {
   'image/webp': '.webp',
   'image/gif': '.gif',
   'image/avif': '.avif',
+  'video/mp4': '.mp4',
+  'video/webm': '.webm',
+  'video/quicktime': '.mov',
+  'video/ogg': '.ogv',
   'application/pdf': '.pdf',
   'application/json': '.json',
   'text/plain': '.txt',
@@ -150,6 +174,11 @@ export function isSafeInlineImageMime(mimeType: string | undefined): boolean {
   return SAFE_INLINE_IMAGE_MIMES.has(normalizeMimeType(mimeType));
 }
 
+export function isSafeInlineMediaMime(mimeType: string | undefined): boolean {
+  if (!mimeType) return false;
+  return SAFE_INLINE_MEDIA_MIMES.has(normalizeMimeType(mimeType));
+}
+
 export function normalizeMimeType(raw: string | undefined): string {
   if (!raw || typeof raw !== 'string') return 'application/octet-stream';
   const base = raw.split(';')[0]?.trim().toLowerCase() || '';
@@ -168,7 +197,7 @@ export function resolveAttachmentMime(rawMimeType: string | undefined, rawName: 
   const normalized = normalizeMimeType(rawMimeType);
   if (normalized !== 'application/octet-stream') return normalized;
   const ext = path.extname(rawName || '').toLowerCase();
-  return EXT_TO_SAFE_IMAGE_MIME[ext] || normalized;
+  return EXT_TO_SAFE_IMAGE_MIME[ext] || EXT_TO_SAFE_VIDEO_MIME[ext] || normalized;
 }
 
 function getDefaultUploadsDir(): string {
