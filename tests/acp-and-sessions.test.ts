@@ -4516,3 +4516,398 @@ test('SessionManager records TTFT, TPS, Cache Hit Rate & supports compactSession
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('SessionManager pre-prompt auto-compacts already-overloaded session before forwarding new prompt', async () => {
+  const { EventEmitter } = await import('node:events');
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-webui-precompact-'));
+  try {
+    const settingsPath = path.join(tmpDir, 'settings.json');
+    const webuiSettingsPath = path.join(tmpDir, '.agy-webui.settings.json');
+    await fs.writeFile(settingsPath, JSON.stringify({ model: 'gemini-4-neon', thoughtLevel: 'high' }), 'utf8');
+    await fs.writeFile(
+      webuiSettingsPath,
+      JSON.stringify({ defaultContextLimit: 10000, modelContextLimits: {}, autoCompact: true }),
+      'utf8'
+    );
+
+    const emitter = new EventEmitter();
+    const promptsBySession = new Map<string, string[]>();
+    const acp = Object.assign(emitter, {
+      async notify() {},
+      async request(method: string, params: Record<string, unknown>) {
+        if (method === 'session/load') {
+          setTimeout(() => {
+            emitter.emit('notification', {
+              method: 'session/update',
+              params: {
+                sessionId: 'sess-overloaded',
+                update: { sessionUpdate: 'usage_update', used: 15000, size: 1048576 },
+              },
+            });
+          }, 5);
+          return {
+            modes: { currentModeId: 'auto', availableModes: [{ id: 'auto', name: 'Auto' }] },
+            configOptions: [
+              {
+                id: 'model',
+                name: 'Model',
+                category: 'model',
+                type: 'select',
+                currentValue: 'gemini-4-neon',
+                options: [{ value: 'gemini-4-neon', name: 'Gemini 4 Neon' }],
+              },
+            ],
+          };
+        }
+        if (method === 'session/new') {
+          return {
+            sessionId: 'sess-fresh-pre',
+            modes: { currentModeId: 'auto', availableModes: [{ id: 'auto', name: 'Auto' }] },
+            configOptions: [
+              {
+                id: 'model',
+                name: 'Model',
+                category: 'model',
+                type: 'select',
+                currentValue: 'gemini-4-neon',
+                options: [{ value: 'gemini-4-neon', name: 'Gemini 4 Neon' }],
+              },
+            ],
+          };
+        }
+        if (method === 'session/prompt') {
+          const targetSid = String(params.sessionId);
+          const blocks = Array.isArray(params.prompt) ? (params.prompt as Array<{ text?: string }>) : [];
+          const txt = blocks.map((b) => b.text || '').join('\n');
+          promptsBySession.set(targetSid, [...(promptsBySession.get(targetSid) || []), txt]);
+          emitter.emit('notification', {
+            method: 'session/update',
+            params: {
+              sessionId: targetSid,
+              update: {
+                sessionUpdate: 'agent_message_chunk',
+                content: {
+                  type: 'text',
+                  text: targetSid === 'sess-overloaded' ? 'Overloaded summary digest.' : 'Continued cleanly.',
+                },
+              },
+            },
+          });
+          emitter.emit('notification', {
+            method: 'session/update',
+            params: {
+              sessionId: targetSid,
+              update: {
+                sessionUpdate: 'usage_update',
+                used: targetSid === 'sess-overloaded' ? 15500 : 3000,
+                size: 1048576,
+              },
+            },
+          });
+          return { stopReason: 'end_turn' };
+        }
+        return {};
+      },
+      getStatus: () => ({ connected: true, serverName: 'ACP', version: '1.5.27', stderrTail: [] }),
+    });
+
+    const norm = normalizeWorkspacePath(tmpDir);
+    const ws = {
+      listTrusted: () => [{ id: '1', name: 'tmp', path: tmpDir, normalizedPath: norm, exists: true, source: 'env' as const }],
+      assertTrusted: () => ({ id: '1', name: 'tmp', path: tmpDir, normalizedPath: norm, exists: true, source: 'env' as const }),
+    };
+
+    const mgr = new SessionManager(acp as never, ws as never, {
+      initialMetaWaitMs: 60,
+      agySettingsPath: settingsPath,
+      webuiSettingsPath,
+    });
+
+    const wsEvents: Array<Record<string, unknown>> = [];
+    const mockWs = {
+      readyState: 1,
+      OPEN: 1,
+      send(raw: string) {
+        wsEvents.push(JSON.parse(raw) as Record<string, unknown>);
+      },
+      on() {},
+    };
+    mgr.registerSocket(mockWs as never);
+
+    const loaded = await mgr.loadOrGetSession('sess-overloaded', tmpDir);
+    assert.equal(loaded.usage?.used, 15000);
+    assert.equal(loaded.usage?.size, 10000);
+
+    const turn = await mgr.acceptAndStartPrompt('sess-overloaded', '继续执行任务');
+    await turn.completion;
+
+    const deadline = Date.now() + 1500;
+    while (Date.now() < deadline) {
+      const freshSnap = mgr.getCachedSnapshot('sess-fresh-pre');
+      if (freshSnap && !freshSnap.isRunning && (promptsBySession.get('sess-fresh-pre')?.length ?? 0) >= 2) break;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+
+    const oldPrompts = promptsBySession.get('sess-overloaded') || [];
+    assert.equal(oldPrompts.length, 1);
+    assert.ok(!oldPrompts.some((p) => p.includes('继续执行任务')), 'Overloaded session must not run user prompt directly');
+
+    const freshPrompts = promptsBySession.get('sess-fresh-pre') || [];
+    assert.equal(freshPrompts.length, 2);
+    assert.match(freshPrompts[0], /上下文压缩接续/);
+    assert.equal(freshPrompts[1], '继续执行任务');
+
+    const compactedEvt = wsEvents.find((e) => e.type === 'session_compacted');
+    assert.ok(compactedEvt, 'Expected session_compacted broadcast');
+    assert.equal(compactedEvt.fromSessionId, 'sess-overloaded');
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('SessionManager pauses mid-turn between tools when live usage_update crosses configured limit and auto-resumes', async () => {
+  const { EventEmitter } = await import('node:events');
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-webui-midcompact-'));
+  try {
+    const settingsPath = path.join(tmpDir, 'settings.json');
+    const webuiSettingsPath = path.join(tmpDir, '.agy-webui.settings.json');
+    await fs.writeFile(settingsPath, JSON.stringify({ model: 'gemini-4-neon', thoughtLevel: 'high' }), 'utf8');
+    await fs.writeFile(
+      webuiSettingsPath,
+      JSON.stringify({ defaultContextLimit: 10000, modelContextLimits: {}, autoCompact: true }),
+      'utf8'
+    );
+
+    const emitter = new EventEmitter();
+    let seq = 0;
+    let cancelCalls = 0;
+    let cancelCallsBeforeToolDone = -1;
+    let resolveCancelledPrompt: ((val: { stopReason: string }) => void) | null = null;
+    const promptsBySession = new Map<string, string[]>();
+
+    const acp = Object.assign(emitter, {
+      async notify(method: string) {
+        if (method === 'session/cancel') {
+          cancelCalls += 1;
+          resolveCancelledPrompt?.({ stopReason: 'cancelled' });
+          resolveCancelledPrompt = null;
+        }
+      },
+      async request(method: string, params: Record<string, unknown>) {
+        if (method === 'session/new') {
+          seq += 1;
+          return {
+            sessionId: seq === 1 ? 'sess-mid-old' : 'sess-mid-fresh',
+            modes: { currentModeId: 'auto', availableModes: [{ id: 'auto', name: 'Auto' }] },
+            configOptions: [
+              {
+                id: 'model',
+                name: 'Model',
+                category: 'model',
+                type: 'select',
+                currentValue: 'gemini-4-neon',
+                options: [{ value: 'gemini-4-neon', name: 'Gemini 4 Neon' }],
+              },
+            ],
+          };
+        }
+        if (method === 'session/prompt') {
+          const targetSid = String(params.sessionId);
+          const blocks = Array.isArray(params.prompt) ? (params.prompt as Array<{ text?: string }>) : [];
+          const txt = blocks.map((b) => b.text || '').join('\n');
+          const list = promptsBySession.get(targetSid) || [];
+          list.push(txt);
+          promptsBySession.set(targetSid, list);
+
+          if (targetSid === 'sess-mid-old' && list.length === 1) {
+            return await new Promise<{ stopReason: string }>((resolve) => {
+              resolveCancelledPrompt = resolve;
+              emitter.emit('notification', {
+                method: 'session/update',
+                params: {
+                  sessionId: targetSid,
+                  update: {
+                    sessionUpdate: 'tool_call',
+                    toolCallId: 'tc-1',
+                    title: 'Editing file',
+                    kind: 'edit',
+                    status: 'in_progress',
+                  },
+                },
+              });
+              emitter.emit('notification', {
+                method: 'session/update',
+                params: {
+                  sessionId: targetSid,
+                  update: { sessionUpdate: 'usage_update', used: 12000, size: 1048576 },
+                },
+              });
+              setTimeout(() => {
+                cancelCallsBeforeToolDone = cancelCalls;
+                emitter.emit('notification', {
+                  method: 'session/update',
+                  params: {
+                    sessionId: targetSid,
+                    update: {
+                      sessionUpdate: 'tool_call_update',
+                      toolCallId: 'tc-1',
+                      status: 'completed',
+                    },
+                  },
+                });
+              }, 25);
+            });
+          }
+
+          emitter.emit('notification', {
+            method: 'session/update',
+            params: {
+              sessionId: targetSid,
+              update: {
+                sessionUpdate: 'agent_message_chunk',
+                content: { type: 'text', text: targetSid === 'sess-mid-old' ? 'Mid-turn digest.' : 'Resumed task done.' },
+              },
+            },
+          });
+          emitter.emit('notification', {
+            method: 'session/update',
+            params: {
+              sessionId: targetSid,
+              update: { sessionUpdate: 'usage_update', used: 2500, size: 1048576 },
+            },
+          });
+          return { stopReason: 'end_turn' };
+        }
+        return {};
+      },
+      getStatus: () => ({ connected: true, serverName: 'ACP', version: '1.5.27', stderrTail: [] }),
+    });
+
+    const norm = normalizeWorkspacePath(tmpDir);
+    const ws = {
+      listTrusted: () => [{ id: '1', name: 'tmp', path: tmpDir, normalizedPath: norm, exists: true, source: 'env' as const }],
+      assertTrusted: () => ({ id: '1', name: 'tmp', path: tmpDir, normalizedPath: norm, exists: true, source: 'env' as const }),
+    };
+
+    const mgr = new SessionManager(acp as never, ws as never, {
+      initialMetaWaitMs: 0,
+      agySettingsPath: settingsPath,
+      webuiSettingsPath,
+    });
+
+    await mgr.createSession(tmpDir);
+    const turn = await mgr.acceptAndStartPrompt('sess-mid-old', '执行多步长任务');
+    await turn.completion;
+
+    const deadline = Date.now() + 1500;
+    while (Date.now() < deadline) {
+      const freshSnap = mgr.getCachedSnapshot('sess-mid-fresh');
+      if (freshSnap && !freshSnap.isRunning && (promptsBySession.get('sess-mid-fresh')?.length ?? 0) >= 2) break;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+
+    assert.equal(cancelCallsBeforeToolDone, 0, 'Must wait for in-progress tool completion before cancelling');
+    assert.ok(cancelCalls >= 1, 'Expected session/cancel once runningToolIds drained');
+    const freshPrompts = promptsBySession.get('sess-mid-fresh') || [];
+    assert.equal(freshPrompts.length, 2);
+    assert.match(freshPrompts[0], /上下文压缩接续/);
+    assert.match(freshPrompts[1], /继续完成剩余任务/);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('SessionManager compactSession stops an actively running turn when stopIfRunning is true', async () => {
+  const { EventEmitter } = await import('node:events');
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-webui-stopcompact-'));
+  try {
+    const settingsPath = path.join(tmpDir, 'settings.json');
+    const webuiSettingsPath = path.join(tmpDir, '.agy-webui.settings.json');
+    await fs.writeFile(settingsPath, JSON.stringify({ model: 'gemini-4-neon', thoughtLevel: 'high' }), 'utf8');
+    await fs.writeFile(
+      webuiSettingsPath,
+      JSON.stringify({ defaultContextLimit: null, modelContextLimits: {}, autoCompact: false }),
+      'utf8'
+    );
+
+    const emitter = new EventEmitter();
+    let seq = 0;
+    let cancelCalls = 0;
+    let releaseRunning: ((val: { stopReason: string }) => void) | null = null;
+    let callCount = 0;
+
+    const acp = Object.assign(emitter, {
+      async notify(method: string) {
+        if (method === 'session/cancel') {
+          cancelCalls += 1;
+          releaseRunning?.({ stopReason: 'cancelled' });
+          releaseRunning = null;
+        }
+      },
+      async request(method: string, params: Record<string, unknown>) {
+        if (method === 'session/new') {
+          seq += 1;
+          return {
+            sessionId: seq === 1 ? 'sess-run-src' : 'sess-run-dst',
+            modes: { currentModeId: 'auto', availableModes: [{ id: 'auto', name: 'Auto' }] },
+            configOptions: [
+              {
+                id: 'model',
+                name: 'Model',
+                category: 'model',
+                type: 'select',
+                currentValue: 'gemini-4-neon',
+                options: [{ value: 'gemini-4-neon', name: 'Gemini 4 Neon' }],
+              },
+            ],
+          };
+        }
+        if (method === 'session/prompt') {
+          const targetSid = String(params.sessionId);
+          callCount += 1;
+          if (targetSid === 'sess-run-src' && callCount === 1) {
+            return await new Promise<{ stopReason: string }>((resolve) => {
+              releaseRunning = resolve;
+            });
+          }
+          emitter.emit('notification', {
+            method: 'session/update',
+            params: {
+              sessionId: targetSid,
+              update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Stopped & compacted.' } },
+            },
+          });
+          return { stopReason: 'end_turn' };
+        }
+        return {};
+      },
+      getStatus: () => ({ connected: true, serverName: 'ACP', version: '1.5.27', stderrTail: [] }),
+    });
+
+    const norm = normalizeWorkspacePath(tmpDir);
+    const ws = {
+      listTrusted: () => [{ id: '1', name: 'tmp', path: tmpDir, normalizedPath: norm, exists: true, source: 'env' as const }],
+      assertTrusted: () => ({ id: '1', name: 'tmp', path: tmpDir, normalizedPath: norm, exists: true, source: 'env' as const }),
+    };
+
+    const mgr = new SessionManager(acp as never, ws as never, {
+      initialMetaWaitMs: 0,
+      agySettingsPath: settingsPath,
+      webuiSettingsPath,
+    });
+
+    await mgr.createSession(tmpDir);
+    const turn = await mgr.acceptAndStartPrompt('sess-run-src', '长任务进行中');
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(mgr.getCachedSnapshot('sess-run-src')?.isRunning, true);
+
+    const compacted = await mgr.compactSession('sess-run-src', tmpDir, false, { stopIfRunning: true });
+    await turn.completion;
+    assert.equal(cancelCalls, 1);
+    assert.equal(compacted.fromSessionId, 'sess-run-src');
+    assert.equal(compacted.snapshot.sessionId, 'sess-run-dst');
+    assert.match(compacted.summaryText, /Stopped & compacted/);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});

@@ -156,6 +156,8 @@ export interface ActiveTurnTiming {
   lastStopReason: string | null;
   reasoningStartedAtMs: number;
   runningToolIds: Set<string>;
+  autoCompactPending?: boolean;
+  autoCompactTriggered?: boolean;
   firstTokenAtMs: number | null;
   waitAtFirstTokenMs: number;
   toolBusySinceMs: number | null;
@@ -980,6 +982,7 @@ export class SessionManager {
   private readonly rawUsageMap = new Map<string, ContextUsage>();
   private readonly sideChatSessionIds = new Set<string>();
   private readonly compactedSessionIds = new Set<string>();
+  private readonly handoffSeedSessionIds = new Set<string>();
   private readonly compactPromises = new Map<string, Promise<CompactSessionResponse>>();
   private readonly promptIdempotency = new Map<
     string,
@@ -2259,7 +2262,8 @@ export class SessionManager {
     attachmentIds: string[] = [],
     rawCwd?: string,
     preferredConfig?: PreferredSessionConfig,
-    clientMessageId?: string
+    clientMessageId?: string,
+    options?: { skipPreCompact?: boolean }
   ): Promise<{ message: ChatMessage; reloaded: boolean; stateVersion: number; completion: Promise<void> }> {
     const cleanIdemId = clientMessageId?.trim() || undefined;
     if (cleanIdemId) {
@@ -2343,7 +2347,8 @@ export class SessionManager {
       images,
       attachmentIds,
       rawCwd,
-      preferredConfig
+      preferredConfig,
+      options
     );
   }
 
@@ -2353,7 +2358,8 @@ export class SessionManager {
     images: ImageAttachment[] = [],
     attachmentIds: string[] = [],
     rawCwd?: string,
-    preferredConfig?: PreferredSessionConfig
+    preferredConfig?: PreferredSessionConfig,
+    options?: { skipPreCompact?: boolean }
   ): Promise<{ message: ChatMessage; reloaded: boolean; stateVersion: number; completion: Promise<void> }> {
     const trimmed = text.trim();
     const loadedAttachments: Array<{ meta: StoredAttachment; buf: Buffer }> = [];
@@ -2438,6 +2444,16 @@ export class SessionManager {
         }
       }
 
+      const inflightCompact = !options?.skipPreCompact ? this.compactPromises.get(sessionId) : undefined;
+      const preCompactOver =
+        !options?.skipPreCompact &&
+        !inflightCompact &&
+        !state.isRunning &&
+        state.activePromptCount === 0
+          ? this.isAutoCompactOverLimit(state)
+          : null;
+      const shouldRouteViaCompact = Boolean(inflightCompact || preCompactOver);
+
       // Build ACP prompt content blocks + lightweight lazy-loaded UI blocks using pre-validated buffers
       const promptBlocks: Array<Record<string, unknown>> = [];
       const uiBlocks: ChatBlock[] = [];
@@ -2446,7 +2462,9 @@ export class SessionManager {
       if (trimmed) {
         promptBlocks.push({ type: 'text', text: trimmed });
         uiBlocks.push({ id: `blk_${crypto.randomBytes(5).toString('hex')}`, kind: 'text', text: trimmed });
-        localTextsToSuppress.push(trimmed);
+        if (!shouldRouteViaCompact) {
+          localTextsToSuppress.push(trimmed);
+        }
       }
 
       for (const img of images) {
@@ -2507,7 +2525,9 @@ export class SessionManager {
           } else {
             const refNote = `[用户上传了附件「${att.name}」（${att.mimeType}，${formatAttachmentBytes(att.size)}），已保存至临时路径：${att.diskPath}。如需查看或分析该文件内容，请使用 read_file 或合适工具读取。]`;
             promptBlocks.push({ type: 'text', text: refNote });
-            localTextsToSuppress.push(refNote);
+            if (!shouldRouteViaCompact) {
+              localTextsToSuppress.push(refNote);
+            }
           }
           uiBlocks.push({
             id: `blk_${crypto.randomBytes(5).toString('hex')}`,
@@ -2617,6 +2637,38 @@ export class SessionManager {
 
       const completion = (async () => {
         try {
+          if (shouldRouteViaCompact) {
+            let compactTask = inflightCompact ?? this.compactPromises.get(sessionId);
+            if (!compactTask) {
+              if (preCompactOver) {
+                console.log(
+                  `[compact] Pre-prompt auto-compacting session=${sessionId} (used=${preCompactOver.used} >= configuredLimit=${preCompactOver.limitOverride})`
+                );
+              }
+              compactTask = this.executeCompactionCore(state, true).finally(() => {
+                if (this.compactPromises.get(sessionId) === compactTask) {
+                  this.compactPromises.delete(sessionId);
+                }
+              });
+              this.compactPromises.set(sessionId, compactTask);
+            }
+            const compacted = await compactTask;
+            if (!state.activeTurn?.wasCancelled) {
+              const forwarded = await this.executeAcceptAndStartPrompt(
+                compacted.snapshot.sessionId,
+                text,
+                images,
+                attachmentIds,
+                state.cwd,
+                preferredConfig,
+                { skipPreCompact: true }
+              );
+              unpinAttachments();
+              void forwarded.completion.catch(() => {});
+            }
+            return;
+          }
+
           // No timeout: long-running agent tasks can run for tens of minutes
           const promptRes = await this.acp.request<{ stopReason?: unknown; usage?: Record<string, unknown> } | undefined>(
             'session/prompt',
@@ -2636,12 +2688,22 @@ export class SessionManager {
           }
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
-          state.lastError = msg;
-          if (state.activeTurn) {
-            state.activeTurn.hadError = true;
+          const expectedCompactCancel =
+            (Boolean(state.activeTurn?.autoCompactTriggered) || this.compactPromises.has(sessionId)) &&
+            Boolean(state.activeTurn?.wasCancelled) &&
+            /cancel|abort/i.test(msg);
+          if (expectedCompactCancel) {
+            state.lastError = null;
+          } else {
+            state.lastError = msg;
+            if (state.activeTurn) {
+              state.activeTurn.hadError = true;
+            }
+            this.broadcastSession(state, { type: 'error', sessionId, message: msg });
           }
-          this.broadcastSession(state, { type: 'error', sessionId, message: msg });
         } finally {
+          const turnAutoCompactTriggered = Boolean(state.activeTurn?.autoCompactTriggered);
+          const turnStopReason = state.activeTurn?.lastStopReason ?? null;
           unpinAttachments();
           state.activePromptCount = Math.max(0, state.activePromptCount - 1);
           state.isRunning = state.activePromptCount > 0;
@@ -2664,9 +2726,11 @@ export class SessionManager {
               serverNow: new Date().toISOString(),
             },
           });
-          if (!state.isRunning && !state.lastError) {
+          const stoppedMidTurnForCompact =
+            !state.isRunning && turnAutoCompactTriggered && turnStopReason !== 'end_turn';
+          if (!state.isRunning && (!state.lastError || stoppedMidTurnForCompact)) {
             this.onTurnFinished?.(sessionId);
-            this.maybeTriggerAutoCompact(state);
+            this.maybeTriggerAutoCompact(state, stoppedMidTurnForCompact);
           }
         }
       })();
@@ -3003,6 +3067,7 @@ export class SessionManager {
         patch,
       });
     }
+    this.maybeInitiateMidTurnAutoCompact(state);
     if (state.activeTurn?.lastOpenTextBlock && !state.activeTurn.lastOpenTextBlock.provisionalFinalized) {
       this.scheduleTextIdleFinalize(state);
     } else {
@@ -3848,27 +3913,75 @@ export class SessionManager {
     };
   }
 
-  private maybeTriggerAutoCompact(state: ManagedSessionState): void {
+  private isAutoCompactOverLimit(state: ManagedSessionState): { limitOverride: number; used: number } | null {
     const sid = state.sessionId;
     if (
-      state.isRunning ||
       this.sideChatSessionIds.has(sid) ||
       this.compactedSessionIds.has(sid) ||
-      this.compactPromises.has(sid)
+      this.handoffSeedSessionIds.has(sid)
     ) {
-      return;
+      return null;
     }
     const webuiSettings = readWebuiSettingsFile(this.webuiSettingsPath);
-    if (webuiSettings.autoCompact === false) return;
+    if (webuiSettings.autoCompact === false) return null;
     const activeModel = state.configOptions.find((o) => o.id === 'model' || o.category === 'model')?.currentValue;
     const limitOverride = resolveEffectiveContextLimit(webuiSettings, activeModel);
-    if (!limitOverride || limitOverride <= 0) return;
-    if (!state.usage || state.usage.used < limitOverride) return;
+    if (!limitOverride || limitOverride <= 0) return null;
+    if (!state.usage || state.usage.used < limitOverride) return null;
+    return { limitOverride, used: state.usage.used };
+  }
+
+  private maybeInitiateMidTurnAutoCompact(state: ManagedSessionState): void {
+    const turn = state.activeTurn;
+    if (!state.isRunning || !turn || turn.autoCompactTriggered || turn.wasCancelled) {
+      return;
+    }
+    if (!turn.autoCompactPending) {
+      const over = this.isAutoCompactOverLimit(state);
+      if (!over) return;
+      turn.autoCompactPending = true;
+      console.log(
+        `[compact] Mid-turn limit reached for session=${state.sessionId} (used=${over.used} >= configuredLimit=${over.limitOverride}), waiting for safe tool boundary`
+      );
+    }
+    if (turn.autoCompactPending && turn.runningToolIds.size === 0 && !this.compactPromises.has(state.sessionId)) {
+      turn.autoCompactTriggered = true;
+      console.log(
+        `[compact] Pausing running turn between tools for auto-compact on session=${state.sessionId}`
+      );
+      void this.cancelTurn(state.sessionId).catch((err) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        console.warn(
+          `[compact] Failed to pause running turn for auto-compact on session=${state.sessionId}: ${msg}`
+        );
+      });
+    }
+  }
+
+  private async waitForTurnIdle(state: ManagedSessionState, timeoutMs = 15_000): Promise<boolean> {
+    const deadline = Date.now() + timeoutMs;
+    while (state.isRunning || state.activePromptCount > 0) {
+      if (Date.now() >= deadline) return false;
+      await new Promise((r) => setTimeout(r, 40));
+    }
+    return true;
+  }
+
+  private maybeTriggerAutoCompact(state: ManagedSessionState, autoResumeFromMidTurn = false): void {
+    const sid = state.sessionId;
+    if (state.isRunning || this.compactPromises.has(sid)) {
+      return;
+    }
+    const over = this.isAutoCompactOverLimit(state);
+    if (!over) return;
 
     console.log(
-      `[compact] Auto-compacting session=${sid} (used=${state.usage.used} >= configuredLimit=${limitOverride})`
+      `[compact] Auto-compacting session=${sid} (used=${over.used} >= configuredLimit=${over.limitOverride})`
     );
-    void this.compactSession(sid, state.cwd, true).catch((err) => {
+    const resumePrompt = autoResumeFromMidTurn
+      ? '上下文已达到设定上限并自动切换至此新会话，请直接承接以上压缩摘要中的最新进度与已完成改动，继续完成剩余任务。'
+      : undefined;
+    void this.compactSession(sid, state.cwd, true, { resumePrompt }).catch((err) => {
       const msg = err instanceof Error ? err.message : String(err);
       console.warn(`[compact] Auto-compact failed for session=${sid}: ${msg}`);
     });
@@ -3895,10 +4008,116 @@ export class SessionManager {
       : `继承自原会话 ${state.sessionId.slice(0, 8)}（历史长度已超限）。`;
   }
 
+  private async executeCompactionCore(
+    state: ManagedSessionState,
+    auto: boolean,
+    options?: { resumePrompt?: string }
+  ): Promise<CompactSessionResponse> {
+    const sessionId = state.sessionId;
+    this.compactedSessionIds.add(sessionId);
+    await this.ensureSessionLoadedInAcp(state);
+
+    const compactPrompt =
+      '请仅依据当前已有对话内容，用结构化 Markdown 生成一份简洁完整的上下文压缩接续摘要（包括：1. 核心目标与约束 2. 已完成修改与核实路径 3. 当前结论或阻塞点 4. 待办下一步）。严禁调用任何工具，直接输出摘要文本。';
+
+    const beforeCount = state.messages.length;
+    let summaryText = '';
+    try {
+      await this.acp.request(
+        'session/prompt',
+        { sessionId, prompt: [{ type: 'text', text: compactPrompt }] },
+        auto ? 45_000 : 120_000
+      );
+      const emitted = state.messages
+        .slice(beforeCount)
+        .filter((m) => m.role === 'assistant')
+        .flatMap((m) =>
+          m.blocks
+            .filter((b): b is Extract<ChatBlock, { kind: 'text' }> => b.kind === 'text')
+            .map((b) => b.text.trim())
+        )
+        .filter(Boolean);
+      summaryText = emitted.join('\n\n').trim();
+    } catch {
+      await this.acp.notify('session/cancel', { sessionId }).catch(() => {});
+      // Fallback summary generated below
+    }
+    if (!summaryText) {
+      summaryText = this.buildFallbackCompactionDigest(state);
+    }
+
+    const activeModel = state.configOptions.find((o) => o.id === 'model' || o.category === 'model')?.currentValue;
+    const activeThought = state.configOptions.find(
+      (o) => o.id === 'thought_level' || o.category === 'thought_level'
+    )?.currentValue;
+    const activeMode = state.modes?.currentModeId;
+
+    const freshSnap = await this.executeCreateSession(state.cwd, {
+      model: activeModel,
+      thoughtLevel: activeThought,
+      mode: activeMode,
+    });
+
+    const handoffPrompt =
+      `[上下文压缩接续 · 来自会话 ${sessionId.slice(0, 8)}]\n\n` +
+      `原会话上下文已接近或超过设定上限，以下为压缩摘要。请继承所有目标、修改状态、文件路径和约束并待命；现在只需简短回复「已载入压缩上下文，可以继续」，不要调用工具：\n\n` +
+      summaryText;
+
+    this.handoffSeedSessionIds.add(freshSnap.sessionId);
+    try {
+      const seedResult = await this.executeAcceptAndStartPrompt(
+        freshSnap.sessionId,
+        handoffPrompt,
+        [],
+        [],
+        state.cwd,
+        undefined,
+        { skipPreCompact: true }
+      );
+      await seedResult.completion.catch(() => {});
+    } finally {
+      this.handoffSeedSessionIds.delete(freshSnap.sessionId);
+    }
+
+    const freshState = this.sessions.get(freshSnap.sessionId);
+    const latestSnap = freshState ? this.buildSnapshot(freshState) : freshSnap;
+    this.broadcastGlobal({
+      type: 'session_compacted',
+      fromSessionId: sessionId,
+      snapshot: latestSnap,
+      auto,
+      ...(this.bootId ? { bootId: this.bootId } : {}),
+    });
+
+    if (options?.resumePrompt) {
+      void this.acceptAndStartPrompt(
+        freshSnap.sessionId,
+        options.resumePrompt,
+        [],
+        [],
+        state.cwd,
+        undefined,
+        undefined,
+        { skipPreCompact: true }
+      ).catch((err) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        console.warn(`[compact] Failed to auto-resume compacted session=${freshSnap.sessionId}: ${msg}`);
+      });
+    }
+
+    return {
+      fromSessionId: sessionId,
+      snapshot: latestSnap,
+      summaryText,
+      auto,
+    };
+  }
+
   async compactSession(
     sessionId: string,
     rawCwd?: string,
-    auto = false
+    auto = false,
+    options?: { stopIfRunning?: boolean; resumePrompt?: string }
   ): Promise<CompactSessionResponse> {
     const inflight = this.compactPromises.get(sessionId);
     if (inflight) return inflight;
@@ -3915,77 +4134,19 @@ export class SessionManager {
       }
       this.assertSessionTrusted(state);
       if (state.isRunning || state.activePromptCount > 0) {
-        throw new Error('当前会话仍在执行中，请等待本轮结束后自动压缩或先停止后再压缩');
+        if (!options?.stopIfRunning) {
+          throw new Error('当前会话仍在执行中，请等待本轮结束后自动压缩或先停止后再压缩');
+        }
+        this.compactedSessionIds.add(sessionId);
+        await this.cancelTurn(sessionId);
+        const becameIdle = await this.waitForTurnIdle(state, 15_000);
+        if (!becameIdle) {
+          this.compactedSessionIds.delete(sessionId);
+          throw new Error('当前会话仍在执行中且暂未响应停止，请稍后再试或先手动停止');
+        }
       }
 
-      this.compactedSessionIds.add(sessionId);
-      await this.ensureSessionLoadedInAcp(state);
-
-      const compactPrompt =
-        '请仅依据当前已有对话内容，用结构化 Markdown 生成一份简洁完整的上下文压缩接续摘要（包括：1. 核心目标与约束 2. 已完成修改与核实路径 3. 当前结论或阻塞点 4. 待办下一步）。严禁调用任何工具，直接输出摘要文本。';
-
-      const beforeCount = state.messages.length;
-      let summaryText = '';
-      try {
-        await this.acp.request(
-          'session/prompt',
-          { sessionId, prompt: [{ type: 'text', text: compactPrompt }] },
-          120_000
-        );
-        const emitted = state.messages
-          .slice(beforeCount)
-          .filter((m) => m.role === 'assistant')
-          .flatMap((m) => m.blocks.filter((b): b is Extract<ChatBlock, { kind: 'text' }> => b.kind === 'text').map((b) => b.text.trim()))
-          .filter(Boolean);
-        summaryText = emitted.join('\n\n').trim();
-      } catch {
-        // Fallback summary generated below
-      }
-      if (!summaryText) {
-        summaryText = this.buildFallbackCompactionDigest(state);
-      }
-
-      const activeModel = state.configOptions.find((o) => o.id === 'model' || o.category === 'model')?.currentValue;
-      const activeThought = state.configOptions.find(
-        (o) => o.id === 'thought_level' || o.category === 'thought_level'
-      )?.currentValue;
-      const activeMode = state.modes?.currentModeId;
-
-      const freshSnap = await this.executeCreateSession(state.cwd, {
-        model: activeModel,
-        thoughtLevel: activeThought,
-        mode: activeMode,
-      });
-
-      const handoffPrompt =
-        `[上下文压缩接续 · 来自会话 ${sessionId.slice(0, 8)}]\n\n` +
-        `原会话上下文已接近或超过设定上限，以下为压缩摘要。请继承所有目标、修改状态、文件路径和约束并待命；现在只需简短回复「已载入压缩上下文，可以继续」，不要调用工具：\n\n` +
-        summaryText;
-
-      const seedResult = await this.acceptAndStartPrompt(
-        freshSnap.sessionId,
-        handoffPrompt,
-        [],
-        [],
-        state.cwd
-      );
-      await seedResult.completion.catch(() => {});
-
-      const freshState = this.sessions.get(freshSnap.sessionId);
-      const latestSnap = freshState ? this.buildSnapshot(freshState) : freshSnap;
-      this.broadcastGlobal({
-        type: 'session_compacted',
-        fromSessionId: sessionId,
-        snapshot: latestSnap,
-        auto,
-        ...(this.bootId ? { bootId: this.bootId } : {}),
-      });
-      return {
-        fromSessionId: sessionId,
-        snapshot: latestSnap,
-        summaryText,
-        auto,
-      };
+      return this.executeCompactionCore(state, auto, { resumePrompt: options?.resumePrompt });
     })().finally(() => {
       if (this.compactPromises.get(sessionId) === task) {
         this.compactPromises.delete(sessionId);

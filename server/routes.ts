@@ -623,7 +623,7 @@ export function createApiRouter(deps: RouteDeps): Router {
       if (rejectIfUpdating(res)) return;
       const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
       const cwd = typeof body.cwd === 'string' ? body.cwd : undefined;
-      const result = await sessions.compactSession(req.params.id, cwd, false);
+      const result = await sessions.compactSession(req.params.id, cwd, false, { stopIfRunning: true });
       res.status(201).json(result);
     } catch (err) {
       handleRouteError(res, err);

@@ -298,7 +298,7 @@ export function TopBar({
                         : ''
                   }`}
                   title={`当前会话上下文：${contextUsage.used.toLocaleString()} / ${contextUsage.size.toLocaleString()} tokens (${contextUsage.percentage}%)${
-                    isOverLimit ? ' · 已超设定上限（本轮结束后自动压缩或可手动触发 /compact）' : ' · 点击配置模型上下文长度'
+                    isOverLimit ? ' · 已超设定上限（将在工具间隙或下次发送时自动压缩，或可手动触发 /compact）' : ' · 点击配置模型上下文长度'
                   }`}
                 >
                   <span className="opacity-70">CTX</span>
@@ -315,12 +315,12 @@ export function TopBar({
                 {sessionId && onCompactSession && isNearLimit && (
                   <button
                     type="button"
-                    disabled={compacting || isSessionRunning}
+                    disabled={compacting}
                     onClick={onCompactSession}
                     className="okw-pill inline-flex h-7 items-center gap-1 rounded-lg border border-amber-500/45 bg-amber-500/15 px-2 text-[11px] font-medium text-amber-600 transition hover:bg-amber-500/25 disabled:cursor-not-allowed disabled:opacity-50 dark:text-amber-300"
                     title={
                       isSessionRunning
-                        ? '本轮任务执行中；回合结束后将按自动压缩规则处理，或先停止任务后再点此压缩'
+                        ? '停止当前步骤并立即压缩上下文总结、开启轻量接续会话 (/compact)'
                         : '立即压缩上下文总结并创建轻量接续会话 (/compact)'
                     }
                   >
