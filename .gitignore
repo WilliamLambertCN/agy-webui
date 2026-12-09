@@ -3,6 +3,7 @@ dist/
 .env
 .env.local
 .agy-webui.token
+.agy-webui-proxy.pid
 .agy-webui.epoch
 .agy-webui.turn-metrics.*
 .agy-update-*

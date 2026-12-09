@@ -21,6 +21,7 @@
     "build": "node scripts/build.mjs",
     "start": "node dist/server/server/index.js",
     "start:lan": "node dist/server/server/index.js --host 0.0.0.0",
+    "start:https": "node scripts/https-proxy.mjs",
     "lint": "eslint .",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.server.json --noEmit && tsc -p tsconfig.test.json --noEmit",
     "test": "node --import tsx --test tests/core.test.ts tests/acp-and-sessions.test.ts tests/update-service.test.ts tests/update-release.test.ts tests/update-build-isolation.test.ts"
