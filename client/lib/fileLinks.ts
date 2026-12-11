@@ -244,6 +244,27 @@ export function formatToolCardTitle(
 const IMAGE_MEDIA_EXT_RE = /\.(png|jpe?g|webp|gif|avif)$/i;
 const VIDEO_MEDIA_EXT_RE = /\.(mp4|m4v|webm|mov|ogv)$/i;
 
+export function parseImageLinkHref(
+  href: string | undefined,
+  baseFilePath?: string,
+  cwd?: string
+): FilePreviewRequest | null {
+  const file = parseFileLinkHref(href, baseFilePath);
+  if (file) return IMAGE_MEDIA_EXT_RE.test(file.path) ? { ...file, cwd } : null;
+  if (!href || !cwd) return null;
+
+  const rawPath = href.trim().split(/[?#]/, 1)[0];
+  let imagePath = rawPath;
+  try {
+    imagePath = decodeURIComponent(rawPath);
+  } catch {
+    // A literal percent sign in a local path is valid.
+  }
+  if (!IMAGE_MEDIA_EXT_RE.test(imagePath) || /^[\\/]{2}/.test(imagePath)) return null;
+  if (/^[A-Za-z][\w+.-]*:/.test(imagePath) && !/^[A-Za-z]:[\\/]/.test(imagePath)) return null;
+  return { path: imagePath, cwd };
+}
+
 export function getMediaKindFromPath(filePath?: string | null): 'image' | 'video' | null {
   if (!filePath || typeof filePath !== 'string') return null;
   const cleaned = filePath.split(/[?#]/)[0].trim();

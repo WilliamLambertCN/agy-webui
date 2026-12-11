@@ -4,6 +4,10 @@ dist/
 .env.local
 .agy-webui.token
 .agy-webui.settings.json
+.agy-webui.session-labels.json
+.agy-webui.session-labels.json.tmp
+.agy-webui.compactions.json
+.agy-webui.compactions.json.tmp
 .agy-webui-proxy.pid
 .agy-webui.epoch
 .agy-webui.turn-metrics.*

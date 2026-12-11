@@ -111,13 +111,6 @@ export interface WebuiContextSettings {
   autoCompact?: boolean;
 }
 
-export interface CompactSessionResponse {
-  fromSessionId: string;
-  snapshot: SessionSnapshot;
-  summaryText: string;
-  auto?: boolean;
-}
-
 export type ThinkingLevelOption = 'low' | 'medium' | 'high' | 'xhigh';
 export type ApprovalModeOption = 'default' | 'auto-edit' | 'auto' | 'plan';
 export type ToolPermissionOption = 'request-review' | 'proceed-in-sandbox' | 'always-proceed' | 'strict';
@@ -319,6 +312,13 @@ export type ChatBlock =
   | { id: string; kind: 'tool'; tool: ToolCallItem }
   | { id: string; kind: 'plan'; entries: PlanEntry[] };
 
+export interface ContextCompaction {
+  trigger?: 'auto' | 'manual';
+  tokensBefore?: number;
+  tokensAfter?: number;
+  summary?: string;
+}
+
 export interface ChatMessage {
   id: string;
   role: 'user' | 'assistant' | 'system';
@@ -329,6 +329,7 @@ export interface ChatMessage {
   timingSource?: TimingSource;
   turnStatus?: TurnFinishStatus;
   metrics?: TurnRequestMetrics;
+  compaction?: ContextCompaction;
   blocks: ChatBlock[];
 }
 
@@ -394,6 +395,7 @@ export interface SessionSnapshot {
   cwd: string;
   title: string;
   isRunning: boolean;
+  isCompacting?: boolean;
   turnStartedAt?: string | null;
   serverNow?: string;
   stateVersion?: number;
@@ -460,14 +462,13 @@ export type ServerWsMessage =
   | { type: 'pong' }
   | { type: 'session_snapshot'; snapshot: SessionSnapshot; bootId?: string }
   | { type: 'session_delta'; sessionId: string; patch: SessionDeltaPatch; bootId?: string }
-  | { type: 'permission_requested'; permission: PendingPermission }
+  | { type: 'permission_requested'; permission: PendingPermission; sideChat?: boolean }
   | { type: 'permission_resolved'; sessionId: string; requestId: string }
-  | { type: 'elicitation_requested'; elicitation: PendingElicitation }
+  | { type: 'elicitation_requested'; elicitation: PendingElicitation; sideChat?: boolean }
   | { type: 'elicitation_resolved'; sessionId: string; requestId: string }
   | { type: 'pending_sync'; permissions: PendingPermission[]; elicitations: PendingElicitation[] }
   | { type: 'quota_updated'; usage: UsageSummary }
   | { type: 'acp_status'; connected: boolean; version: string; error?: string; bootId?: string }
-  | { type: 'session_compacted'; fromSessionId: string; snapshot: SessionSnapshot; auto?: boolean; bootId?: string }
   | { type: 'error'; sessionId?: string; message: string };
 
 export type SessionDeltaPatch =
@@ -483,6 +484,8 @@ export type SessionDeltaPatch =
   | { kind: 'tool_upsert'; messageId: string; tool: ToolCallItem }
   | { kind: 'plan_update'; messageId: string; entries: PlanEntry[] }
   | { kind: 'usage_update'; usage: ContextUsage }
+  | { kind: 'compaction_state'; isCompacting: boolean }
+  | { kind: 'compaction_usage'; messageId: string; tokensAfter: number }
   | {
       kind: 'running_state';
       isRunning: boolean;
@@ -707,7 +710,8 @@ export class SessionStateVersionTracker {
 
 export const WEBUI_BRIDGED_COMMANDS: AcpSlashCommand[] = [
   { name: 'btw', description: '在右侧侧聊中临时提问（不影响主会话）', source: 'webui' },
-  { name: 'compact', description: '压缩总结当前会话上下文并创建轻量接续会话', source: 'webui' },
+  { name: 'compact', description: '原地压缩上下文，保留当前会话与历史', source: 'webui' },
+  { name: 'fork', description: '从当前会话创建分支：fork: 原标题', source: 'webui' },
   { name: 'resume', description: '切换或恢复历史会话', source: 'webui' },
   { name: 'usage', description: '查看 5H / 7D 模型额度与 Credits', source: 'webui', aliases: ['quota'] },
   { name: 'credits', description: '查看 AI Credits 余额', source: 'webui' },

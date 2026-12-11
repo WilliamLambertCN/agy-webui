@@ -600,19 +600,61 @@ export function createApiRouter(deps: RouteDeps): Router {
     }
   });
 
-  router.post('/sessions/fork', async (req: Request, res: Response) => {
+  const forkSession = (kind: 'fork' | 'side') => async (req: Request, res: Response) => {
     try {
       if (rejectIfUpdating(res)) return;
       const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
-      const cwd = typeof body.cwd === 'string' ? body.cwd : '';
-      const parentSessionId = typeof body.parentSessionId === 'string' ? body.parentSessionId : undefined;
-      const initialPrefs = {
-        model: typeof body.model === 'string' ? body.model : undefined,
-        thoughtLevel: typeof body.thoughtLevel === 'string' ? body.thoughtLevel : undefined,
-        mode: typeof body.mode === 'string' ? body.mode : undefined,
-      };
-      const result = await sessions.forkOrCreateSideSession({ parentSessionId, cwd, initialPrefs });
-      res.status(201).json({ ...result.snapshot, forked: result.forked, bootId });
+      const cwd = typeof body.cwd === 'string' ? body.cwd : undefined;
+      const prefs = parsePreferredConfig(body.preferredConfig);
+      if (prefs === null) {
+        res.status(400).json({ error: 'preferredConfig must be an object' });
+        return;
+      }
+      const snapshot = await sessions.forkSession(req.params.id, cwd, kind, prefs);
+      res.status(201).json({ ...snapshot, bootId });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  };
+  router.post('/sessions/:id/fork', forkSession('fork'));
+  router.post('/sessions/:id/side-chat', forkSession('side'));
+
+  router.put('/sessions/:id/name', async (req: Request, res: Response) => {
+    try {
+      if (rejectIfUpdating(res)) return;
+      const title = typeof req.body?.title === 'string' ? req.body.title.trim() : '';
+      if (!title || title.length > 200) {
+        res.status(400).json({ error: '会话名称须为 1–200 个字符' });
+        return;
+      }
+      res.json({ title: await sessions.renameSession(req.params.id, title) });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  router.get('/sessions/:id/delete-preview', async (req: Request, res: Response) => {
+    try {
+      if (rejectIfUpdating(res)) return;
+      const id = req.params.id;
+      await sessions.assertSessionDeletable(id);
+      const size = await cli.previewConversationDeletion(id);
+      res.setHeader('Cache-Control', 'private, no-store');
+      res.json({ size });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  router.delete('/sessions/:id', async (req: Request, res: Response) => {
+    try {
+      if (rejectIfUpdating(res)) return;
+      const id = req.params.id;
+      await sessions.assertSessionDeletable(id);
+      await cli.previewConversationDeletion(id);
+      if (rejectIfUpdating(res)) return;
+      await sessions.deleteSavedSession(id, () => cli.deleteConversation(id));
+      res.json({ ok: true });
     } catch (err) {
       handleRouteError(res, err);
     }
@@ -621,10 +663,8 @@ export function createApiRouter(deps: RouteDeps): Router {
   router.post('/sessions/:id/compact', async (req: Request, res: Response) => {
     try {
       if (rejectIfUpdating(res)) return;
-      const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
-      const cwd = typeof body.cwd === 'string' ? body.cwd : undefined;
-      const result = await sessions.compactSession(req.params.id, cwd, false, { stopIfRunning: true });
-      res.status(201).json(result);
+      await sessions.compactSession(req.params.id);
+      res.json({ ok: true, sessionId: req.params.id });
     } catch (err) {
       handleRouteError(res, err);
     }

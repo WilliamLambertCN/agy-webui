@@ -273,9 +273,8 @@ export default function App() {
   const handleOpenSideChat = (initialQuestion?: string) => {
     setRightPanelTab('sidechat');
     if (initialQuestion) {
-      void ui.sendSidePrompt(initialQuestion, activeCwd);
+      void ui.sendSidePrompt(initialQuestion);
     } else {
-      void ui.ensureSideSession(activeCwd);
       window.setTimeout(() => sideInputRef.current?.focus(), 140);
     }
   };
@@ -285,6 +284,7 @@ export default function App() {
       ? ui.activeSession.configOptions
       : ui.draftConfigOptions;
   const effectiveModes = ui.activeSession?.modes || ui.draftModes;
+  const turboEnabled = ui.status?.toolPermission === 'always-proceed';
   const effectiveCommands =
     ui.activeSession && ui.activeSession.availableCommands.length > 0
       ? ui.activeSession.availableCommands
@@ -316,6 +316,12 @@ export default function App() {
           window.setTimeout(() => composerInputRef.current?.focus(), 180);
         }}
         onOpenSession={(id, cwd) => void ui.openSession(id, cwd)}
+        sessionOperations={{
+          fork: async (id) => { await ui.forkSession(id); setSidebarOpen(false); },
+          reload: ui.reloadSidebarSession,
+          rename: ui.renameSession,
+          delete: ui.deleteSession,
+        }}
         usage={displayUsageState.usage}
         usageLoading={ui.usageLoading}
         onRefreshUsage={() => void ui.refreshUsage(true)}
@@ -344,6 +350,7 @@ export default function App() {
           rightPanelTab={rightPanelTab}
           sideRunning={Boolean(ui.sideSession?.isRunning)}
           soundEnabled={ui.soundEnabled}
+          turboEnabled={turboEnabled}
           pendingPermissionCount={ui.globalPermissions.length + ui.globalElicitations.length}
           onToggleSidebar={() => setSidebarOpen((v) => !v)}
           onExpandDesktopSidebar={toggleDesktopCollapsed}
@@ -354,6 +361,7 @@ export default function App() {
           onRefreshUsage={() => void ui.refreshUsage(true)}
           onSyncSession={() => void ui.syncActiveSession()}
           onCompactSession={() => void ui.compactSession()}
+          onForkSession={() => void ui.forkSession()}
           onLogout={(scope, signal) => ui.logout(scope, signal)}
         />
 
@@ -408,7 +416,7 @@ export default function App() {
           disabled={false}
           configOptions={effectiveConfigOptions}
           modes={effectiveModes}
-          turboEnabled={ui.status?.toolPermission === 'always-proceed'}
+          turboEnabled={turboEnabled}
           availableCommands={effectiveCommands}
           onSend={ui.sendPrompt}
           onCancel={ui.cancelTurn}
@@ -440,14 +448,14 @@ export default function App() {
         onOpenFile={openFilePreview}
         onPreviewImage={setPreviewImage}
         sideSession={ui.sideSession}
-        sideSessionForked={ui.sideSessionForked}
         sideSessionLoading={ui.sideSessionLoading}
         defaultConfigOptions={ui.status?.defaultConfigOptions || ui.draftConfigOptions}
-        onSendSidePrompt={(q) => ui.sendSidePrompt(q, activeCwd)}
+        onSendSidePrompt={ui.sendSidePrompt}
         onCancelSideTurn={ui.cancelSideTurn}
         onResetSideChat={ui.resetSideChat}
         onSetSideConfig={ui.setSideConfigOption}
         onRespondPermission={ui.respondPermission}
+        onRespondElicitation={ui.respondElicitation}
         sideInputRef={sideInputRef}
       />
 

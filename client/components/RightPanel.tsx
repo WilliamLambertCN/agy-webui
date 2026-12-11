@@ -38,6 +38,7 @@ import { getMediaKindFromPath } from '../lib/fileLinks';
 import { formatRequestMetricsSummary } from '../lib/format';
 import { CustomSelect } from './CustomSelect';
 import type { ImagePreviewTarget } from './ImageLightbox';
+import { ElicitationBar } from './ElicitationBar';
 import { MarkdownContent } from './MarkdownContent';
 import { OkwHexMark } from './OkwHexMark';
 
@@ -55,13 +56,13 @@ interface RightPanelProps {
   onPreviewImage?: (img: ImagePreviewTarget) => void;
   // Side Chat (/btw)
   sideSession: SessionSnapshot | null;
-  sideSessionForked: boolean;
   sideSessionLoading: boolean;
   defaultConfigOptions: AcpConfigOption[];
   onSendSidePrompt: (text: string) => Promise<boolean>;
   onCancelSideTurn: () => void;
   onResetSideChat: () => void;
   onSetSideConfig: (configId: string, value: string) => void;
+  onRespondElicitation: React.ComponentProps<typeof ElicitationBar>['onRespond'];
   onRespondPermission: (
     sessionId: string,
     requestId: string,
@@ -104,7 +105,6 @@ export function RightPanel({
   onOpenFile,
   onPreviewImage,
   sideSession,
-  sideSessionForked,
   sideSessionLoading,
   defaultConfigOptions,
   onSendSidePrompt,
@@ -112,6 +112,7 @@ export function RightPanel({
   onResetSideChat,
   onSetSideConfig,
   onRespondPermission,
+  onRespondElicitation,
   sideInputRef,
 }: RightPanelProps) {
   const isDesktop = useIsDesktopLg();
@@ -509,11 +510,7 @@ export function RightPanel({
           <div className="space-y-2 border-b border-[var(--color-line,rgba(148,163,184,0.15))] px-3 py-2">
             <div className="flex items-center justify-between gap-2 text-[11px]">
               <span className="opacity-65">
-                {sideSession
-                  ? sideSessionForked
-                    ? '已继承当前主会话上下文'
-                    : '独立临时侧聊（不污染主会话）'
-                  : '发送后将在独立隔离会话中作答'}
+                {sideSession ? '已继承主会话上下文；回复不写入主会话' : '从当前主会话开始临时侧聊'}
               </span>
               {sideSession && (
                 <button
@@ -691,6 +688,13 @@ export function RightPanel({
               </div>
             ))}
           </div>
+          {sideSession && (
+            <ElicitationBar
+              currentSessionId={sideSession.sessionId}
+              allElicitations={sideSession.pendingElicitations}
+              onRespond={onRespondElicitation}
+            />
+          )}
 
           {/* Side Chat Input */}
           <div className="border-t border-[var(--color-line,rgba(148,163,184,0.15))] p-2.5">

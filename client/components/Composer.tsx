@@ -84,21 +84,105 @@ function triggerViewportResync(): void {
   }
 }
 
-function useIsTouchDevice(): boolean {
-  const [isTouch, setIsTouch] = useState<boolean>(() => {
-    if (typeof window === 'undefined' || !window.matchMedia) return false;
-    return window.matchMedia('(pointer: coarse)').matches;
-  });
-
+function useMediaMatch(query: string): boolean {
+  const [matches, setMatches] = useState(() => window.matchMedia(query).matches);
   useEffect(() => {
-    if (typeof window === 'undefined' || !window.matchMedia) return;
-    const mq = window.matchMedia('(pointer: coarse)');
-    const onChange = (e: MediaQueryListEvent) => setIsTouch(e.matches);
-    mq.addEventListener('change', onChange);
-    return () => mq.removeEventListener('change', onChange);
-  }, []);
+    const media = window.matchMedia(query);
+    const onChange = (e: MediaQueryListEvent) => setMatches(e.matches);
+    media.addEventListener('change', onChange);
+    return () => media.removeEventListener('change', onChange);
+  }, [query]);
+  return matches;
+}
 
-  return isTouch;
+function composerPlaceholder(narrow: boolean, running: boolean, touch: boolean): string {
+  if (narrow) return running ? '输入消息插话…' : '输入消息…';
+  if (running) return '运行中：输入内容可实时插话纠偏，或点右侧停止...';
+  return touch
+    ? '输入任务、/指令 或 @文件...（回车换行，点右侧按钮发送）'
+    : '输入任务、/指令 或 @文件...（Enter 发送，Shift+Enter 换行）';
+}
+
+function TurboToggle({ enabled, onToggle }: { enabled?: boolean; onToggle?: () => void }) {
+  if (!onToggle) return null;
+  return (
+    <button
+      type="button"
+      onClick={onToggle}
+      aria-pressed={enabled}
+      className={`okw-pill hidden h-[28px] shrink-0 items-center gap-1 rounded-xl border px-2.5 text-xs font-medium transition sm:inline-flex ${
+        enabled ? 'border-amber-500/50 bg-amber-500/15 text-amber-600 dark:text-amber-300' : 'opacity-70 hover:opacity-100'
+      }`}
+      title={enabled
+        ? 'Turbo 常开中（toolPermission=always-proceed，除 deny/ask 规则外工具自动放行）；点击关闭'
+        : '开启 Turbo（除 deny/ask 规则外自动批准命令与编辑，持久化写入 settings.json）'}
+    >
+      <Zap className={`h-3.5 w-3.5 ${enabled ? 'text-amber-500' : ''}`} />
+      <span>{enabled ? 'Turbo 常开' : 'Turbo'}</span>
+    </button>
+  );
+}
+
+function ComposerOptions({
+  model, thought, modes, turboEnabled, onSetConfig, onSetMode, onToggleTurbo,
+}: Pick<ComposerProps, 'modes' | 'turboEnabled' | 'onSetConfig' | 'onSetMode' | 'onToggleTurbo'> & {
+  model?: AcpConfigOption;
+  thought?: AcpConfigOption;
+}) {
+  if (!model && !thought && !modes) return null;
+  return (
+    <div className="agy-composer-options mb-2 flex flex-wrap items-center gap-1.5 min-[360px]:flex-nowrap">
+      {model && (
+        <CustomSelect
+          value={model.currentValue}
+          onChange={(val) => onSetConfig(model.id, val)}
+          ariaLabel="选择模型"
+          icon={<Cpu className="h-3.5 w-3.5" />}
+          placement="top"
+          align="left"
+          wrapperClassName="agy-model-select min-w-0 max-w-[46%] sm:max-w-56"
+          triggerClassName="max-w-full"
+          menuWidthClass="min-w-60 max-w-[85vw] sm:max-w-80"
+          options={model.options.map((opt) => ({ value: opt.value, label: opt.name, description: opt.description }))}
+        />
+      )}
+      {thought && (
+        <CustomSelect
+          value={thought.currentValue}
+          onChange={(val) => onSetConfig(thought.id, val)}
+          ariaLabel="思考深度"
+          icon={<Brain className="h-3.5 w-3.5" />}
+          prefix="思考:"
+          hidePrefixOnMobile
+          placement="top"
+          align="left"
+          wrapperClassName="agy-thought-select shrink-0"
+          menuWidthClass="min-w-40 max-w-60"
+          options={thought.options.map((opt) => ({
+            value: opt.value,
+            label: opt.value.toLowerCase() === 'xhigh' ? 'Xhigh' : opt.name,
+            description: opt.description,
+          }))}
+        />
+      )}
+      {modes && modes.availableModes.length > 0 && (
+        <CustomSelect
+          value={modes.currentModeId}
+          onChange={onSetMode}
+          ariaLabel="执行模式"
+          icon={<ShieldCheck className="h-3.5 w-3.5" />}
+          prefix="模式:"
+          hidePrefixOnMobile
+          placement="top"
+          align="right"
+          wrapperClassName="agy-mode-select shrink-0"
+          menuWidthClass="min-w-56 max-w-[82vw] sm:max-w-72"
+          options={modes.availableModes.map((m) => ({ value: m.id, label: m.name, description: m.description }))}
+        />
+      )}
+      <TurboToggle enabled={turboEnabled} onToggle={onToggleTurbo} />
+    </div>
+  );
 }
 
 export function Composer({
@@ -122,7 +206,8 @@ export function Composer({
   onError,
   inputRef,
 }: ComposerProps) {
-  const isTouchDevice = useIsTouchDevice();
+  const isTouchDevice = useMediaMatch('(pointer: coarse)');
+  const isNarrow = useMediaMatch('(width < 40rem)');
   const [text, setText] = useState('');
   const [attachments, setAttachments] = useState<PendingAttachment[]>([]);
   const [attachMenuOpen, setAttachMenuOpen] = useState(false);
@@ -601,281 +686,201 @@ export function Composer({
           </div>
         )}
 
-        {/* Control Bar: Compact, content-hugging pills on one balanced horizontal row (wraps gracefully only below 360px) */}
-        {(modelOpt || thoughtOpt || modes) && (
-          <div className="mb-2 flex flex-wrap items-center gap-1.5 min-[360px]:flex-nowrap">
-            {modelOpt && (
-              <CustomSelect
-                value={modelOpt.currentValue}
-                onChange={(val) => onSetConfig(modelOpt.id, val)}
-                ariaLabel="选择模型"
-                icon={<Cpu className="h-3.5 w-3.5" />}
-                placement="top"
-                align="left"
-                wrapperClassName="min-w-0 max-w-[46%] sm:max-w-56"
-                triggerClassName="max-w-full"
-                menuWidthClass="min-w-60 max-w-[85vw] sm:max-w-80"
-                options={modelOpt.options.map((opt) => ({
-                  value: opt.value,
-                  label: opt.name,
-                  description: opt.description,
-                }))}
-              />
-            )}
-
-            {thoughtOpt && (
-              <CustomSelect
-                value={thoughtOpt.currentValue}
-                onChange={(val) => onSetConfig(thoughtOpt.id, val)}
-                ariaLabel="思考深度"
-                icon={<Brain className="h-3.5 w-3.5" />}
-                prefix="思考:"
-                hidePrefixOnMobile
-                placement="top"
-                align="left"
-                wrapperClassName="shrink-0"
-                menuWidthClass="min-w-40 max-w-60"
-                options={thoughtOpt.options.map((opt) => ({
-                  value: opt.value,
-                  label: opt.value.toLowerCase() === 'xhigh' ? 'Xhigh' : opt.name,
-                  description: opt.description,
-                }))}
-              />
-            )}
-
-            {modes && modes.availableModes.length > 0 && (
-              <CustomSelect
-                value={modes.currentModeId}
-                onChange={(val) => onSetMode(val)}
-                ariaLabel="执行模式"
-                icon={<ShieldCheck className="h-3.5 w-3.5" />}
-                prefix="模式:"
-                hidePrefixOnMobile
-                placement="top"
-                align="right"
-                wrapperClassName="shrink-0"
-                menuWidthClass="min-w-56 max-w-[82vw] sm:max-w-72"
-                options={modes.availableModes.map((m) => ({
-                  value: m.id,
-                  label: m.name,
-                  description: m.description,
-                }))}
-              />
-            )}
-
-            {onToggleTurbo && (
-              <button
-                type="button"
-                onClick={onToggleTurbo}
-                aria-pressed={turboEnabled}
-                className={`okw-pill inline-flex h-[28px] shrink-0 items-center gap-1 rounded-xl border px-2.5 text-xs font-medium transition ${
-                  turboEnabled
-                    ? 'border-amber-500/50 bg-amber-500/15 text-amber-600 dark:text-amber-300'
-                    : 'opacity-70 hover:opacity-100'
-                }`}
-                title={
-                  turboEnabled
-                    ? 'Turbo 常开中（toolPermission=always-proceed，除 deny/ask 规则外工具自动放行）；点击关闭'
-                    : '开启 Turbo（除 deny/ask 规则外自动批准命令与编辑，持久化写入 settings.json）'
-                }
-              >
-                <Zap className={`h-3.5 w-3.5 ${turboEnabled ? 'text-amber-500' : ''}`} />
-                <span className="hidden sm:inline">{turboEnabled ? 'Turbo 常开' : 'Turbo'}</span>
-              </button>
-            )}
-          </div>
-        )}
-
-        {/* Pending Attachment Previews (click image thumbnail to view original; click text file to preview) */}
-        {attachments.length > 0 && (
-          <div className="mb-2 flex flex-wrap items-center gap-2">
-            {attachments.map((att) =>
-              att.kind === 'image' && att.previewUrl ? (
-                <div key={att.id} className="group relative">
-                  <button
-                    type="button"
-                    onClick={() =>
-                      onPreviewImage({
-                        src: att.previewUrl!,
-                        name: att.file.name,
-                        size: att.file.size,
-                      })
-                    }
-                    className="block overflow-hidden rounded-lg border border-slate-300 transition hover:ring-2 hover:ring-indigo-500/50 dark:border-slate-700"
-                    title="点击查看原图"
-                    aria-label={`查看原图：${att.file.name}`}
-                  >
-                    <img
-                      src={att.previewUrl}
-                      alt={att.file.name || 'image'}
-                      className="h-16 w-16 object-cover"
-                    />
-                  </button>
-                  <button
-                    type="button"
-                    disabled={sending}
-                    onClick={() => removeAttachment(att.id)}
-                    className="absolute -top-1.5 -right-1.5 flex h-5 w-5 items-center justify-center rounded-full bg-slate-900 text-white shadow disabled:cursor-not-allowed disabled:opacity-40"
-                    aria-label="移除图片"
-                  >
-                    <X className="h-3 w-3" />
-                  </button>
-                </div>
-              ) : (
-                <div
-                  key={att.id}
-                  className="flex max-w-[220px] items-center gap-1.5 rounded-xl border border-slate-300 bg-slate-100/90 py-1.5 pr-1.5 pl-2.5 text-xs text-slate-700 dark:border-slate-700 dark:bg-slate-800/80 dark:text-slate-200"
-                >
-                  <button
-                    type="button"
-                    onClick={(e) => void previewPendingFile(att.file, e.currentTarget.parentElement ?? e.currentTarget)}
-                    className="flex min-w-0 flex-1 items-center gap-1.5 text-left hover:text-indigo-600 dark:hover:text-indigo-300"
-                    title="点击预览文本附件"
-                  >
-                    <FileText className="h-3.5 w-3.5 shrink-0 text-indigo-500 dark:text-indigo-400" />
-                    <div className="min-w-0">
-                      <div className="truncate font-medium">{att.file.name}</div>
-                      <div className="font-mono text-[10px] text-slate-400">{formatFileSize(att.file.size)}</div>
-                    </div>
-                  </button>
-                  <button
-                    type="button"
-                    disabled={sending}
-                    onClick={() => removeAttachment(att.id)}
-                    className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-slate-400 transition hover:bg-slate-200 hover:text-slate-700 disabled:cursor-not-allowed disabled:opacity-40 dark:hover:bg-slate-700 dark:hover:text-white"
-                    aria-label={`移除附件 ${att.file.name}`}
-                  >
-                    <X className="h-3 w-3" />
-                  </button>
-                </div>
-              )
-            )}
-          </div>
-        )}
-
-        {/* Input Box */}
         <div
           onDragOver={handleDragOver}
           onDragLeave={handleDragLeave}
           onDrop={handleDrop}
-          className={`okw-composer-card flex items-end gap-2 rounded-[15px] border px-3 py-2.5 transition ${
-            dragActive ? 'border-[var(--okw-accent-line,#6366f1)] ring-2 ring-[var(--okw-accent-soft,rgba(99,102,241,0.2))]' : ''
-          }`}
+          className={`okw-composer-card agy-composer-frame contents${dragActive ? ' agy-composer-drag' : ''}`}
         >
-          <input
-            ref={imageInputRef}
-            type="file"
-            accept="image/*"
-            multiple
-            className="hidden"
-            onChange={(e) => {
-              if (e.target.files) addFiles(e.target.files);
-              e.target.value = '';
-              triggerViewportResync();
-            }}
-          />
-          <input
-            ref={fileInputRef}
-            type="file"
-            multiple
-            className="hidden"
-            onChange={(e) => {
-              if (e.target.files) addFiles(e.target.files);
-              e.target.value = '';
-              triggerViewportResync();
-            }}
+          <ComposerOptions
+            model={modelOpt}
+            thought={thoughtOpt}
+            modes={modes}
+            turboEnabled={turboEnabled}
+            onSetConfig={onSetConfig}
+            onSetMode={onSetMode}
+            onToggleTurbo={onToggleTurbo}
           />
 
-          <div ref={attachMenuRef} className="relative shrink-0">
-            {attachMenuOpen && (
-              <div className="okw-menu agy-pop-up absolute bottom-full left-0 z-30 mb-2 w-40 rounded-xl border p-1 shadow-xl">
-                <button
-                  type="button"
-                  onClick={() => openPicker(imageInputRef)}
-                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-medium transition hover:bg-[var(--color-hover,rgba(148,163,184,0.12))]"
-                >
-                  <ImageIcon className="h-3.5 w-3.5 text-sky-400" />
-                  <span>图片 / 相册</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => openPicker(fileInputRef)}
-                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-medium transition hover:bg-[var(--color-hover,rgba(148,163,184,0.12))]"
-                >
-                  <FileText className="h-3.5 w-3.5 text-[var(--okw-accent,#6366f1)]" />
-                  <span>选择文件</span>
-                </button>
-              </div>
-            )}
-            <button
-              type="button"
-              disabled={disabled || sending}
-              onClick={() => setAttachMenuOpen((v) => !v)}
-              className="okw-pill flex h-8 w-8 items-center justify-center rounded-full border transition disabled:cursor-not-allowed disabled:opacity-40"
-              title="添加图片或文件附件"
-              aria-label="添加图片或文件附件"
-              aria-expanded={attachMenuOpen}
-            >
-              <Paperclip className="h-3.5 w-3.5" />
-            </button>
-          </div>
-
-          <div className="grid max-h-32 min-w-0 flex-1 grid-cols-1 sm:max-h-44">
-            <div
-              aria-hidden="true"
-              className="pointer-events-none invisible col-start-1 row-start-1 max-h-32 min-w-0 select-none overflow-hidden whitespace-pre-wrap break-words py-1.5 text-sm leading-5 sm:max-h-44"
-            >
-              {mirrorText}
+          {/* Pending Attachment Previews (click image thumbnail to view original; click text file to preview) */}
+          {attachments.length > 0 && (
+            <div className="agy-composer-attachments mb-2 flex flex-wrap items-center gap-2">
+              {attachments.map((att) =>
+                att.kind === 'image' && att.previewUrl ? (
+                  <div key={att.id} className="group relative">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onPreviewImage({
+                          src: att.previewUrl!,
+                          name: att.file.name,
+                          size: att.file.size,
+                        })
+                      }
+                      className="block overflow-hidden rounded-lg border border-slate-300 transition hover:ring-2 hover:ring-indigo-500/50 dark:border-slate-700"
+                      title="点击查看原图"
+                      aria-label={`查看原图：${att.file.name}`}
+                    >
+                      <img
+                        src={att.previewUrl}
+                        alt={att.file.name || 'image'}
+                        className="h-16 w-16 object-cover"
+                      />
+                    </button>
+                    <button
+                      type="button"
+                      disabled={sending}
+                      onClick={() => removeAttachment(att.id)}
+                      className="absolute -top-1.5 -right-1.5 flex h-5 w-5 items-center justify-center rounded-full bg-slate-900 text-white shadow disabled:cursor-not-allowed disabled:opacity-40"
+                      aria-label="移除图片"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </div>
+                ) : (
+                  <div
+                    key={att.id}
+                    className="flex max-w-[220px] items-center gap-1.5 rounded-xl border border-slate-300 bg-slate-100/90 py-1.5 pr-1.5 pl-2.5 text-xs text-slate-700 dark:border-slate-700 dark:bg-slate-800/80 dark:text-slate-200"
+                  >
+                    <button
+                      type="button"
+                      onClick={(e) => void previewPendingFile(att.file, e.currentTarget.parentElement ?? e.currentTarget)}
+                      className="flex min-w-0 flex-1 items-center gap-1.5 text-left hover:text-indigo-600 dark:hover:text-indigo-300"
+                      title="点击预览文本附件"
+                    >
+                      <FileText className="h-3.5 w-3.5 shrink-0 text-indigo-500 dark:text-indigo-400" />
+                      <div className="min-w-0">
+                        <div className="truncate font-medium">{att.file.name}</div>
+                        <div className="font-mono text-[10px] text-slate-400">{formatFileSize(att.file.size)}</div>
+                      </div>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={sending}
+                      onClick={() => removeAttachment(att.id)}
+                      className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-slate-400 transition hover:bg-slate-200 hover:text-slate-700 disabled:cursor-not-allowed disabled:opacity-40 dark:hover:bg-slate-700 dark:hover:text-white"
+                      aria-label={`移除附件 ${att.file.name}`}
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </div>
+                )
+              )}
             </div>
-            <textarea
-              ref={textareaRef}
-              rows={1}
-              enterKeyHint={isTouchDevice ? 'enter' : 'send'}
-              value={text}
-              onChange={handleChange}
-              onKeyDown={handleKeyDown}
-              onPaste={handlePaste}
-              onFocus={() => {
-                if (isTouchDevice && typeof window !== 'undefined') {
-                  window.setTimeout(() => window.scrollTo(0, 0), 80);
-                }
-              }}
-              disabled={disabled}
-              readOnly={sending}
-              placeholder={
-                isRunning
-                  ? '运行中：输入内容可实时插话纠偏，或点右侧停止...'
-                  : isTouchDevice
-                    ? '输入任务、/指令 或 @文件...（回车换行，点右侧按钮发送）'
-                    : '输入任务、/指令 或 @文件...（Enter 发送，Shift+Enter 换行）'
-              }
-              className="col-start-1 row-start-1 h-full max-h-32 min-w-0 w-full resize-none overflow-y-auto bg-transparent py-1.5 text-sm leading-5 outline-none placeholder:opacity-45 sm:max-h-44"
-            />
-          </div>
+          )}
 
-          <div className="flex shrink-0 items-center gap-1.5">
-            {isRunning && (
+          <div className="okw-composer-card agy-composer-input contents sm:flex sm:items-end sm:gap-2 sm:rounded-[15px] sm:border sm:px-3 sm:py-2.5 sm:transition">
+            <input
+              ref={imageInputRef}
+              type="file"
+              accept="image/*"
+              multiple
+              className="hidden"
+              onChange={(e) => {
+                if (e.target.files) addFiles(e.target.files);
+                e.target.value = '';
+                triggerViewportResync();
+              }}
+            />
+            <input
+              ref={fileInputRef}
+              type="file"
+              multiple
+              className="hidden"
+              onChange={(e) => {
+                if (e.target.files) addFiles(e.target.files);
+                e.target.value = '';
+                triggerViewportResync();
+              }}
+            />
+
+            <div ref={attachMenuRef} className="agy-composer-attach relative shrink-0">
+              {attachMenuOpen && (
+                <div className="okw-menu agy-pop-up absolute bottom-full left-0 z-30 mb-2 w-40 rounded-xl border p-1 shadow-xl">
+                  <button
+                    type="button"
+                    onClick={() => openPicker(imageInputRef)}
+                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-medium transition hover:bg-[var(--color-hover,rgba(148,163,184,0.12))]"
+                  >
+                    <ImageIcon className="h-3.5 w-3.5 text-sky-400" />
+                    <span>图片 / 相册</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => openPicker(fileInputRef)}
+                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-medium transition hover:bg-[var(--color-hover,rgba(148,163,184,0.12))]"
+                  >
+                    <FileText className="h-3.5 w-3.5 text-[var(--okw-accent,#6366f1)]" />
+                    <span>选择文件</span>
+                  </button>
+                </div>
+              )}
               <button
                 type="button"
-                onClick={onCancel}
-                className="flex h-8 items-center gap-1 rounded-xl bg-rose-600 px-2.5 text-xs font-medium text-white transition hover:bg-rose-500"
-                title="中断当前任务"
+                disabled={disabled || sending}
+                onClick={() => setAttachMenuOpen((v) => !v)}
+                className="okw-pill agy-attach-trigger flex size-11 items-center justify-center rounded-full border transition disabled:cursor-not-allowed disabled:opacity-40 sm:size-8"
+                title="添加图片或文件附件"
+                aria-label="添加图片或文件附件"
+                aria-expanded={attachMenuOpen}
               >
-                <Square className="h-3 w-3 fill-current" />
-                <span className="hidden sm:inline">停止</span>
+                <Paperclip className="h-3.5 w-3.5" />
               </button>
-            )}
+            </div>
 
-            <button
-              type="button"
-              onClick={() => void handleSend()}
-              disabled={disabled || sending || (!text.trim() && attachments.length === 0)}
-              className="okw-send-btn flex h-9 w-9 items-center justify-center rounded-full shadow-sm transition active:scale-95 disabled:cursor-not-allowed"
-              title={isRunning ? '插话纠偏 (Steer)' : '发送'}
-              aria-label={sending ? '发送中' : isRunning ? '插话' : '发送'}
-            >
-              <Send className="h-4 w-4 -translate-x-0.5 translate-y-0.25" />
-            </button>
+            <div className="agy-composer-editor grid max-h-32 min-w-0 flex-1 grid-cols-1 sm:max-h-44">
+              <div
+                aria-hidden="true"
+                className="pointer-events-none invisible col-start-1 row-start-1 max-h-32 min-w-0 select-none overflow-hidden whitespace-pre-wrap break-words py-1.5 text-base leading-5 sm:max-h-44 sm:text-sm"
+              >
+                {mirrorText}
+              </div>
+              <textarea
+                ref={textareaRef}
+                rows={1}
+                enterKeyHint={isTouchDevice ? 'enter' : 'send'}
+                value={text}
+                onChange={handleChange}
+                onKeyDown={handleKeyDown}
+                onPaste={handlePaste}
+                onFocus={() => {
+                  if (isTouchDevice && typeof window !== 'undefined') {
+                    window.setTimeout(() => window.scrollTo(0, 0), 80);
+                  }
+                }}
+                disabled={disabled}
+                readOnly={sending}
+                aria-label="消息"
+                placeholder={composerPlaceholder(isNarrow, isRunning, isTouchDevice)}
+                className="col-start-1 row-start-1 h-full max-h-32 min-w-0 w-full resize-none overflow-y-auto bg-transparent py-1.5 text-base leading-5 outline-none placeholder:opacity-55 sm:max-h-44 sm:text-sm sm:placeholder:opacity-45"
+              />
+            </div>
+
+            <div className="agy-composer-actions flex shrink-0 items-center gap-1 sm:gap-1.5">
+              {isRunning && (
+                <button
+                  type="button"
+                  onClick={onCancel}
+                  className="flex h-11 min-w-11 items-center justify-center gap-1 rounded-xl bg-rose-600 px-2.5 text-xs font-medium text-white transition hover:bg-rose-500 sm:h-8 sm:min-w-0"
+                  title="中断当前任务"
+                  aria-label="中断当前任务"
+                >
+                  <Square className="h-3 w-3 fill-current" aria-hidden="true" />
+                  <span className="hidden sm:inline">停止</span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={() => void handleSend()}
+                disabled={disabled || sending || (!text.trim() && attachments.length === 0)}
+                className="okw-send-btn flex size-11 items-center justify-center rounded-full shadow-sm transition active:scale-95 disabled:cursor-not-allowed sm:size-9"
+                title={isRunning ? '插话纠偏 (Steer)' : '发送'}
+                aria-label={sending ? '发送中' : isRunning ? '插话' : '发送'}
+              >
+                <Send className="h-4 w-4 -translate-x-0.5 translate-y-0.25" aria-hidden="true" />
+              </button>
+            </div>
           </div>
         </div>
       </div>

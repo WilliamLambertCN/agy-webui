@@ -80,6 +80,8 @@ const sessions = new SessionManager(acp, workspaces, {
   applyCliPermissions: config.applyCliPermissions,
   attachments,
   turnMetrics,
+  sessionLabelsPath: path.join(config.projectRoot, '.agy-webui.session-labels.json'),
+  compactionHistoryPath: path.join(config.projectRoot, '.agy-webui.compactions.json'),
   bootId,
   isSocketAuthorized: (ws) => wsSessionGuard.isSocketAuthorized(ws),
   onTurnFinished: () => {

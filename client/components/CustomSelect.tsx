@@ -93,6 +93,7 @@ export function CustomSelect({
   }, [open, options, activeIdx, onChange]);
 
   const current = options.find((o) => o.value === value);
+  const label = current?.label || placeholder;
 
   return (
     <div ref={rootRef} className={`relative ${wrapperClassName}`}>
@@ -100,20 +101,24 @@ export function CustomSelect({
         type="button"
         onClick={toggleOpen}
         aria-label={ariaLabel}
+        aria-description={label}
+        title={label}
         aria-haspopup="listbox"
         aria-expanded={open}
         className={`okw-pill inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] font-medium transition active:scale-[0.98] ${
           open ? 'border-[var(--okw-accent-line,#6366f1)]' : ''
         } ${triggerClassName}`}
       >
-        {icon && <span className="shrink-0 text-[var(--okw-accent,#6366f1)]">{icon}</span>}
+        {icon && <span data-select-icon aria-hidden="true" className="shrink-0 text-[var(--okw-accent,#6366f1)]">{icon}</span>}
         {prefix && (
           <span className={`shrink-0 opacity-55 ${hidePrefixOnMobile ? 'hidden sm:inline' : ''}`}>
             {prefix}
           </span>
         )}
-        <span className="min-w-0 truncate">{current?.label || placeholder}</span>
+        <span data-select-value className="min-w-0 truncate">{label}</span>
         <ChevronDown
+          data-select-chevron
+          aria-hidden="true"
           className={`h-3 w-3 shrink-0 opacity-55 transition-transform duration-150 ${
             open ? 'rotate-180 text-[var(--okw-accent,#6366f1)] opacity-100' : ''
           }`}
@@ -153,7 +158,7 @@ export function CustomSelect({
                 }`}
               >
                 <div className="min-w-0 flex-1">
-                  <div className="truncate text-xs font-medium">{opt.label}</div>
+                  <div data-option-label className="truncate text-xs font-medium">{opt.label}</div>
                   {opt.description && (
                     <div className="mt-0.5 line-clamp-2 text-[10px] leading-snug opacity-55">
                       {opt.description}

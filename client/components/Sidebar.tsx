@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   AlertTriangle,
@@ -23,16 +23,19 @@ import {
 } from 'lucide-react';
 import type { SessionSummary, UsageSummary, WorkspaceBrowseResponse, WorkspaceInfo } from '@shared/protocol';
 import type { InfoModalTab } from '../hooks/useAgyWebUI';
+import { useSessionRowPreferences, type SessionRowPreferences } from '../hooks/useSessionRowPreferences';
 import { api } from '../lib/api';
 import {
-  formatRelativeTime,
   formatResetCountdown,
   quotaBarClass,
   quotaColorClass,
 } from '../lib/format';
 import { OKW_THEMES, type OkwThemeId } from '../lib/theme';
 import { OkwHexMark } from './OkwHexMark';
+import { SessionRow, type SessionMenuAnchor } from './SessionRow';
+import { SessionRowActions, type SessionMenuTarget, type SessionOperations } from './SessionRowActions';
 
+const NO_PREFERENCES: SessionRowPreferences = {};
 const SIDEBAR_VIEW_STORAGE_KEY = 'agy_webui.sidebar_view_mode';
 const COLLAPSED_GROUPS_STORAGE_KEY = 'agy_webui.collapsed_groups';
 
@@ -57,8 +60,65 @@ function readCollapsedGroups(): Set<string> {
   }
 }
 
-function isPlainLeftClick(e: React.MouseEvent<HTMLAnchorElement>): boolean {
-  return e.button === 0 && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey;
+function matchesSession(session: SessionSummary, query: string) {
+  return [session.title, session.workspaceName, session.cwd, session.sessionId]
+    .some((text) => text.toLowerCase().includes(query));
+}
+
+function useSessionList(sessions: SessionSummary[], query: string, visible: boolean, activeId: string | null) {
+  const { preferences, update } = useSessionRowPreferences(activeId);
+  const [showDone, setShowDone] = useState(false);
+  const [target, setTarget] = useState<SessionMenuTarget | null>(null);
+  const menuId = useId();
+  const dismiss = useCallback(() => setTarget(null), []);
+  useEffect(() => { if (!visible) dismiss(); }, [visible, dismiss]);
+  const filtered = useMemo(() => {
+    const normalizedQuery = query.trim().toLowerCase();
+    return sessions.filter((session) =>
+      Boolean(preferences.get(session.sessionId)?.done) === showDone && matchesSession(session, normalizedQuery)
+    ).sort((a, b) => Number(Boolean(preferences.get(b.sessionId)?.pinned)) - Number(Boolean(preferences.get(a.sessionId)?.pinned)));
+  }, [sessions, preferences, query, showDone]);
+  const menuSession = filtered.find((session) => session.sessionId === target?.id);
+  const open = (id: string, anchor: SessionMenuAnchor) => {
+    setTarget((previous) => {
+      if (!anchor.point && previous?.anchor.trigger === anchor.trigger) return null;
+      return { id, anchor };
+    });
+  };
+  return { filtered, preferences, update, showDone, setShowDone, target, menuId, menuSession, open, dismiss };
+}
+
+function SessionListScope({ viewMode, showAll, workspaceName, showDone, onToggleShowAll, onToggleDone }: {
+  viewMode: SidebarViewMode;
+  showAll: boolean;
+  workspaceName: string;
+  showDone: boolean;
+  onToggleShowAll: (all: boolean) => void;
+  onToggleDone: () => void;
+}) {
+  return (
+    <div className="flex min-w-0 items-center gap-0.5">
+      {viewMode === 'flat' && (
+        <button
+          type="button"
+          onClick={() => onToggleShowAll(!showAll)}
+          className="min-w-0 truncate rounded px-1.5 py-0.5 text-[10px] opacity-60 transition hover:bg-[var(--color-hover,rgba(148,163,184,0.12))] hover:opacity-100"
+          title={showAll ? '点击仅看当前项目' : '点击查看全部项目'}
+        >
+          {showAll ? '全部项目' : workspaceName}
+        </button>
+      )}
+      <button
+        type="button"
+        aria-pressed={showDone}
+        title={showDone ? '查看进行中的会话' : '查看已完成的会话'}
+        onClick={onToggleDone}
+        className="shrink-0 rounded px-1.5 py-0.5 text-[11px] opacity-65 hover:bg-[var(--color-hover,rgba(148,163,184,0.12))] hover:opacity-100 aria-pressed:bg-[var(--color-hover,rgba(148,163,184,0.12))] aria-pressed:opacity-100"
+      >
+        已完成
+      </button>
+    </div>
+  );
 }
 
 interface SidebarProps {
@@ -81,6 +141,7 @@ interface SidebarProps {
   onRefreshSessions: () => void;
   onCreateSession: (cwdOverride?: string) => void;
   onOpenSession: (sessionId: string, cwd: string) => void;
+  sessionOperations: SessionOperations;
   usage: UsageSummary | null;
   usageLoading: boolean;
   onRefreshUsage: () => void;
@@ -127,6 +188,7 @@ export function Sidebar({
   onRefreshSessions,
   onCreateSession,
   onOpenSession,
+  sessionOperations,
   usage,
   usageLoading,
   onRefreshUsage,
@@ -182,17 +244,10 @@ export function Sidebar({
     });
   };
 
-  const filteredSessions = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    if (!q) return sessions;
-    return sessions.filter(
-      (s) =>
-        s.title.toLowerCase().includes(q) ||
-        s.workspaceName.toLowerCase().includes(q) ||
-        s.cwd.toLowerCase().includes(q) ||
-        s.sessionId.toLowerCase().includes(q)
-    );
-  }, [sessions, query]);
+  const sidebarVisible = isDesktop ? !desktopCollapsed : open;
+  const sessionList = useSessionList(sessions, query, sidebarVisible, activeSessionId);
+  const filteredSessions = sessionList.filtered;
+  const menuPreferences = sessionList.preferences.get(sessionList.target?.id ?? '') ?? NO_PREFERENCES;
 
   const projectGroups = useMemo(() => {
     const map = new Map<
@@ -289,43 +344,24 @@ export function Sidebar({
     }
   };
 
-  const renderSessionRow = (s: SessionSummary, showWorkspaceSubtitle = false) => {
-    const isActive = s.sessionId === activeSessionId;
-    return (
-      <a
-        key={s.sessionId}
-        href={`#s=${encodeURIComponent(s.sessionId)}`}
-        aria-current={isActive ? 'page' : undefined}
-        onClick={(e) => {
-          if (!isPlainLeftClick(e)) return;
-          e.preventDefault();
-          onOpenSession(s.sessionId, s.cwd);
-          onClose();
-        }}
-        className={`okw-session-row group flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left transition ${
-          isActive ? 'okw-session-active' : ''
-        }`}
-      >
-        <div className="min-w-0 flex-1">
-          <div className="flex items-center gap-1.5">
-            {s.isRunning && (
-              <span className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-emerald-400" title="运行中" />
-            )}
-            {Boolean(s.pendingPermissionCount || s.pendingElicitationCount) && (
-              <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-amber-400" title="待确认" />
-            )}
-            <span className="truncate text-[13px] font-medium leading-snug">{s.title}</span>
-          </div>
-          {showWorkspaceSubtitle && (
-            <div className="mt-0.5 truncate text-[10px] opacity-55">{s.workspaceName}</div>
-          )}
-        </div>
-        <span className="shrink-0 font-mono text-[11px] opacity-50">
-          {formatRelativeTime(s.updatedAt)}
-        </span>
-      </a>
-    );
-  };
+  const renderSessionRow = (session: SessionSummary, showWorkspace = false) => (
+    <SessionRow
+      key={session.sessionId}
+      session={session}
+      preferences={sessionList.preferences.get(session.sessionId) ?? NO_PREFERENCES}
+      active={session.sessionId === activeSessionId}
+      showWorkspace={showWorkspace}
+      menuId={sessionList.menuId}
+      menuOpen={session.sessionId === sessionList.menuSession?.sessionId}
+      onOpen={() => {
+        sessionList.update(session.sessionId, { unread: false });
+        onOpenSession(session.sessionId, session.cwd);
+        onClose();
+      }}
+      onMenu={(anchor) => sessionList.open(session.sessionId, anchor)}
+      onUpdate={(patch) => sessionList.update(session.sessionId, patch)}
+    />
+  );
 
   const g5h = usage?.gemini5h;
   const g7d = usage?.geminiWeekly;
@@ -475,16 +511,14 @@ export function Sidebar({
             </button>
           </div>
 
-          {viewMode === 'flat' && (
-            <button
-              type="button"
-              onClick={() => onToggleShowAll(!showAllWorkspacesSessions)}
-              className="rounded px-1.5 py-0.5 text-[10px] opacity-60 transition hover:bg-[var(--color-hover,rgba(148,163,184,0.12))] hover:opacity-100"
-              title={showAllWorkspacesSessions ? '点击仅看当前项目' : '点击查看全部项目'}
-            >
-              {showAllWorkspacesSessions ? '全部项目' : activeWsName}
-            </button>
-          )}
+          <SessionListScope
+            viewMode={viewMode}
+            showAll={showAllWorkspacesSessions}
+            workspaceName={activeWsName}
+            showDone={sessionList.showDone}
+            onToggleShowAll={onToggleShowAll}
+            onToggleDone={() => sessionList.setShowDone((show) => !show)}
+          />
         </div>
       </div>
 
@@ -826,46 +860,51 @@ export function Sidebar({
       document.body
     );
 
-  if (isDesktop) {
-    return (
-      <>
-        <div
-          className={`h-full shrink-0 overflow-hidden transition-[width] duration-200 ease-out ${
-            desktopCollapsed ? 'w-0' : 'w-[292px]'
-          }`}
-        >
-          {content}
-        </div>
-        {addWorkspaceModal}
-      </>
-    );
-  }
+  const sidebar = isDesktop ? (
+    <div
+      inert={desktopCollapsed}
+      className={`h-full shrink-0 overflow-hidden transition-[width] duration-200 ease-out ${
+        desktopCollapsed ? 'w-0' : 'w-[292px]'
+      }`}
+    >
+      {content}
+    </div>
+  ) : createPortal(
+    <div
+      ref={mobileOverlayRef}
+      className={`fixed inset-0 z-40 overflow-hidden transition-opacity duration-200 ease-out ${
+        open ? 'pointer-events-auto opacity-100' : 'pointer-events-none opacity-0'
+      }`}
+      aria-hidden={!open}
+    >
+      <div
+        className="fixed inset-0 bg-slate-950/60 backdrop-blur-xs transition-opacity duration-200"
+        onClick={onClose}
+      />
+      <div
+        className={`fixed inset-y-0 left-0 z-10 h-full shadow-2xl transition-transform duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] ${
+          open ? 'translate-x-0' : '-translate-x-full'
+        }`}
+      >
+        {content}
+      </div>
+    </div>,
+    document.body,
+  );
 
   return (
     <>
-      {createPortal(
-        <div
-          ref={mobileOverlayRef}
-          className={`fixed inset-0 z-40 overflow-hidden transition-opacity duration-200 ease-out ${
-            open ? 'pointer-events-auto opacity-100' : 'pointer-events-none opacity-0'
-          }`}
-          aria-hidden={!open}
-        >
-          <div
-            className="fixed inset-0 bg-slate-950/60 backdrop-blur-xs transition-opacity duration-200"
-            onClick={onClose}
-          />
-          <div
-            className={`fixed inset-y-0 left-0 z-10 h-full shadow-2xl transition-transform duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] ${
-              open ? 'translate-x-0' : '-translate-x-full'
-            }`}
-          >
-            {content}
-          </div>
-        </div>,
-        document.body
-      )}
+      {sidebar}
       {addWorkspaceModal}
+      <SessionRowActions
+        menuId={sessionList.menuId}
+        target={sessionList.target}
+        session={sessionList.menuSession}
+        preferences={menuPreferences}
+        operations={sessionOperations}
+        onDismiss={sessionList.dismiss}
+        onUpdate={sessionList.update}
+      />
     </>
   );
 }

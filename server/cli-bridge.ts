@@ -174,6 +174,26 @@ export class CliBridge {
     return this.inFlightModels;
   }
 
+  async previewConversationDeletion(sessionId: string): Promise<string> {
+    const { stdout } = await this.execAgy(['conversations', 'clean', '--dry-run', sessionId], { timeout: 10_000 }).catch((error: unknown) => {
+      throw new Error('CLI 无法预览此会话的删除；未删除任何内容', { cause: error });
+    });
+    const matches = parseConversationsListSizes(stdout);
+    const size = matches.get(sessionId);
+    if (matches.size !== 1 || !size || !/^Matched 1 conversation\(s\) to delete/m.test(stdout)) {
+      throw new Error('CLI 未能确认只匹配这一条会话');
+    }
+    return size;
+  }
+
+  async deleteConversation(sessionId: string): Promise<void> {
+    const { stdout } = await this.execAgy(['conversations', 'clean', '--yes', sessionId], { timeout: 15_000 }).catch((error: unknown) => {
+      throw new Error('CLI 未能删除此会话，请检查目标是否仍被其他终端打开；未自动重试', { cause: error });
+    });
+    this.cachedConversationSizes = null;
+    if (!/^Deleted 1 conversation\(s\),/m.test(stdout)) throw new Error('CLI 未确认删除了一条会话');
+  }
+
   private fetchConversationSizesRaw(): Promise<string> {
     return this.execAgy(['conversations', 'list', '--limit', '0'], {
       timeout: 8_000,

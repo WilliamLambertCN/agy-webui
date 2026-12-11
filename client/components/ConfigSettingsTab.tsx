@@ -462,7 +462,7 @@ export function ConfigSettingsTab({ configData, onSaved, onOpenThemePicker }: Co
             <div>
               <h3 className="text-sm font-semibold">模型上下文长度与自动压缩 (Context Window)</h3>
               <p className="text-[11px] opacity-65">
-                为单个模型或全局设定阈值；CLI 原生模型窗口由服务端固定（如 1M），超限后由 WebUI 在回合结束时自动总结并新建接续会话（也可随时发 /compact）
+                为单个模型或全局设定阈值。达到阈值时，WebUI 在原会话压缩模型上下文，保留会话 ID 和聊天记录；也可手动发 /compact。
               </p>
             </div>
           </div>
@@ -480,7 +480,7 @@ export function ConfigSettingsTab({ configData, onSaved, onOpenThemePicker }: Co
                 ? 'border-[var(--okw-accent-line,rgba(99,102,241,0.45))] bg-[var(--okw-selected,rgba(99,102,241,0.14))] text-[var(--okw-accent,#6366f1)]'
                 : 'border-slate-200/80 bg-white/40 opacity-75 dark:border-white/10 dark:bg-white/[0.03]'
             }`}
-            title="开启后，当某个会话在单轮结束时上下文已达到此处设置的上限，WebUI 会自动执行 /compact 总结并开启新轻量会话接续（不打断进行中的任务）"
+            title="开启后，达到阈值时在工具结束后、回合结束时或下次发送前调用原生 /compact；不新建会话"
           >
             <span>{draft.autoCompact ? '超限自动压缩：开' : '超限自动压缩：关'}</span>
           </button>

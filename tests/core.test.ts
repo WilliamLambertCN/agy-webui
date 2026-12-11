@@ -14,7 +14,7 @@ import { api, ApiError } from '../client/lib/api.js';
 import { resolveNextChatPinnedState, resolvePrependScrollAction } from '../client/lib/chatScroll.js';
 import { computeCtrlLeftAcrossNewline } from '../client/lib/composerKeys.js';
 import { buildElicitationContent } from '../client/lib/elicitation.js';
-import { formatToolCardTitle, parseFileLinkHref, toDisplayRelativePath } from '../client/lib/fileLinks.js';
+import { formatToolCardTitle, parseFileLinkHref, parseImageLinkHref, toDisplayRelativePath } from '../client/lib/fileLinks.js';
 import {
   computeNextQuotaTimerDelayMs,
   formatDuration,
@@ -338,6 +338,18 @@ test('R03 & R25: isSensitiveFileName/Path blocks secrets & symlinks, and readFil
     }
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('parseImageLinkHref resolves local image links without treating web URLs as filesystem paths', () => {
+  assert.equal(parseImageLinkHref('file:///D:/Work/%E6%88%AA%E5%9B%BE%20%231.JPG')?.path, 'D:/Work/截图 #1.JPG');
+  assert.deepEqual(parseImageLinkHref('assets/poster%20one.jpg', undefined, 'D:/Work'), {
+    path: 'assets/poster one.jpg', cwd: 'D:/Work',
+  });
+  assert.equal(parseImageLinkHref('../assets/photo.png', '/repo/docs/readme.md', '/repo')?.path, '/repo/assets/photo.png');
+  assert.equal(parseImageLinkHref('D:/Work/photo.PNG', undefined, 'D:/Work')?.path, 'D:/Work/photo.PNG');
+  for (const url of ['https://example.org/a.png', '//example.org/a.png', 'javascript:a.png', 'file:///tmp/movie.mp4', '#a.png', './a.svg']) {
+    assert.equal(parseImageLinkHref(url, undefined, '/repo'), null, url);
   }
 });
 

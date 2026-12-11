@@ -16,7 +16,7 @@ interface ElicitationBarProps {
     action: 'accept' | 'decline' | 'cancel',
     content?: Record<string, unknown>
   ) => void;
-  onJumpToSession: (sessionId: string) => void;
+  onJumpToSession?: (sessionId: string) => void;
 }
 
 export function ElicitationBar({
@@ -32,7 +32,7 @@ export function ElicitationBar({
 
   return (
     <div className="agy-slide-up flex min-h-0 max-h-[82%] shrink flex-col gap-2 overflow-y-auto border-t border-indigo-500/30 bg-indigo-500/8 px-3 py-2 sm:px-6 sm:py-2.5">
-      {otherItems.length > 0 && (
+      {onJumpToSession && otherItems.length > 0 && (
         <div className="mx-auto flex w-full max-w-4xl shrink-0 items-center justify-between gap-2 rounded-xl border border-indigo-500/40 bg-indigo-500/15 px-3 py-2 text-xs text-indigo-800 dark:text-indigo-200">
           <div className="flex items-center gap-2">
             <HelpCircle className="h-4 w-4 shrink-0 text-indigo-500" />

@@ -3,7 +3,6 @@ import type {
   ChatMessage,
   CliCommandResult,
   ClientWsMessage,
-  CompactSessionResponse,
   ConfigResponse,
   EditableConfigPayload,
   FilePreviewResponse,
@@ -162,22 +161,24 @@ export const api = {
         ...(clientRequestId ? { clientRequestId } : {}),
       }),
     }),
-  forkSession: (payload: {
-    parentSessionId?: string;
-    cwd: string;
-    model?: string;
-    thoughtLevel?: string;
-    mode?: string;
-  }) =>
-    fetchJson<SessionSnapshot & { forked?: boolean }>('/api/sessions/fork', {
-      method: 'POST',
-      body: JSON.stringify(payload),
+  forkSession: (sessionId: string) =>
+    fetchJson<SessionSnapshot>(`/api/sessions/${encodeURIComponent(sessionId)}/fork`, { method: 'POST' }),
+  renameSession: (sessionId: string, title: string) =>
+    fetchJson<{ title: string }>(`/api/sessions/${encodeURIComponent(sessionId)}/name`, {
+      method: 'PUT',
+      body: JSON.stringify({ title }),
     }),
-  compactSession: (sessionId: string, cwd?: string) =>
-    fetchJson<CompactSessionResponse>(`/api/sessions/${encodeURIComponent(sessionId)}/compact`, {
+  previewSessionDeletion: (sessionId: string) =>
+    fetchJson<{ size: string }>(`/api/sessions/${encodeURIComponent(sessionId)}/delete-preview`),
+  deleteSession: (sessionId: string) =>
+    fetchJson<{ ok: true }>(`/api/sessions/${encodeURIComponent(sessionId)}`, { method: 'DELETE' }),
+  createSideChat: (sessionId: string, preferredConfig: { model?: string; thoughtLevel?: string }) =>
+    fetchJson<SessionSnapshot>(`/api/sessions/${encodeURIComponent(sessionId)}/side-chat`, {
       method: 'POST',
-      body: JSON.stringify(cwd ? { cwd } : {}),
+      body: JSON.stringify({ preferredConfig }),
     }),
+  compactSession: (sessionId: string) =>
+    fetchJson<{ ok: true; sessionId: string }>(`/api/sessions/${encodeURIComponent(sessionId)}/compact`, { method: 'POST' }),
   loadSession: (
     sessionId: string,
     cwd?: string,

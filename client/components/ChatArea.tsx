@@ -13,7 +13,6 @@ import {
   Download,
   FileText,
   Film,
-  Image as ImageIcon,
   ListChecks,
   Loader2,
   MessageSquarePlus,
@@ -48,7 +47,9 @@ import {
   formatRequestMetricsSummary,
   formatTokens,
 } from '../lib/format';
+import { CompactionCard } from './CompactionCard';
 import type { ImagePreviewTarget } from './ImageLightbox';
+import { InlineImage } from './InlineImage';
 import { MarkdownContent } from './MarkdownContent';
 import { OkwHexMark } from './OkwHexMark';
 
@@ -76,9 +77,8 @@ function formatAssistantTimingLabel(opts: {
   const parts: string[] = [];
   if (timeText) parts.push(timeText);
   if (durText) {
-    const prefix = opts.isTurnFinal ? '总耗时' : '已耗时';
     const suffix = opts.isTurnFinal ? formatTurnStatusSuffix(opts.turnStatus) : '';
-    parts.push(`${prefix} ${durText}${suffix}`);
+    parts.push(opts.isTurnFinal ? `总:${durText}${suffix}` : `已耗时 ${durText}`);
   }
   return parts.join(' · ');
 }
@@ -176,7 +176,7 @@ function TimingPopover({
           e.stopPropagation();
           setPinnedOpen((v) => !v);
         }}
-        className={`inline-flex items-center gap-1 rounded px-1 py-0.5 text-[11px] tabular-nums transition hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200 ${
+        className={`agy-message-time inline-flex items-center gap-1 rounded px-1 py-0.5 text-[11px] tabular-nums transition hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200 ${
           emphasized
             ? 'font-medium text-slate-500 dark:text-slate-400'
             : 'text-slate-400 dark:text-slate-500'
@@ -291,22 +291,24 @@ function RequestMetricsLine({ metrics }: { metrics?: TurnRequestMetrics }) {
   const summary = formatRequestMetricsSummary(metrics);
 
   return (
-    <div ref={wrapRef} className="relative inline-flex max-w-full">
+    <div ref={wrapRef} className="agy-metrics-trigger relative inline-flex max-w-full">
       <button
         type="button"
         onClick={(e) => {
           e.stopPropagation();
           setPinnedOpen((v) => !v);
         }}
-        className="okw-request-metrics text-left transition hover:opacity-100"
+        className="okw-request-metrics whitespace-nowrap text-left transition hover:opacity-100 max-sm:min-h-8 sm:whitespace-normal"
         title="点击查看本轮 TTFT、TPS、缓存命中与 Token 明细"
+        aria-expanded={pinnedOpen}
       >
-        {summary}
+        <span className="sm:hidden">模型统计</span>
+        <span className="hidden sm:inline">{summary}</span>
       </button>
       {pinnedOpen && (
         <div
           role="tooltip"
-          className="absolute bottom-full left-0 z-30 mb-1.5 w-64 space-y-1 rounded-xl border border-slate-200 bg-white/95 p-2.5 text-[11px] text-slate-600 shadow-lg backdrop-blur dark:border-slate-700 dark:bg-slate-900/95 dark:text-slate-300"
+          className="agy-metrics-details absolute bottom-full left-0 z-30 mb-1.5 w-64 space-y-1 rounded-xl border border-slate-200 bg-white/95 p-2.5 text-[11px] text-slate-600 shadow-lg backdrop-blur dark:border-slate-700 dark:bg-slate-900/95 dark:text-slate-300"
         >
           <div className="font-medium text-slate-800 dark:text-slate-100">模型请求统计</div>
           {metrics.model && (
@@ -874,9 +876,9 @@ export function ChatArea({
         onTouchStart={handleUserScrollIntent}
         onWheel={handleUserScrollIntent}
         style={{ overflowAnchor: 'none' }}
-        className="h-full overflow-y-auto px-3 py-4 sm:px-6"
+        className="agy-chat-scroll h-full overflow-y-auto px-3 py-2 sm:px-6 sm:py-4"
       >
-        <div ref={contentRef} className="mx-auto max-w-4xl space-y-5 pb-6">
+        <div ref={contentRef} className="mx-auto max-w-4xl space-y-3 pb-2 sm:space-y-5 sm:pb-6">
           {session.messages.length > 0 && session.hasMoreMessages && (
             <div className="flex justify-center">
               <button
@@ -922,7 +924,9 @@ export function ChatArea({
               引用文件。
             </div>
           ) : (
-            session.messages.map((msg) => (
+            session.messages.map((msg) => msg.compaction ? (
+              <div key={msg.id} data-message-id={msg.id}><CompactionCard entry={msg.compaction} /></div>
+            ) : (
               <MessageBubble
                 key={msg.id}
                 sessionId={session.sessionId}
@@ -1017,7 +1021,7 @@ const MessageBubble = React.memo(function MessageBubble({
     const userTimeLabel = formatMessageTime(message.timestamp);
     return (
       <div data-message-id={message.id} className="flex flex-col items-end">
-        <div className="okw-user-bubble max-w-[90%] space-y-2 rounded-xl border px-4 py-2.5 text-sm shadow-xs selection:bg-blue-500/30 sm:max-w-[78%]">
+        <div className="okw-user-bubble max-w-[88%] space-y-2 rounded-xl border px-3 py-2 text-sm shadow-xs selection:bg-blue-500/30 sm:max-w-[78%] sm:px-4 sm:py-2.5">
           {message.blocks.map((block) => {
             if (block.kind === 'text') {
               return (
@@ -1033,36 +1037,15 @@ const MessageBubble = React.memo(function MessageBubble({
                   ? `data:${block.mimeType};base64,${block.data}`
                   : '';
               const downloadUrl = block.attachmentId ? api.getAttachmentUrl(block.attachmentId, true) : undefined;
-              const sizeStr = formatAttachmentSize(block.size);
+              const name = block.name || '图片附件';
               return (
-                <button
+                <InlineImage
                   key={block.id}
-                  type="button"
-                  disabled={!imgSrc}
-                  onClick={() => {
-                    if (!imgSrc) return;
-                    onPreviewImage({
-                      src: imgSrc,
-                      name: block.name || '图片附件',
-                      size: block.size,
-                      downloadUrl,
-                    });
-                  }}
-                  className="flex w-full max-w-xs items-center gap-2.5 rounded-xl border border-[#c7dffb] bg-white/80 px-3 py-2 text-left text-xs text-slate-800 transition hover:bg-white active:scale-[0.99] disabled:opacity-60 dark:border-[#2e456b] dark:bg-slate-900/65 dark:text-slate-100 dark:hover:bg-slate-900"
-                  title="点击懒加载查看原图"
-                >
-                  <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[#dcecfc] dark:bg-slate-800">
-                    <ImageIcon className="h-4 w-4 text-sky-600 dark:text-sky-400" />
-                  </div>
-                  <div className="min-w-0 flex-1">
-                    <div className="truncate font-medium">{block.name || '图片附件'}</div>
-                    <div className="mt-0.5 flex items-center gap-1.5 text-[10px] text-slate-500 dark:text-slate-400">
-                      {sizeStr && <span className="font-mono">{sizeStr}</span>}
-                      {sizeStr && <span className="opacity-50">·</span>}
-                      <span>点击查看原图</span>
-                    </div>
-                  </div>
-                </button>
+                  image={{ src: imgSrc, name, size: block.size, downloadUrl }}
+                  alt={name}
+                  caption={block.name}
+                  onOpen={onPreviewImage}
+                />
               );
             }
             if (block.kind === 'file') {
@@ -1188,9 +1171,9 @@ const MessageBubble = React.memo(function MessageBubble({
       : '';
 
   return (
-    <div data-message-id={message.id} className="relative space-y-2.5 pl-8 sm:pl-10">
-      <div className="absolute top-0.5 left-0">
-        <OkwHexMark className="h-6 w-6 sm:h-7 sm:w-7" />
+    <div data-message-id={message.id} className="agy-assistant-message relative min-w-0 space-y-2 ps-7 sm:space-y-2.5 sm:ps-10">
+      <div className="absolute start-0 top-0.5">
+        <OkwHexMark className="size-5 sm:size-7" />
       </div>
       {message.blocks.map((block) => {
         if (block.kind === 'thought') {
@@ -1241,7 +1224,7 @@ const MessageBubble = React.memo(function MessageBubble({
         return null;
       })}
       {(turnSummaryLabel || (!hasFinalTextCard && message.metrics)) && (
-        <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 px-1 pt-0.5">
+        <div className="agy-assistant-footer agy-turn-summary relative flex flex-wrap items-center gap-x-3 gap-y-0.5 px-1 pt-0.5">
           {turnSummaryLabel && (
             <TimingPopover
               kind="assistant"
@@ -1309,8 +1292,8 @@ const AssistantTextCard = React.memo(function AssistantTextCard({
       <div className="agy-md">
         <MarkdownContent text={text} onOpenFile={onOpenFile} onPreviewImage={onPreviewImage} cwd={cwd} />
       </div>
-      <div className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--color-line,rgba(148,163,184,0.16))] pt-1.5">
-        <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5">
+      <div className="agy-assistant-footer relative mt-0.5 flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 border-[var(--color-line,rgba(148,163,184,0.16))] sm:mt-2 sm:gap-2 sm:border-t sm:pt-1.5">
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 sm:gap-x-3">
           {timingLabel && (
             <TimingPopover
               kind="assistant"
@@ -1330,11 +1313,12 @@ const AssistantTextCard = React.memo(function AssistantTextCard({
         <button
           type="button"
           onClick={handleCopy}
-          className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] text-slate-400 transition hover:bg-slate-100 hover:text-slate-700 active:scale-95 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+          className="inline-flex items-center justify-center gap-1 rounded-md px-2 py-0.5 text-[11px] text-slate-400 transition hover:bg-slate-100 hover:text-slate-700 active:scale-95 max-sm:min-h-8 max-sm:min-w-11 dark:hover:bg-slate-800 dark:hover:text-slate-200"
           title="复制本条回复"
+          aria-label={copied ? '已复制' : '复制本条回复'}
         >
-          {copied ? <Check className="h-3 w-3 text-emerald-500" /> : <Copy className="h-3 w-3" />}
-          <span>{copied ? '已复制' : '复制'}</span>
+          {copied ? <Check className="h-3 w-3 text-emerald-500" aria-hidden="true" /> : <Copy className="h-3 w-3" aria-hidden="true" />}
+          <span className="hidden sm:inline">{copied ? '已复制' : '复制'}</span>
         </button>
       </div>
     </div>

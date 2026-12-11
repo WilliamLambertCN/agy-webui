@@ -395,6 +395,170 @@ html.dark:not([data-okw-theme]) .okw-session-row.okw-session-active {
   border: 1px solid rgba(129, 140, 248, 0.35);
   color: rgb(199 210 254);
 }
+.agy-session-row {
+  --row-action-size: 26px;
+  position: relative;
+}
+
+html:not([data-okw-theme]) .agy-session-row:not(.okw-session-active):hover {
+  background: rgb(148 163 184 / 0.13);
+}
+
+.agy-session-link {
+  padding: 8px 10px;
+}
+
+.agy-session-actions {
+  position: absolute;
+  inset-inline-end: 4px;
+  inset-block: 0;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.agy-session-actions > button {
+  display: grid;
+  place-items: center;
+  width: var(--row-action-size);
+  height: var(--row-action-size);
+  border-radius: 6px;
+  cursor: pointer;
+  color: var(--color-text-muted, currentColor);
+}
+
+.agy-session-actions > button:is(:hover, [aria-expanded='true']),
+.agy-session-menu button:hover:not(:disabled) {
+  background: var(--color-hover, rgb(148 163 184 / 0.16));
+  color: var(--color-text, currentColor);
+}
+
+.agy-session-actions svg,
+.agy-session-menu svg {
+  width: 15px;
+  height: 15px;
+  flex: none;
+}
+
+.agy-session-actions button:focus-visible,
+.agy-session-link:focus-visible,
+.agy-session-menu button:focus-visible {
+  outline: 2px solid var(--okw-accent, #6366f1);
+  outline-offset: -2px;
+}
+
+@media (min-width: 1024px) and (hover: hover) {
+  .agy-session-row:is(:hover, :has(:focus-visible), [data-menu-open]) .agy-session-actions {
+    opacity: 1;
+    pointer-events: auto;
+  }
+
+  .agy-session-row:is(:hover, :has(:focus-visible), [data-menu-open]) .agy-session-link {
+    padding-inline-end: calc(3 * var(--row-action-size) + 10px);
+  }
+
+  .agy-session-row:is(:hover, :has(:focus-visible), [data-menu-open]) .agy-session-time {
+    display: none;
+  }
+}
+
+@media (max-width: 1023px), (hover: none) {
+  .agy-session-row {
+    --row-action-size: 36px;
+  }
+
+  .agy-session-link {
+    padding-inline-end: 44px;
+  }
+
+  .agy-session-actions {
+    opacity: 1;
+    pointer-events: auto;
+  }
+
+  .agy-session-actions .agy-session-quick {
+    display: none;
+  }
+
+  .agy-session-time {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+}
+
+.agy-session-unread {
+  width: 6px;
+  height: 6px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--okw-accent, #6366f1);
+}
+
+.agy-session-menu {
+  position: fixed;
+  z-index: 65;
+  width: min(224px, calc(100vw - 16px));
+  max-height: calc(100dvh - 16px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 5px;
+  border: 1px solid;
+  border-radius: 12px;
+  box-shadow: 0 10px 28px rgb(0 0 0 / 0.25);
+  font-size: 13px;
+  line-height: 1.25;
+}
+
+html[data-okw-theme] .agy-session-menu {
+  background: var(--okw-menu);
+}
+
+.agy-session-menu button {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 30px;
+  padding: 0 9px;
+  border-radius: 6px;
+  text-align: start;
+  cursor: pointer;
+}
+
+.agy-session-menu svg {
+  opacity: 0.68;
+}
+
+.agy-session-menu button:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+
+.agy-session-menu hr {
+  margin: 4px 3px;
+  border-color: var(--color-line-strong, rgb(148 163 184 / 0.28));
+}
+
+.agy-session-menu button[data-danger] {
+  color: #b91c1c;
+}
+
+html.dark .agy-session-menu button[data-danger] {
+  color: #ff6b6b;
+}
+
+@media (pointer: coarse) {
+  .agy-session-menu button {
+    min-height: 38px;
+  }
+}
+
 html:not([data-okw-theme]) .okw-send-btn {
   background: rgb(79 70 229);
   color: #ffffff;
@@ -656,4 +820,255 @@ html:not([data-okw-theme]) .okw-send-btn:disabled {
   height: 100%;
   object-fit: contain;
   background: rgba(2, 6, 23, 0.88);
+}
+
+@media (width < 40rem) {
+  .agy-topbar-row,
+  .agy-chat-scroll,
+  .okw-composer-dock {
+    padding-inline-start: max(0.5rem, env(safe-area-inset-left));
+    padding-inline-end: max(0.5rem, env(safe-area-inset-right));
+  }
+
+  .agy-topbar-row {
+    box-sizing: content-box;
+    padding-block-start: env(safe-area-inset-top);
+  }
+
+  .okw-topbar .agy-topbar-side:not([aria-pressed='true']) {
+    background: transparent;
+    border-color: transparent;
+  }
+
+  .agy-session-details {
+    inset-block-start: calc(3.25rem + env(safe-area-inset-top));
+    inset-inline-start: max(0.5rem, env(safe-area-inset-left));
+    inset-inline-end: max(0.5rem, env(safe-area-inset-right));
+    max-block-size: calc(var(--app-height, 100dvh) - 3.75rem - env(safe-area-inset-top) - env(safe-area-inset-bottom));
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+
+  .agy-mobile-session-actions > button {
+    display: flex;
+    min-inline-size: 0;
+    min-block-size: 44px;
+    align-items: center;
+    gap: 0.375rem;
+    padding-inline: 0.5rem;
+    border: 1px solid var(--color-line, rgb(148 163 184 / 0.28));
+    border-radius: 0.625rem;
+    text-align: start;
+  }
+
+  .agy-mobile-session-actions > button:is(:hover, :focus-visible) {
+    background: var(--color-hover, rgb(148 163 184 / 0.12));
+  }
+
+  .agy-mobile-session-actions > button:disabled {
+    opacity: 0.5;
+  }
+
+  .agy-mobile-session-actions svg {
+    flex: none;
+    inline-size: 0.875rem;
+    block-size: 0.875rem;
+  }
+
+  html .okw-app-shell .agy-chat-scroll .okw-assistant-prose {
+    background: transparent;
+    border: 0;
+    padding: 0;
+  }
+
+  .agy-chat-scroll .okw-compaction-card > summary {
+    font-size: 0.8125rem;
+  }
+
+  html[data-okw-theme] .agy-chat-scroll .agy-message-time {
+    color: var(--color-text-muted);
+  }
+
+  .agy-chat-scroll [data-agy-file-link] {
+    max-inline-size: 100%;
+    overflow-wrap: anywhere;
+  }
+
+  .agy-assistant-footer .agy-metrics-trigger {
+    position: static;
+  }
+
+  .agy-metrics-details {
+    inset-inline-start: 0;
+    max-inline-size: 100%;
+  }
+
+  .agy-assistant-message:has(> .okw-assistant-prose + .agy-turn-summary) {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    row-gap: 0.375rem;
+
+    .agy-metrics-details {
+      max-inline-size: calc(100% + 2.75rem);
+    }
+
+    > :not(.absolute) {
+      grid-column: 1 / -1;
+      margin-block: 0;
+    }
+
+    > .okw-assistant-prose:has(+ .agy-turn-summary),
+    > .okw-assistant-prose:has(+ .agy-turn-summary) > .agy-assistant-footer {
+      display: contents;
+    }
+
+    > .okw-assistant-prose:has(+ .agy-turn-summary) > .agy-md,
+    > .okw-assistant-prose:has(+ .agy-turn-summary) .agy-assistant-footer > div {
+      grid-column: 1 / -1;
+    }
+
+    > .okw-assistant-prose:has(+ .agy-turn-summary) .agy-assistant-footer > div:empty {
+      display: none;
+    }
+
+    > .agy-turn-summary {
+      grid-column: 1;
+      order: 1;
+      align-self: center;
+    }
+
+    > .okw-assistant-prose:has(+ .agy-turn-summary) .agy-assistant-footer > button {
+      grid-column: 2;
+      order: 2;
+    }
+  }
+
+  .okw-composer-dock {
+    border-block-start: 0;
+    padding-block: 0.25rem max(0.5rem, env(safe-area-inset-bottom));
+  }
+
+  .agy-composer-frame {
+    position: relative;
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    align-items: center;
+    column-gap: 0.25rem;
+    border: 1px solid;
+    border-radius: 1rem;
+    padding: 0.25rem;
+  }
+
+  .agy-composer-attachments {
+    grid-area: 1 / 1 / 2 / -1;
+    max-inline-size: 100%;
+    margin-block-end: 0;
+    padding: 0.375rem 0.25rem 0.25rem;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+  }
+
+  .agy-composer-attachments > * {
+    flex-shrink: 0;
+  }
+
+  .agy-composer-editor {
+    --agy-typing-cap: min(8rem, max(2rem, calc(var(--app-height, 100dvh) * 0.34)));
+    grid-area: 2 / 1 / 3 / -1;
+    padding-inline: 0.5rem;
+  }
+
+  .agy-composer-editor,
+  .agy-composer-editor > * {
+    max-block-size: var(--agy-typing-cap);
+  }
+
+  html[data-keyboard-open='1'] .agy-composer-editor {
+    --agy-typing-cap: min(8rem, max(2rem, calc(var(--app-height, 100dvh) * 0.26)));
+  }
+
+  html[data-keyboard-open='1'] .agy-composer-attachments img {
+    inline-size: 2.5rem;
+    block-size: 2.5rem;
+  }
+
+  .agy-composer-attach {
+    grid-area: 3 / 1;
+  }
+
+  .agy-composer-actions {
+    grid-area: 3 / 3;
+  }
+
+  .agy-composer-options {
+    grid-area: 3 / 2;
+    container-type: inline-size;
+    flex-wrap: nowrap;
+    justify-content: flex-end;
+    gap: 0.125rem;
+    margin-block-end: 0;
+    min-inline-size: 0;
+  }
+
+  .agy-composer-options > div {
+    position: static;
+    min-inline-size: 44px;
+  }
+
+  .agy-model-select {
+    max-inline-size: 100%;
+  }
+
+  .agy-thought-select {
+    flex: 0 1 auto;
+    max-inline-size: 42%;
+  }
+
+  .agy-composer-options > div > button {
+    min-inline-size: 44px;
+    min-block-size: 44px;
+    max-inline-size: 100%;
+    justify-content: center;
+    padding-inline: 0.375rem;
+  }
+
+  .okw-composer-dock .agy-composer-options > div > button:not([aria-expanded='true']),
+  .okw-composer-dock .agy-attach-trigger:not([aria-expanded='true']) {
+    border-color: transparent;
+    background: transparent;
+  }
+
+  .agy-composer-options [data-select-chevron],
+  .agy-mode-select [data-select-value],
+  .agy-model-select [data-select-icon] {
+    display: none;
+  }
+
+  .agy-composer-options [role='listbox'] {
+    inset-inline: 0;
+    min-inline-size: 0;
+    max-inline-size: none;
+    max-block-size: min(16rem, calc(var(--app-height, 100dvh) * 0.45));
+  }
+
+  .agy-composer-options [role='option'] {
+    min-block-size: 44px;
+  }
+
+  .agy-composer-options [data-option-label] {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  @container (inline-size < 10.75rem) {
+    .agy-thought-select [data-select-icon] {
+      display: none;
+    }
+  }
+}
+
+.agy-composer-drag > .agy-composer-input,
+.agy-composer-drag.agy-composer-frame {
+  outline: 2px solid var(--okw-accent-line, #6366f1);
+  outline-offset: -2px;
 }

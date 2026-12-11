@@ -17,6 +17,7 @@ import {
   parseAgyModelsOutput,
   parseConversationsListSizes,
 } from '../server/cli-bridge.js';
+import { CompactionHistory } from '../server/compaction-history.js';
 import { normalizeWorkspacePath, type ServerConfig } from '../server/config.js';
 import { evaluateCliPermission } from '../server/permission-policy.js';
 import { createApiRouter } from '../server/routes.js';
@@ -4413,7 +4414,65 @@ test('R24-01 & R24-02: post-plan thought starts a fresh timed block and non-text
   }
 });
 
-test('SessionManager records TTFT, TPS, Cache Hit Rate & supports compactSession into a clean continuation session', async () => {
+async function writeNativeTranscript(brainRoot: string, sessionId: string, steps: object[]) {
+  const logs = path.join(brainRoot, sessionId, '.system_generated', 'logs');
+  await fs.mkdir(logs, { recursive: true });
+  await fs.appendFile(path.join(logs, 'transcript_full.jsonl'), steps.map((step) => JSON.stringify(step)).join('\n') + '\n');
+}
+
+function nativeCheckpoint(step_index: number, summary = 'Keep the reference code **QA-73F8**.') {
+  return {
+    step_index, type: 'CHECKPOINT', status: 'DONE', source: 'SYSTEM',
+    created_at: '2026-12-10T05:00:00Z', content: `# Resuming from a compaction\n<summary>\n${summary}\n</summary>`,
+    input_tokens: 1234, cache_read_tokens: 50000, output_tokens: 85,
+  };
+}
+
+test('CompactionHistory restores full native summaries in order and compares only ordinary model inputs', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-webui-checkpoint-history-'));
+  try {
+    const sid = '6929d609-c9ab-4fe3-ad70-58423769bf6a';
+    const metadata = path.join(root, 'automatic.json');
+    const makeUser = (step_index: number, content: string) => ({ step_index, content, type: 'USER_INPUT', source: 'USER_EXPLICIT' });
+    const model = (step_index: number, input_tokens: number, cache_read_tokens: number) => ({
+      step_index, type: 'PLANNER_RESPONSE', input_tokens, cache_read_tokens,
+    });
+    const summary = 'Code QA-73F8. ' + 'Long native summary. '.repeat(300);
+    const next = '/compact is a slash command. Continue the conversation.';
+    await writeNativeTranscript(root, sid, [
+      makeUser(0, 'first'), model(1, 50000, 200000), makeUser(2, '<USER_REQUEST>\n/compact\n</USER_REQUEST>'),
+      nativeCheckpoint(3, summary), makeUser(4, next), model(5, 11400, 20000),
+      { ...nativeCheckpoint(6), content: '# Resuming from a compaction\n\n# User Requests\n1. Long request\n<truncated 10898 bytes>\n\nNOTE: The output was truncated because it was too long. Use a more targeted query or a smaller range to get the information you need.' },
+    ]);
+    const dir = path.join(root, sid, '.system_generated', 'logs');
+    await fs.writeFile(path.join(dir, 'transcript.jsonl'), JSON.stringify({ ...nativeCheckpoint(3), content: 'Truncated' }) + '\n');
+    const history = new CompactionHistory([root], metadata);
+    const entries = await history.read(sid);
+    assert.equal(entries.length, 2);
+    assert.equal(entries[0].summary, summary.trim());
+    assert.equal(entries[0].tokensBefore, 250000);
+    assert.equal(entries[0].tokensAfter, 31400);
+    assert.equal(entries[1].tokensAfter, undefined);
+    assert.equal(entries[1].summary, undefined);
+    history.markAutomatic(history.toMessage(sid, entries[0]));
+    const replay = makeEmptyManagedState({ sessionId: sid, isReplaying: true });
+    for (const [role, text] of [['user', 'first'], ['agent', 'first answer'], ['user', '/compact'], ['user', next], ['agent', 'next answer'], ['user', '/compact']]) {
+      applyAcpSessionUpdate(replay, { sessionUpdate: `${role}_message_chunk`, content: { type: 'text', text } });
+    }
+    const restored = replay.messages;
+    const pending = await new CompactionHistory([root], metadata).restore(sid, restored);
+    assert.deepEqual(restored.map((m) => m.role), ['user', 'assistant', 'system', 'user', 'assistant', 'system']);
+    assert.equal(restored[2].id, `compact_${sid}_3`);
+    assert.equal(restored[2].compaction?.trigger, 'auto');
+    assert.deepEqual(restored[3].blocks.map((b) => b.kind === 'text' && b.text), [next]);
+    assert.equal(pending?.id, `compact_${sid}_6`);
+    assert.deepEqual(await history.read('../other'), []);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test('SessionManager records TTFT, TPS and cache hit rate and confirms each /compact using its native checkpoint', async () => {
   const { EventEmitter } = await import('node:events');
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-webui-metrics-compact-'));
   try {
@@ -4428,13 +4487,15 @@ test('SessionManager records TTFT, TPS, Cache Hit Rate & supports compactSession
     );
 
     const emitter = new EventEmitter();
-    let seq = 0;
+    const sid = 'a1c43608-e822-4c30-a308-ca5403de6a82';
+    let created = 0;
+    const compactIds: string[] = [];
     const acp = Object.assign(emitter, {
       async request(method: string, params: Record<string, unknown>) {
         if (method === 'session/new') {
-          seq += 1;
+          created += 1;
           return {
-            sessionId: seq === 1 ? 'sess-src-compact' : 'sess-new-compact',
+            sessionId: sid,
             modes: {
               currentModeId: 'auto',
               availableModes: [
@@ -4456,12 +4517,22 @@ test('SessionManager records TTFT, TPS, Cache Hit Rate & supports compactSession
         }
         if (method === 'session/prompt') {
           const targetSid = String(params.sessionId);
+          const [{ text }] = params.prompt as Array<{ text: string }>;
+          if (text === '/compact') {
+            compactIds.push(targetSid);
+            await writeNativeTranscript(tmpDir, sid, [nativeCheckpoint(compactIds.length + 1)]);
+            emitter.emit('notification', {
+              method: 'session/update',
+              params: { sessionId: targetSid, update: { sessionUpdate: 'user_message_chunk', content: { type: 'text', text } } },
+            });
+            return { stopReason: 'end_turn' };
+          }
           await new Promise((r) => setTimeout(r, 35));
           emitter.emit('notification', {
             method: 'session/update',
             params: {
               sessionId: targetSid,
-              update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Compacted summary ready.' } },
+              update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Analysis ready.' } },
             },
           });
           await new Promise((r) => setTimeout(r, 35));
@@ -4492,14 +4563,15 @@ test('SessionManager records TTFT, TPS, Cache Hit Rate & supports compactSession
       initialMetaWaitMs: 0,
       agySettingsPath: settingsPath,
       webuiSettingsPath,
+      brainRoots: [tmpDir],
       turnMetrics: store,
     });
 
     await mgr.createSession(tmpDir);
-    const turn = await mgr.acceptAndStartPrompt('sess-src-compact', 'Analyze repo');
+    const turn = await mgr.acceptAndStartPrompt(sid, 'Analyze repo');
     await turn.completion;
 
-    const snap = mgr.getCachedSnapshot('sess-src-compact')!;
+    const snap = mgr.getCachedSnapshot(sid)!;
     const assistantMsg = snap.messages.find((m) => m.role === 'assistant');
     assert.ok(assistantMsg?.metrics, 'Expected live TTFT/TPS/cache metrics on assistant message');
     assert.ok((assistantMsg.metrics.ttftMs ?? -1) >= 20);
@@ -4507,17 +4579,21 @@ test('SessionManager records TTFT, TPS, Cache Hit Rate & supports compactSession
     assert.equal(assistantMsg.metrics.cacheHitRate, 0.8);
     assert.equal(assistantMsg.metrics.outputTokens, 150);
 
-    // Compact idle session -> produces fresh continuation session
-    const compacted = await mgr.compactSession('sess-src-compact', tmpDir, false);
-    assert.equal(compacted.fromSessionId, 'sess-src-compact');
-    assert.equal(compacted.snapshot.sessionId, 'sess-new-compact');
-    assert.match(compacted.summaryText, /Compacted summary ready/);
+    await Promise.all([mgr.compactSession(snap.sessionId), mgr.compactSession(snap.sessionId)]);
+    await mgr.compactSession(snap.sessionId);
+    assert.deepEqual(compactIds, [snap.sessionId, snap.sessionId]);
+    assert.equal(created, 1);
+    const after = mgr.getCachedSnapshot(snap.sessionId)!;
+    assert.equal(after.cwd, snap.cwd);
+    assert.equal(after.isCompacting, false);
+    assert.deepEqual(after.messages.filter((m) => !m.compaction), snap.messages);
+    assert.deepEqual(after.messages.filter((m) => m.compaction).map((m) => m.id), [`compact_${sid}_2`, `compact_${sid}_3`]);
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });
 
-test('SessionManager pre-prompt auto-compacts already-overloaded session before forwarding new prompt', async () => {
+test('SessionManager auto-compacts an overloaded reloaded session before sending the prompt once to the original ID', async () => {
   const { EventEmitter } = await import('node:events');
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-webui-precompact-'));
   try {
@@ -4531,6 +4607,7 @@ test('SessionManager pre-prompt auto-compacts already-overloaded session before 
     );
 
     const emitter = new EventEmitter();
+    const sid = 'bc48e74f-2cb0-4f6d-97be-17a9a48fc530';
     const promptsBySession = new Map<string, string[]>();
     const acp = Object.assign(emitter, {
       async notify() {},
@@ -4540,7 +4617,7 @@ test('SessionManager pre-prompt auto-compacts already-overloaded session before 
             emitter.emit('notification', {
               method: 'session/update',
               params: {
-                sessionId: 'sess-overloaded',
+                sessionId: sid,
                 update: { sessionUpdate: 'usage_update', used: 15000, size: 1048576 },
               },
             });
@@ -4559,38 +4636,28 @@ test('SessionManager pre-prompt auto-compacts already-overloaded session before 
             ],
           };
         }
-        if (method === 'session/new') {
-          return {
-            sessionId: 'sess-fresh-pre',
-            modes: { currentModeId: 'auto', availableModes: [{ id: 'auto', name: 'Auto' }] },
-            configOptions: [
-              {
-                id: 'model',
-                name: 'Model',
-                category: 'model',
-                type: 'select',
-                currentValue: 'gemini-4-neon',
-                options: [{ value: 'gemini-4-neon', name: 'Gemini 4 Neon' }],
-              },
-            ],
-          };
-        }
+        assert.notEqual(method, 'session/new');
         if (method === 'session/prompt') {
           const targetSid = String(params.sessionId);
           const blocks = Array.isArray(params.prompt) ? (params.prompt as Array<{ text?: string }>) : [];
           const txt = blocks.map((b) => b.text || '').join('\n');
           promptsBySession.set(targetSid, [...(promptsBySession.get(targetSid) || []), txt]);
+          if (txt === '/compact') {
+            await writeNativeTranscript(tmpDir, sid, [
+              { step_index: 3, type: 'PLANNER_RESPONSE', input_tokens: 11000, cache_read_tokens: 4000 },
+              nativeCheckpoint(5),
+            ]);
+            return { stopReason: 'end_turn' };
+          }
+          await writeNativeTranscript(tmpDir, sid, [
+            { step_index: 6, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: txt },
+            { step_index: 7, type: 'PLANNER_RESPONSE', input_tokens: 2500, cache_read_tokens: 1300 },
+          ]);
           emitter.emit('notification', {
             method: 'session/update',
             params: {
               sessionId: targetSid,
-              update: {
-                sessionUpdate: 'agent_message_chunk',
-                content: {
-                  type: 'text',
-                  text: targetSid === 'sess-overloaded' ? 'Overloaded summary digest.' : 'Continued cleanly.',
-                },
-              },
+              update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Continued cleanly.' } },
             },
           });
           emitter.emit('notification', {
@@ -4599,7 +4666,7 @@ test('SessionManager pre-prompt auto-compacts already-overloaded session before 
               sessionId: targetSid,
               update: {
                 sessionUpdate: 'usage_update',
-                used: targetSid === 'sess-overloaded' ? 15500 : 3000,
+                used: 15500,
                 size: 1048576,
               },
             },
@@ -4621,6 +4688,7 @@ test('SessionManager pre-prompt auto-compacts already-overloaded session before 
       initialMetaWaitMs: 60,
       agySettingsPath: settingsPath,
       webuiSettingsPath,
+      brainRoots: [tmpDir],
     });
 
     const wsEvents: Array<Record<string, unknown>> = [];
@@ -4634,32 +4702,24 @@ test('SessionManager pre-prompt auto-compacts already-overloaded session before 
     };
     mgr.registerSocket(mockWs as never);
 
-    const loaded = await mgr.loadOrGetSession('sess-overloaded', tmpDir);
+    const loaded = await mgr.loadOrGetSession(sid, tmpDir);
+    await mgr.subscribe(mockWs as never, sid);
     assert.equal(loaded.usage?.used, 15000);
     assert.equal(loaded.usage?.size, 10000);
 
-    const turn = await mgr.acceptAndStartPrompt('sess-overloaded', '继续执行任务');
+    const turn = await mgr.acceptAndStartPrompt(sid, '继续执行任务');
     await turn.completion;
 
-    const deadline = Date.now() + 1500;
-    while (Date.now() < deadline) {
-      const freshSnap = mgr.getCachedSnapshot('sess-fresh-pre');
-      if (freshSnap && !freshSnap.isRunning && (promptsBySession.get('sess-fresh-pre')?.length ?? 0) >= 2) break;
-      await new Promise((r) => setTimeout(r, 15));
-    }
-
-    const oldPrompts = promptsBySession.get('sess-overloaded') || [];
-    assert.equal(oldPrompts.length, 1);
-    assert.ok(!oldPrompts.some((p) => p.includes('继续执行任务')), 'Overloaded session must not run user prompt directly');
-
-    const freshPrompts = promptsBySession.get('sess-fresh-pre') || [];
-    assert.equal(freshPrompts.length, 2);
-    assert.match(freshPrompts[0], /上下文压缩接续/);
-    assert.equal(freshPrompts[1], '继续执行任务');
-
-    const compactedEvt = wsEvents.find((e) => e.type === 'session_compacted');
-    assert.ok(compactedEvt, 'Expected session_compacted broadcast');
-    assert.equal(compactedEvt.fromSessionId, 'sess-overloaded');
+    assert.deepEqual([...promptsBySession], [[sid, ['/compact', '继续执行任务']]]);
+    assert.ok(wsEvents.every((e) => !e.sessionId || e.sessionId === sid));
+    assert.ok(wsEvents.some((e) => (e.patch as { kind?: string; isCompacting?: boolean })?.kind === 'compaction_state'));
+    const result = mgr.getCachedSnapshot(sid)!;
+    assert.deepEqual(result.messages.map((m) => m.role), ['system', 'user', 'assistant']);
+    assert.deepEqual(result.messages[0].compaction, {
+      trigger: 'auto', summary: 'Keep the reference code **QA-73F8**.', tokensBefore: 15000, tokensAfter: 3800,
+    });
+    assert.ok(wsEvents.some((e) => (e.patch as { kind?: string })?.kind === 'compaction_usage'));
+    assert.equal(result.isCompacting, false);
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
@@ -4679,7 +4739,8 @@ test('SessionManager pauses mid-turn between tools when live usage_update crosse
     );
 
     const emitter = new EventEmitter();
-    let seq = 0;
+    const sid = '619cde72-04b7-42db-a431-18597644eca0';
+    let created = 0;
     let cancelCalls = 0;
     let cancelCallsBeforeToolDone = -1;
     let resolveCancelledPrompt: ((val: { stopReason: string }) => void) | null = null;
@@ -4695,9 +4756,9 @@ test('SessionManager pauses mid-turn between tools when live usage_update crosse
       },
       async request(method: string, params: Record<string, unknown>) {
         if (method === 'session/new') {
-          seq += 1;
+          created += 1;
           return {
-            sessionId: seq === 1 ? 'sess-mid-old' : 'sess-mid-fresh',
+            sessionId: sid,
             modes: { currentModeId: 'auto', availableModes: [{ id: 'auto', name: 'Auto' }] },
             configOptions: [
               {
@@ -4719,7 +4780,11 @@ test('SessionManager pauses mid-turn between tools when live usage_update crosse
           list.push(txt);
           promptsBySession.set(targetSid, list);
 
-          if (targetSid === 'sess-mid-old' && list.length === 1) {
+          if (txt === '/compact') {
+            await writeNativeTranscript(tmpDir, sid, [nativeCheckpoint(5)]);
+            return { stopReason: 'end_turn' };
+          }
+          if (list.length === 1) {
             return await new Promise<{ stopReason: string }>((resolve) => {
               resolveCancelledPrompt = resolve;
               emitter.emit('notification', {
@@ -4765,7 +4830,7 @@ test('SessionManager pauses mid-turn between tools when live usage_update crosse
               sessionId: targetSid,
               update: {
                 sessionUpdate: 'agent_message_chunk',
-                content: { type: 'text', text: targetSid === 'sess-mid-old' ? 'Mid-turn digest.' : 'Resumed task done.' },
+                content: { type: 'text', text: 'Resumed task done.' },
               },
             },
           });
@@ -4773,7 +4838,7 @@ test('SessionManager pauses mid-turn between tools when live usage_update crosse
             method: 'session/update',
             params: {
               sessionId: targetSid,
-              update: { sessionUpdate: 'usage_update', used: 2500, size: 1048576 },
+              update: { sessionUpdate: 'usage_update', used: 13000, size: 1048576 },
             },
           });
           return { stopReason: 'end_turn' };
@@ -4793,31 +4858,190 @@ test('SessionManager pauses mid-turn between tools when live usage_update crosse
       initialMetaWaitMs: 0,
       agySettingsPath: settingsPath,
       webuiSettingsPath,
+      brainRoots: [tmpDir],
     });
 
     await mgr.createSession(tmpDir);
-    const turn = await mgr.acceptAndStartPrompt('sess-mid-old', '执行多步长任务');
+    const turn = await mgr.acceptAndStartPrompt(sid, '执行多步长任务');
     await turn.completion;
 
     const deadline = Date.now() + 1500;
     while (Date.now() < deadline) {
-      const freshSnap = mgr.getCachedSnapshot('sess-mid-fresh');
-      if (freshSnap && !freshSnap.isRunning && (promptsBySession.get('sess-mid-fresh')?.length ?? 0) >= 2) break;
+      if (!mgr.getCachedSnapshot(sid)?.isRunning && (promptsBySession.get(sid)?.length ?? 0) >= 3) break;
       await new Promise((r) => setTimeout(r, 15));
     }
 
     assert.equal(cancelCallsBeforeToolDone, 0, 'Must wait for in-progress tool completion before cancelling');
-    assert.ok(cancelCalls >= 1, 'Expected session/cancel once runningToolIds drained');
-    const freshPrompts = promptsBySession.get('sess-mid-fresh') || [];
-    assert.equal(freshPrompts.length, 2);
-    assert.match(freshPrompts[0], /上下文压缩接续/);
-    assert.match(freshPrompts[1], /继续完成剩余任务/);
+    assert.equal(cancelCalls, 1);
+    assert.equal(created, 1);
+    assert.deepEqual([...promptsBySession.keys()], [sid]);
+    assert.deepEqual(promptsBySession.get(sid), ['执行多步长任务', '/compact', '请从刚才暂停处继续完成当前任务。']);
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });
 
-test('SessionManager compactSession stops an actively running turn when stopIfRunning is true', async () => {
+test('SessionManager preserves explicit fork titles and hides side chats after restart', async () => {
+  const { EventEmitter } = await import('node:events');
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-webui-fork-'));
+  try {
+    const parentId = 'sess-parent';
+    const forkIds: string[] = [];
+    const commands: Array<[method: string, id: unknown]> = [];
+    let failFork = false;
+    const acp = Object.assign(new EventEmitter(), {
+      async request(method: string, params: Record<string, unknown>) {
+        commands.push([method, params.sessionId]);
+        if (method === 'session/list') {
+          return { sessions: [parentId, ...forkIds].map((sessionId) => ({ sessionId, cwd: tmpDir, title: 'Original title' })) };
+        }
+        assert.notEqual(method, 'session/new', 'Fork and /btw must not fall back to a blank session');
+        if (method === 'session/fork') {
+          assert.equal(params.sessionId, parentId);
+          assert.equal(params.cwd, tmpDir);
+          if (failFork) throw new Error('fork unavailable');
+          const sessionId = `sess-child-${forkIds.length}`;
+          forkIds.push(sessionId);
+          return { sessionId };
+        }
+        if (method === 'session/load') {
+          acp.emit('notification', {
+            method: 'session/update',
+            params: { sessionId: params.sessionId, update: { sessionUpdate: 'session_info_update', title: 'Original title' } },
+          });
+          acp.emit('notification', {
+            method: 'session/update',
+            params: { sessionId: params.sessionId, update: { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'Original message' } } },
+          });
+        }
+        return {};
+      },
+    });
+    const wsInfo = { path: tmpDir, normalizedPath: normalizeWorkspacePath(tmpDir) };
+    const workspaces = { listTrusted: () => [wsInfo], assertTrusted: () => wsInfo };
+    const options = { initialMetaWaitMs: 0, sessionLabelsPath: path.join(tmpDir, 'labels.json') };
+    const manager = () => new SessionManager(acp as never, workspaces as never, options);
+    const mgr = manager();
+    const fork = await mgr.forkSession(parentId, undefined, 'fork');
+    assert.equal(fork.title, 'fork: Original title');
+    assert.equal(fork.messages.length, 1, 'The explicit fork replays inherited messages');
+    const side = await mgr.forkSession(parentId, undefined, 'side');
+    assert.equal(side.title, '侧聊 /btw');
+    assert.equal(side.messages.length, 0, 'The side panel must not replay the main chat');
+    assert.notEqual(side.sessionId, fork.sessionId);
+    const restarted = manager();
+    const list = await restarted.listSessions();
+    assert.deepEqual(list.map(({ sessionId, title }) => [sessionId, title]), [
+      [parentId, 'Original title'], [fork.sessionId, 'fork: Original title'],
+    ]);
+    assert.equal((await restarted.loadOrGetSession(fork.sessionId)).title, 'fork: Original title');
+    failFork = true;
+    await assert.rejects(restarted.forkSession(parentId, undefined, 'side'), /fork unavailable/);
+    assert.equal(commands.filter(([method]) => method === 'session/fork').length, 3);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Sidebar actions rename or delete only the selected trusted conversation', async () => {
+  const { EventEmitter } = await import('node:events');
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-webui-sidebar-'));
+  const target = 'e2705c94-1878-4d1a-90b2-feb0e6eb2e01';
+  const neighbor = 'e2705c94-1878-4d1a-90b2-feb0e6eb2e02';
+  const denied = 'e2705c94-1878-4d1a-90b2-feb0e6eb2e03';
+  const records = new Map([target, neighbor, denied].map((sessionId) => [sessionId, {
+    sessionId,
+    cwd: sessionId === denied ? path.join(tmpDir, 'untrusted') : tmpDir,
+    title: 'Identical title',
+  }]));
+  const calls: string[] = [];
+  let previewFailed = false;
+  let deletionFailed = false;
+  const fakeAcp = Object.assign(new EventEmitter(), {
+    async request(method: string) {
+      return method === 'session/list' ? { sessions: [...records.values()] } : {};
+    },
+    async stopForMaintenance() { calls.push('stop'); },
+    async resumeAfterMaintenance() { calls.push('resume'); },
+  });
+  const cli = {
+    async previewConversationDeletion(id: string) {
+      calls.push(`preview:${id}`);
+      if (previewFailed) throw new Error('preview failed');
+      return '416.0 KB';
+    },
+    async deleteConversation(id: string) {
+      calls.push(`delete:${id}`);
+      if (deletionFailed) throw new Error('file locked');
+      records.delete(id);
+    },
+  };
+  const config = { projectRoot: tmpDir, extraWorkspaces: [tmpDir], trustProxy: 'loopback' } as ServerConfig;
+  const workspaces = new WorkspaceService(config);
+  const token = 'sidebar-fixture-auth-token-1234';
+  const auth = new AuthService(token, 'loopback');
+  const options = { initialMetaWaitMs: 0, brainRoots: [], sessionLabelsPath: path.join(tmpDir, 'labels.json') };
+  const makeManager = () => new SessionManager(fakeAcp as never, workspaces, options);
+  const manager = makeManager();
+  const app = express();
+  app.use(express.json());
+  app.use('/api', createApiRouter({ config, auth, workspaces, sessions: manager, acp: fakeAcp as never, cli: cli as never }));
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${(server.address() as { port: number }).port}/api/sessions`;
+  const request = (suffix: string, method = 'GET', body?: object) => fetch(`${base}/${suffix}`, {
+    method,
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: body && JSON.stringify(body),
+  });
+  try {
+    const renamed = await request(`${target}/name`, 'PUT', { title: '  WebUI name  ' });
+    assert.equal(renamed.status, 200);
+    assert.deepEqual(await renamed.json(), { title: 'WebUI name' });
+    assert.equal(records.get(target)?.title, 'Identical title');
+    assert.deepEqual((await makeManager().listSessions()).map((s) => [s.sessionId, s.title]), [
+      [target, 'WebUI name'], [neighbor, 'Identical title'],
+    ]);
+    assert.equal((await request(`${denied}/name`, 'PUT', { title: 'Not allowed' })).status, 404);
+    assert.equal((await request(target.slice(0, 8), 'DELETE')).status, 400);
+    assert.equal((await request(denied, 'DELETE')).status, 404);
+    assert.equal(calls.length, 0);
+
+    const preview = await request(`${target}/delete-preview`);
+    assert.deepEqual(await preview.json(), { size: '416.0 KB' });
+    assert.equal(preview.headers.get('cache-control'), 'private, no-store');
+    assert.ok(records.has(target));
+    const cookie = auth.createSessionCookieValue();
+    const crossOrigin = await fetch(`${base}/${target}`, {
+      method: 'DELETE', headers: { Origin: 'https://example.invalid', Cookie: `agy_webui_session=${cookie}` },
+    });
+    assert.equal(crossOrigin.status, 403);
+    assert.deepEqual(calls, [`preview:${target}`]);
+
+    previewFailed = true;
+    assert.equal((await request(target, 'DELETE')).status, 500);
+    assert.ok(records.has(target));
+    assert.ok(!calls.includes('stop'));
+    previewFailed = false;
+    deletionFailed = true;
+    assert.equal((await request(target, 'DELETE')).status, 500);
+    assert.ok(records.has(target));
+    assert.deepEqual(calls.slice(-4), [`preview:${target}`, 'stop', `delete:${target}`, 'resume']);
+    deletionFailed = false;
+    const deleted = await request(target, 'DELETE');
+    assert.equal(deleted.status, 200);
+    assert.deepEqual(await deleted.json(), { ok: true });
+    assert.ok(!records.has(target) && records.has(neighbor) && records.has(denied));
+    assert.deepEqual(calls.slice(-4), [`preview:${target}`, 'stop', `delete:${target}`, 'resume']);
+    assert.equal((await request(`${target}/delete-preview`)).status, 404);
+    assert.equal(auth.verifySessionCookieValue(cookie), true);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('SessionManager stops a running turn for manual compaction and leaves it in the same session even on failure', async () => {
   const { EventEmitter } = await import('node:events');
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-webui-stopcompact-'));
   try {
@@ -4831,10 +5055,11 @@ test('SessionManager compactSession stops an actively running turn when stopIfRu
     );
 
     const emitter = new EventEmitter();
-    let seq = 0;
+    const sid = '7904f912-ab94-42b8-8783-5b81ccd3599c';
+    let created = 0;
     let cancelCalls = 0;
     let releaseRunning: ((val: { stopReason: string }) => void) | null = null;
-    let callCount = 0;
+    let failCompaction = true;
 
     const acp = Object.assign(emitter, {
       async notify(method: string) {
@@ -4846,9 +5071,9 @@ test('SessionManager compactSession stops an actively running turn when stopIfRu
       },
       async request(method: string, params: Record<string, unknown>) {
         if (method === 'session/new') {
-          seq += 1;
+          created += 1;
           return {
-            sessionId: seq === 1 ? 'sess-run-src' : 'sess-run-dst',
+            sessionId: sid,
             modes: { currentModeId: 'auto', availableModes: [{ id: 'auto', name: 'Auto' }] },
             configOptions: [
               {
@@ -4863,21 +5088,12 @@ test('SessionManager compactSession stops an actively running turn when stopIfRu
           };
         }
         if (method === 'session/prompt') {
-          const targetSid = String(params.sessionId);
-          callCount += 1;
-          if (targetSid === 'sess-run-src' && callCount === 1) {
-            return await new Promise<{ stopReason: string }>((resolve) => {
-              releaseRunning = resolve;
-            });
+          assert.equal(params.sessionId, sid);
+          const [{ text }] = params.prompt as Array<{ text: string }>;
+          if (text !== '/compact') {
+            return await new Promise<{ stopReason: string }>((resolve) => { releaseRunning = resolve; });
           }
-          emitter.emit('notification', {
-            method: 'session/update',
-            params: {
-              sessionId: targetSid,
-              update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Stopped & compacted.' } },
-            },
-          });
-          return { stopReason: 'end_turn' };
+          return { stopReason: failCompaction ? 'cancelled' : 'end_turn' };
         }
         return {};
       },
@@ -4894,19 +5110,25 @@ test('SessionManager compactSession stops an actively running turn when stopIfRu
       initialMetaWaitMs: 0,
       agySettingsPath: settingsPath,
       webuiSettingsPath,
+      brainRoots: [tmpDir],
     });
 
     await mgr.createSession(tmpDir);
-    const turn = await mgr.acceptAndStartPrompt('sess-run-src', '长任务进行中');
+    const turn = await mgr.acceptAndStartPrompt(sid, '长任务进行中');
     await new Promise((r) => setTimeout(r, 20));
-    assert.equal(mgr.getCachedSnapshot('sess-run-src')?.isRunning, true);
+    assert.equal(mgr.getCachedSnapshot(sid)?.isRunning, true);
 
-    const compacted = await mgr.compactSession('sess-run-src', tmpDir, false, { stopIfRunning: true });
+    await assert.rejects(mgr.compactSession(sid), /未完成原地压缩/);
     await turn.completion;
     assert.equal(cancelCalls, 1);
-    assert.equal(compacted.fromSessionId, 'sess-run-src');
-    assert.equal(compacted.snapshot.sessionId, 'sess-run-dst');
-    assert.match(compacted.summaryText, /Stopped & compacted/);
+    const stopped = mgr.getCachedSnapshot(sid)!;
+    assert.equal(stopped.isCompacting, false);
+    assert.equal(stopped.isRunning, false);
+    assert.deepEqual(stopped.messages, [turn.message]);
+    failCompaction = false;
+    await assert.rejects(mgr.compactSession(sid), /未能确认.*新的压缩摘要/);
+    assert.equal(created, 1);
+    assert.deepEqual(mgr.getCachedSnapshot(sid)?.messages, stopped.messages);
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }

@@ -6,7 +6,6 @@ import {
   BellOff,
   Check,
   Copy,
-  FolderGit2,
   FolderTree,
   GitBranch,
   Loader2,
@@ -17,6 +16,7 @@ import {
   PanelLeftOpen,
   RefreshCw,
   ShieldAlert,
+  SlidersHorizontal,
   X,
 } from 'lucide-react';
 import type { ContextUsage, GitStatusSummary, SystemStatus, UsageSummary } from '@shared/protocol';
@@ -47,6 +47,7 @@ interface TopBarProps {
   rightPanelTab: 'explorer' | 'sidechat' | 'git' | null;
   sideRunning: boolean;
   soundEnabled: boolean;
+  turboEnabled: boolean;
   pendingPermissionCount: number;
   onToggleSidebar: () => void;
   onExpandDesktopSidebar: () => void;
@@ -57,10 +58,78 @@ interface TopBarProps {
   onRefreshUsage: () => void;
   onSyncSession: () => void;
   onCompactSession?: () => void;
+  onForkSession: () => void;
   onLogout: (
     scope: 'current' | 'all',
     signal?: AbortSignal
   ) => Promise<{ ok: boolean; aborted?: boolean; error?: string }> | void;
+}
+
+function MobileConnectionStatus({ healthy, connected }: { healthy: boolean; connected: boolean }) {
+  const label = healthy ? '已连接' : connected ? '连接中' : '重连中';
+  return <span className="me-1.5">{label}</span>;
+}
+
+interface MobileSessionActionsProps {
+  contextUsage: ContextUsage | null;
+  g5h?: UsageSummary['gemini5h'];
+  g7d?: UsageSummary['geminiWeekly'];
+  gitStatus: GitStatusSummary | null;
+  compacting: boolean;
+  soundEnabled: boolean;
+  turboEnabled: boolean;
+  onCompact?: () => void;
+  onPanel: TopBarProps['onToggleRightPanel'];
+  onInfo: TopBarProps['onOpenInfoModal'];
+  onTheme: () => void;
+  onSound: () => void;
+  onLogout: () => void;
+}
+
+function formatRemainingQuota(quota: UsageSummary['gemini5h']): string {
+  return quota ? `${quota.remainingPercent}%` : '—';
+}
+
+function MobileSessionActions({
+  contextUsage, g5h, g7d, gitStatus, compacting, soundEnabled, turboEnabled,
+  onCompact, onPanel, onInfo, onTheme, onSound, onLogout,
+}: MobileSessionActionsProps) {
+  const ctx = contextUsage?.size ? `${formatTokens(contextUsage.used)}/${formatTokens(contextUsage.size)} (${contextUsage.percentage}%)` : '—';
+  const SoundIcon = soundEnabled ? Bell : BellOff;
+  const CompactIcon = compacting ? Loader2 : Archive;
+  return (
+    <div className="agy-mobile-session-actions grid grid-cols-2 gap-1.5 sm:hidden">
+      <button type="button" onClick={() => onInfo('config')}>
+        <SlidersHorizontal aria-hidden="true" /><span>配置 · CTX {ctx}</span>
+      </button>
+      <button type="button" onClick={() => onInfo('usage')}>
+        <span>额度 · 5H {formatRemainingQuota(g5h)} / 7D {formatRemainingQuota(g7d)}</span>
+      </button>
+      <button type="button" onClick={() => onPanel('explorer')}>
+        <FolderTree aria-hidden="true" /><span>文件浏览器</span>
+      </button>
+      {gitStatus?.isRepo && (
+        <button type="button" onClick={() => onPanel('git')}>
+          <GitBranch aria-hidden="true" /><span className="truncate" title={gitStatus.branch}>Git · {gitStatus.branch}</span>
+        </button>
+      )}
+      {onCompact && (
+        <button type="button" onClick={onCompact} disabled={compacting}>
+          <CompactIcon className={compacting ? 'animate-spin' : ''} aria-hidden="true" /><span>{compacting ? '压缩中' : '原地压缩'}</span>
+        </button>
+      )}
+      <button type="button" onClick={onTheme}>
+        <Palette aria-hidden="true" /><span>氛围主题</span>
+      </button>
+      <button type="button" onClick={onSound} aria-pressed={soundEnabled}>
+        <SoundIcon aria-hidden="true" /><span>通知提醒</span>
+      </button>
+      <button type="button" onClick={onLogout}>
+        <LogOut aria-hidden="true" /><span>退出登录</span>
+      </button>
+      {turboEnabled && <span className="col-span-2 px-1 text-amber-600 dark:text-amber-300">Turbo 已开启 · 可在配置中关闭</span>}
+    </div>
+  );
 }
 
 export function TopBar({
@@ -81,6 +150,7 @@ export function TopBar({
   rightPanelTab,
   sideRunning,
   soundEnabled,
+  turboEnabled,
   pendingPermissionCount,
   onToggleSidebar,
   onExpandDesktopSidebar,
@@ -91,6 +161,7 @@ export function TopBar({
   onRefreshUsage,
   onSyncSession,
   onCompactSession,
+  onForkSession,
   onLogout,
 }: TopBarProps) {
   const [copiedField, setCopiedField] = useState<'id' | 'path' | 'title' | null>(null);
@@ -101,6 +172,8 @@ export function TopBar({
   const logoutAbortRef = useRef<AbortController | null>(null);
   const [popoverPos, setPopoverPos] = useState<{ top: number; left: number } | null>(null);
   const titleButtonRef = useRef<HTMLButtonElement | null>(null);
+  const detailsTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const detailsCloseRef = useRef<HTMLButtonElement | null>(null);
   const g5h = usage?.gemini5h;
   const g7d = usage?.geminiWeekly;
   const isHealthy = wsConnected && Boolean(status?.acpConnected);
@@ -120,16 +193,23 @@ export function TopBar({
   const closeInfoPopover = useCallback(() => {
     setInfoPopoverOpen(false);
     setPopoverPos(null);
+    detailsTriggerRef.current?.focus({ preventScroll: true });
+    detailsTriggerRef.current = null;
   }, []);
 
-  const toggleInfoPopover = useCallback(() => {
-    const next = !infoPopoverOpen;
-    setPopoverPos(next ? computePopoverPos() : null);
-    setInfoPopoverOpen(next);
-  }, [infoPopoverOpen, computePopoverPos]);
+  const toggleInfoPopover = useCallback((event: React.MouseEvent<HTMLButtonElement>) => {
+    if (infoPopoverOpen) {
+      closeInfoPopover();
+      return;
+    }
+    detailsTriggerRef.current = event.currentTarget;
+    setPopoverPos(computePopoverPos());
+    setInfoPopoverOpen(true);
+  }, [infoPopoverOpen, closeInfoPopover, computePopoverPos]);
 
   useEffect(() => {
     if (!infoPopoverOpen) return;
+    detailsCloseRef.current?.focus({ preventScroll: true });
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') closeInfoPopover();
     };
@@ -211,15 +291,25 @@ export function TopBar({
     }
   };
 
+  const openLogout = () => {
+    closeInfoPopover();
+    setLogoutError(null);
+    setLogoutModalOpen(true);
+  };
+
+  const runFromDetails = (action: () => void) => {
+    closeInfoPopover();
+    action();
+  };
+
   return (
     <header className="okw-topbar relative z-30 shrink-0 border-b">
-      <div className="flex h-12 items-center justify-between gap-2 px-2.5 sm:px-4">
-        {/* Left: Menu + Status + Workspace/Title */}
-        <div className="flex min-w-0 items-center gap-2">
+      <div className="agy-topbar-row flex h-12 items-center justify-between gap-1 px-1 sm:gap-2 sm:px-4">
+        <div className="flex min-w-0 items-center gap-1 max-sm:flex-1 sm:gap-2">
           <button
             type="button"
             onClick={onToggleSidebar}
-            className="relative flex h-8 w-8 shrink-0 items-center justify-center rounded-lg opacity-75 transition hover:bg-[var(--color-hover,rgba(148,163,184,0.12))] hover:opacity-100 lg:hidden"
+            className="relative flex h-11 w-11 shrink-0 items-center justify-center rounded-lg opacity-75 transition hover:bg-[var(--color-hover,rgba(148,163,184,0.12))] hover:opacity-100 sm:h-8 sm:w-8 lg:hidden"
             aria-label="展开侧边栏"
           >
             <Menu className="h-5 w-5" />
@@ -242,9 +332,9 @@ export function TopBar({
             </button>
           )}
 
-          <div className="flex min-w-0 items-center gap-2">
+          <div className="flex min-w-0 items-center gap-2 max-sm:flex-1">
             <span
-              className={`h-2 w-2 shrink-0 rounded-full ${
+              className={`hidden h-2 w-2 shrink-0 rounded-full sm:block ${
                 isHealthy
                   ? 'bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.75)]'
                   : wsConnected
@@ -263,7 +353,9 @@ export function TopBar({
               ref={titleButtonRef}
               type="button"
               onClick={toggleInfoPopover}
-              className="flex min-w-0 items-baseline gap-1.5 truncate rounded-md px-1.5 py-0.5 text-left text-sm transition hover:bg-[var(--color-hover,rgba(148,163,184,0.12))] active:scale-[0.99]"
+              aria-expanded={infoPopoverOpen}
+              aria-haspopup="dialog"
+              className="flex min-w-0 items-baseline gap-1.5 truncate rounded-md px-1.5 py-0.5 text-left text-sm transition hover:bg-[var(--color-hover,rgba(148,163,184,0.12))] active:scale-[0.99] max-sm:min-h-11 max-sm:flex-1 max-sm:flex-col max-sm:justify-center max-sm:gap-0 max-sm:px-0"
               title="点击查看完整会话名称、ID 与工作空间路径"
             >
               {selectedWorkspaceName && (
@@ -272,8 +364,12 @@ export function TopBar({
                   {sessionTitle ? ' /' : ''}
                 </span>
               )}
-              <span className="truncate font-semibold">
+              <span className="agy-session-title max-w-full truncate font-semibold">
                 {sessionTitle || selectedWorkspaceName || 'AGY WebUI'}
+              </span>
+              <span className="max-w-full truncate text-[11px] leading-4 opacity-75 sm:hidden">
+                <MobileConnectionStatus healthy={isHealthy} connected={wsConnected} />
+                {selectedWorkspaceName}
               </span>
             </button>
           </div>
@@ -298,7 +394,7 @@ export function TopBar({
                         : ''
                   }`}
                   title={`当前会话上下文：${contextUsage.used.toLocaleString()} / ${contextUsage.size.toLocaleString()} tokens (${contextUsage.percentage}%)${
-                    isOverLimit ? ' · 已超设定上限（将在工具间隙或下次发送时自动压缩，或可手动触发 /compact）' : ' · 点击配置模型上下文长度'
+                    isOverLimit ? ' · 已达设定上限；可手动执行 /compact，也可开启自动原地压缩' : ' · 点击配置模型上下文长度'
                   }`}
                 >
                   <span className="opacity-70">CTX</span>
@@ -320,8 +416,8 @@ export function TopBar({
                     className="okw-pill inline-flex h-7 items-center gap-1 rounded-lg border border-amber-500/45 bg-amber-500/15 px-2 text-[11px] font-medium text-amber-600 transition hover:bg-amber-500/25 disabled:cursor-not-allowed disabled:opacity-50 dark:text-amber-300"
                     title={
                       isSessionRunning
-                        ? '停止当前步骤并立即压缩上下文总结、开启轻量接续会话 (/compact)'
-                        : '立即压缩上下文总结并创建轻量接续会话 (/compact)'
+                        ? '等当前工具结束，暂停本轮并原地压缩 (/compact)'
+                        : '原地压缩，保留当前会话和历史 (/compact)'
                     }
                   >
                     {compacting ? (
@@ -375,7 +471,7 @@ export function TopBar({
           <button
             type="button"
             onClick={() => onToggleRightPanel('explorer')}
-            className={`okw-pill flex h-8 items-center gap-1 rounded-lg border px-2 text-xs font-medium transition ${
+            className={`okw-pill hidden h-8 items-center gap-1 rounded-lg border px-2 text-xs font-medium transition sm:flex ${
               rightPanelTab === 'explorer' ? 'border-[var(--okw-accent-line,#6366f1)] bg-[var(--okw-selected,rgba(99,102,241,0.16))]' : ''
             }`}
             title="工作区文件浏览器 (File Explorer)"
@@ -388,16 +484,17 @@ export function TopBar({
           <button
             type="button"
             onClick={() => onToggleRightPanel('sidechat')}
-            className={`okw-pill relative flex h-8 items-center gap-1 rounded-lg border px-2 text-xs font-medium transition ${
+            className={`okw-pill agy-topbar-side relative flex h-11 w-11 items-center justify-center gap-1 rounded-lg border px-2 text-xs font-medium transition sm:h-8 sm:w-auto ${
               rightPanelTab === 'sidechat' ? 'border-[var(--okw-accent-line,#6366f1)] bg-[var(--okw-selected,rgba(99,102,241,0.16))]' : ''
             }`}
             title="打开右侧临时侧聊 (/btw)"
             aria-label="打开侧聊"
+            aria-pressed={rightPanelTab === 'sidechat'}
           >
-            <MessagesSquare className="h-3.5 w-3.5 text-[var(--okw-accent,#6366f1)]" />
+            <MessagesSquare className="h-4 w-4 text-[var(--okw-accent,#6366f1)] sm:h-3.5 sm:w-3.5" aria-hidden="true" />
             <span className="hidden md:inline text-[11px]">/btw</span>
             {sideRunning && (
-              <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-400" />
+              <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-400 max-sm:absolute max-sm:end-2 max-sm:top-2" />
             )}
           </button>
 
@@ -405,7 +502,7 @@ export function TopBar({
             <button
               type="button"
               onClick={() => onToggleRightPanel('git')}
-              className={`okw-pill flex h-8 items-center gap-1 rounded-lg border px-2 text-xs font-medium transition ${
+              className={`okw-pill hidden h-8 items-center gap-1 rounded-lg border px-2 text-xs font-medium transition sm:flex ${
                 rightPanelTab === 'git' ? 'border-[var(--okw-accent-line,#6366f1)] bg-[var(--okw-selected,rgba(99,102,241,0.16))]' : ''
               }`}
               title="查看 Git 状态与代码 Diff"
@@ -423,8 +520,10 @@ export function TopBar({
           <button
             type="button"
             onClick={handleRequestNotifications}
-            className="flex h-8 w-8 items-center justify-center rounded-lg opacity-70 transition hover:bg-[var(--color-hover,rgba(148,163,184,0.12))] hover:opacity-100"
+            className="hidden h-8 w-8 items-center justify-center rounded-lg opacity-70 transition hover:bg-[var(--color-hover,rgba(148,163,184,0.12))] hover:opacity-100 sm:flex"
             title={soundEnabled ? '已开启提醒音/通知' : '已静音'}
+            aria-label="通知提醒"
+            aria-pressed={soundEnabled}
           >
             {soundEnabled ? <Bell className="h-4 w-4" /> : <BellOff className="h-4 w-4 opacity-50" />}
           </button>
@@ -432,7 +531,7 @@ export function TopBar({
           <button
             type="button"
             onClick={onOpenThemePicker}
-            className="flex h-8 w-8 items-center justify-center rounded-lg opacity-80 transition hover:bg-[var(--color-hover,rgba(148,163,184,0.12))] hover:opacity-100"
+            className="hidden h-8 w-8 items-center justify-center rounded-lg opacity-80 transition hover:bg-[var(--color-hover,rgba(148,163,184,0.12))] hover:opacity-100 sm:flex"
             title="切换氛围主题"
             aria-label="切换氛围主题"
           >
@@ -441,50 +540,23 @@ export function TopBar({
 
           <button
             type="button"
-            onClick={() => {
-              closeInfoPopover();
-              setLogoutError(null);
-              setLogoutModalOpen(true);
-            }}
-            className="flex h-8 w-8 items-center justify-center rounded-lg opacity-70 transition hover:bg-rose-500/15 hover:text-rose-400 hover:opacity-100"
+            onClick={openLogout}
+            className="hidden h-8 w-8 items-center justify-center rounded-lg opacity-70 transition hover:bg-rose-500/15 hover:text-rose-400 hover:opacity-100 sm:flex"
             title="退出登录"
             aria-label="退出登录"
           >
             <LogOut className="h-4 w-4" />
           </button>
-        </div>
-      </div>
 
-      {/* Compact Mobile Telemetry Strip (< sm) */}
-      <div className="flex items-center justify-between gap-2 overflow-x-auto border-t border-slate-100 px-3 py-1 text-[11px] text-slate-500 dark:border-slate-800/80 dark:text-slate-400 sm:hidden">
-        <button
-          type="button"
-          onClick={toggleInfoPopover}
-          className="flex min-w-0 max-w-44 items-center gap-1 rounded px-1 py-0.5 transition hover:bg-slate-100 active:scale-[0.98] dark:hover:bg-slate-800"
-          title="点击查看完整会话与工作空间信息"
-        >
-          <FolderGit2 className="h-3 w-3 shrink-0 text-indigo-400" />
-          <span className="truncate font-medium text-slate-700 dark:text-slate-300">
-            {selectedWorkspaceName}
-          </span>
-        </button>
-        <div className="flex shrink-0 items-center gap-2">
-          {contextUsage && contextUsage.size > 0 && (
-            <span className="font-mono text-sky-500 dark:text-sky-400">
-              CTX {formatTokens(contextUsage.used)}/{formatTokens(contextUsage.size)} ({contextUsage.percentage}%)
-            </span>
-          )}
           <button
             type="button"
-            onClick={() => onOpenInfoModal('usage')}
-            className="flex items-center gap-1.5 font-mono"
+            onClick={toggleInfoPopover}
+            aria-label="会话详情"
+            aria-haspopup="dialog"
+            aria-expanded={infoPopoverOpen}
+            className="flex size-11 items-center justify-center rounded-lg opacity-80 hover:bg-[var(--color-hover,rgba(148,163,184,0.12))] sm:hidden"
           >
-            <span className={g5h ? quotaColorClass(g5h.remainingPercent) : ''}>
-              5H:{g5h ? `${g5h.remainingPercent}%` : '--'}
-            </span>
-            <span className={g7d ? quotaColorClass(g7d.remainingPercent) : ''}>
-              7D:{g7d ? `${g7d.remainingPercent}%` : '--'}
-            </span>
+            <SlidersHorizontal className="size-4" aria-hidden="true" />
           </button>
         </div>
       </div>
@@ -495,27 +567,46 @@ export function TopBar({
           <div className="agy-fade-in fixed inset-0 z-50" onClick={closeInfoPopover}>
             <div className="fixed inset-0 bg-slate-950/25 backdrop-blur-[1px]" />
             <div
+              role="dialog"
+              aria-labelledby="agy-session-details-title"
               onClick={(e) => e.stopPropagation()}
               style={
                 popoverPos
                   ? { top: `${popoverPos.top}px`, left: `${popoverPos.left}px`, right: 'auto' }
                   : undefined
               }
-              className="okw-dialog agy-pop-down fixed top-14 right-3 left-3 z-10 space-y-3 rounded-2xl border p-4 text-xs shadow-2xl sm:w-96"
+              className="okw-dialog agy-session-details agy-pop-down fixed top-14 right-3 left-3 z-10 space-y-3 rounded-2xl border p-4 text-xs shadow-2xl sm:w-96"
             >
               <div className="flex items-center justify-between border-b border-slate-200 pb-2 dark:border-slate-700">
-                <span className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                <span id="agy-session-details-title" className="text-xs font-semibold text-slate-900 dark:text-slate-100">
                   会话与工作空间详情
                 </span>
                 <button
+                  ref={detailsCloseRef}
                   type="button"
                   onClick={closeInfoPopover}
-                  className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-700 dark:hover:text-slate-200"
+                  className="flex items-center justify-center rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700 max-sm:size-11 dark:hover:bg-slate-700 dark:hover:text-slate-200"
                   aria-label="关闭详情"
                 >
-                  <X className="h-3.5 w-3.5" />
+                  <X className="h-3.5 w-3.5" aria-hidden="true" />
                 </button>
               </div>
+
+              <MobileSessionActions
+                contextUsage={contextUsage}
+                g5h={g5h}
+                g7d={g7d}
+                gitStatus={gitStatus}
+                compacting={compacting}
+                soundEnabled={soundEnabled}
+                turboEnabled={turboEnabled}
+                onCompact={sessionId && onCompactSession ? () => runFromDetails(onCompactSession) : undefined}
+                onPanel={(tab) => runFromDetails(() => onToggleRightPanel(tab))}
+                onInfo={(tab) => runFromDetails(() => onOpenInfoModal(tab))}
+                onTheme={() => runFromDetails(onOpenThemePicker)}
+                onSound={handleRequestNotifications}
+                onLogout={openLogout}
+              />
 
               {sessionTitle && (
                 <div>
@@ -577,10 +668,7 @@ export function TopBar({
                     <button
                       type="button"
                       disabled={sessionLoading}
-                      onClick={() => {
-                        setInfoPopoverOpen(false);
-                        onSyncSession();
-                      }}
+                      onClick={() => runFromDetails(onSyncSession)}
                       className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-indigo-500/30 bg-indigo-500/10 px-3 py-2 text-xs font-medium text-indigo-600 transition hover:bg-indigo-500/20 disabled:opacity-50 dark:text-sky-300"
                     >
                       <RefreshCw className={`h-3.5 w-3.5 ${sessionLoading ? 'animate-spin' : ''}`} />
@@ -589,6 +677,18 @@ export function TopBar({
                     <div className="mt-1 text-center text-[10px] text-slate-400">
                       若在电脑终端继续了本会话，点击此处重新从磁盘同步最新消息
                     </div>
+                    <button
+                      type="button"
+                      disabled={sessionLoading || isSessionRunning || compacting}
+                      onClick={() => {
+                        closeInfoPopover();
+                        onForkSession();
+                      }}
+                      className="mt-2 flex w-full items-center justify-center gap-1.5 rounded-xl border border-indigo-500/30 bg-indigo-500/10 px-3 py-2 font-medium text-indigo-600 transition hover:bg-indigo-500/20 disabled:opacity-50 dark:text-sky-300"
+                    >
+                      <GitBranch className="h-3.5 w-3.5" />
+                      <span>创建会话分支 (/fork)</span>
+                    </button>
                   </div>
                 </>
               )}
