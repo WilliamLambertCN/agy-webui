@@ -127,7 +127,7 @@ function MobileSessionActions({
       <button type="button" onClick={onLogout}>
         <LogOut aria-hidden="true" /><span>退出登录</span>
       </button>
-      {turboEnabled && <span className="col-span-2 px-1 text-amber-600 dark:text-amber-300">Turbo 已开启 · 可在配置中关闭</span>}
+      {turboEnabled && <span className="col-span-2 px-1 text-amber-600 dark:text-amber-300">Turbo 已开启 · 可在输入框的执行模式菜单中关闭</span>}
     </div>
   );
 }

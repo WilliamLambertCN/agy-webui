@@ -1797,21 +1797,16 @@ export function useAgyWebUI() {
     [showError]
   );
 
-  const toggleTurbo = useCallback(async () => {
-    const nextEnabled = status?.toolPermission !== 'always-proceed';
+  const setTurbo = useCallback(async (enabled: boolean) => {
     try {
-      const updated = await api.updateConfig({
-        toolPermission: nextEnabled ? 'always-proceed' : 'request-review',
-        ...(nextEnabled ? { approvalMode: 'auto' } : {}),
+      const { effective } = await api.updateConfig({
+        toolPermission: enabled ? 'always-proceed' : 'request-review',
       });
-      setStatus((prev) =>
-        prev ? { ...prev, toolPermission: updated.effective.toolPermission } : prev
-      );
-      void refreshStatus();
+      setStatus((prev) => prev ? { ...prev, toolPermission: effective.toolPermission } : prev);
     } catch (err) {
-      showError(err instanceof Error ? err.message : '切换 Turbo 模式失败');
+      showError(err instanceof Error ? err.message : '保存 Turbo 设置失败');
     }
-  }, [status?.toolPermission, refreshStatus, showError]);
+  }, [showError]);
 
   const respondPermission = useCallback(
     (sessionId: string, requestId: string, outcome: 'selected' | 'cancelled', optionId?: string) => {
@@ -2068,7 +2063,7 @@ export function useAgyWebUI() {
     cancelTurn,
     setConfigOption,
     setMode,
-    toggleTurbo,
+    setTurbo,
     globalPermissions,
     respondPermission,
     globalElicitations,

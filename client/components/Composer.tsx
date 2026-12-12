@@ -7,21 +7,21 @@ import {
   Image as ImageIcon,
   Paperclip,
   Send,
-  ShieldCheck,
   Slash,
   Square,
   X,
-  Zap,
 } from 'lucide-react';
 import type {
   AcpConfigOption,
   AcpModesState,
   AcpSlashCommand,
   FilePreviewRequest,
+  ToolPermissionOption,
 } from '@shared/protocol';
 import { api } from '../lib/api';
 import { computeCtrlLeftAcrossNewline } from '../lib/composerKeys';
 import { CustomSelect } from './CustomSelect';
+import { ExecutionModeMenu } from './ExecutionModeMenu';
 import type { ImagePreviewTarget } from './ImageLightbox';
 
 interface ComposerProps {
@@ -31,13 +31,13 @@ interface ComposerProps {
   disabled: boolean;
   configOptions: AcpConfigOption[];
   modes: AcpModesState | null;
-  turboEnabled?: boolean;
+  toolPermission?: ToolPermissionOption;
   availableCommands: AcpSlashCommand[];
   onSend: (text: string, files: File[], clientMessageId?: string) => Promise<boolean>;
   onCancel: () => void;
   onSetConfig: (configId: string, value: string) => void;
   onSetMode: (modeId: string) => void;
-  onToggleTurbo?: () => void;
+  onSetTurbo: (enabled: boolean) => Promise<void>;
   onOpenResume: () => void;
   onOpenSideChat?: (initialQuestion?: string) => void;
   onPreviewImage: (img: ImagePreviewTarget) => void;
@@ -103,33 +103,12 @@ function composerPlaceholder(narrow: boolean, running: boolean, touch: boolean):
     : '输入任务、/指令 或 @文件...（Enter 发送，Shift+Enter 换行）';
 }
 
-function TurboToggle({ enabled, onToggle }: { enabled?: boolean; onToggle?: () => void }) {
-  if (!onToggle) return null;
-  return (
-    <button
-      type="button"
-      onClick={onToggle}
-      aria-pressed={enabled}
-      className={`okw-pill hidden h-[28px] shrink-0 items-center gap-1 rounded-xl border px-2.5 text-xs font-medium transition sm:inline-flex ${
-        enabled ? 'border-amber-500/50 bg-amber-500/15 text-amber-600 dark:text-amber-300' : 'opacity-70 hover:opacity-100'
-      }`}
-      title={enabled
-        ? 'Turbo 常开中（toolPermission=always-proceed，除 deny/ask 规则外工具自动放行）；点击关闭'
-        : '开启 Turbo（除 deny/ask 规则外自动批准命令与编辑，持久化写入 settings.json）'}
-    >
-      <Zap className={`h-3.5 w-3.5 ${enabled ? 'text-amber-500' : ''}`} />
-      <span>{enabled ? 'Turbo 常开' : 'Turbo'}</span>
-    </button>
-  );
-}
-
 function ComposerOptions({
-  model, thought, modes, turboEnabled, onSetConfig, onSetMode, onToggleTurbo,
-}: Pick<ComposerProps, 'modes' | 'turboEnabled' | 'onSetConfig' | 'onSetMode' | 'onToggleTurbo'> & {
+  model, thought, modes, toolPermission, onSetConfig, onSetMode, onSetTurbo,
+}: Pick<ComposerProps, 'modes' | 'toolPermission' | 'onSetConfig' | 'onSetMode' | 'onSetTurbo'> & {
   model?: AcpConfigOption;
   thought?: AcpConfigOption;
 }) {
-  if (!model && !thought && !modes) return null;
   return (
     <div className="agy-composer-options mb-2 flex flex-wrap items-center gap-1.5 min-[360px]:flex-nowrap">
       {model && (
@@ -165,22 +144,7 @@ function ComposerOptions({
           }))}
         />
       )}
-      {modes && modes.availableModes.length > 0 && (
-        <CustomSelect
-          value={modes.currentModeId}
-          onChange={onSetMode}
-          ariaLabel="执行模式"
-          icon={<ShieldCheck className="h-3.5 w-3.5" />}
-          prefix="模式:"
-          hidePrefixOnMobile
-          placement="top"
-          align="right"
-          wrapperClassName="agy-mode-select shrink-0"
-          menuWidthClass="min-w-56 max-w-[82vw] sm:max-w-72"
-          options={modes.availableModes.map((m) => ({ value: m.id, label: m.name, description: m.description }))}
-        />
-      )}
-      <TurboToggle enabled={turboEnabled} onToggle={onToggleTurbo} />
+      <ExecutionModeMenu modes={modes} toolPermission={toolPermission} onSetMode={onSetMode} onSetTurbo={onSetTurbo} />
     </div>
   );
 }
@@ -192,13 +156,13 @@ export function Composer({
   disabled,
   configOptions,
   modes,
-  turboEnabled = false,
+  toolPermission,
   availableCommands,
   onSend,
   onCancel,
   onSetConfig,
   onSetMode,
-  onToggleTurbo,
+  onSetTurbo,
   onOpenResume,
   onOpenSideChat,
   onPreviewImage,
@@ -696,10 +660,10 @@ export function Composer({
             model={modelOpt}
             thought={thoughtOpt}
             modes={modes}
-            turboEnabled={turboEnabled}
+            toolPermission={toolPermission}
             onSetConfig={onSetConfig}
             onSetMode={onSetMode}
-            onToggleTurbo={onToggleTurbo}
+            onSetTurbo={onSetTurbo}
           />
 
           {/* Pending Attachment Previews (click image thumbnail to view original; click text file to preview) */}

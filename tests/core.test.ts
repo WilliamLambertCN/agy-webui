@@ -3028,6 +3028,29 @@ test('GET/PUT /api/config persists CLI defaults & WebUI context limits while pre
       assert.equal(cleared.effective.autoCompact, true);
       assert.deepEqual(cleared.effective.modelContextLimits, {});
       assert.equal(refreshContextCalls, 2);
+
+      const planRes = await fetch(`${base}/api/config`, {
+        method: 'PUT',
+        headers,
+        body: JSON.stringify({ approvalMode: 'plan' }),
+      });
+      assert.equal(planRes.status, 200);
+      const planned = JSON.parse(await fs.readFile(agySettingsPath, 'utf8')) as Record<string, unknown>;
+      for (const toolPermission of ['request-review', 'always-proceed', 'request-review']) {
+        const turboRes = await fetch(`${base}/api/config`, {
+          method: 'PUT',
+          headers,
+          body: JSON.stringify({ toolPermission }),
+        });
+        assert.equal(turboRes.status, 200);
+        const result = (await turboRes.json()) as { effective: Record<string, unknown> };
+        assert.equal(result.effective.toolPermission, toolPermission);
+        assert.equal(result.effective.approvalMode, 'plan');
+        const statusRes = await fetch(`${base}/api/status`, { headers });
+        assert.equal(statusRes.status, 200);
+        assert.equal((await statusRes.json()).toolPermission, toolPermission);
+        assert.deepEqual(JSON.parse(await fs.readFile(agySettingsPath, 'utf8')), { ...planned, toolPermission });
+      }
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }

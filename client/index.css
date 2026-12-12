@@ -1044,14 +1044,19 @@ html:not([data-okw-theme]) .okw-send-btn:disabled {
     display: none;
   }
 
-  .agy-composer-options [role='listbox'] {
+  .agy-composer-options [role='listbox'],
+  .agy-execution-menu {
     inset-inline: 0;
     min-inline-size: 0;
     max-inline-size: none;
+  }
+
+  .agy-composer-options [role='listbox'] {
     max-block-size: min(16rem, calc(var(--app-height, 100dvh) * 0.45));
   }
 
-  .agy-composer-options [role='option'] {
+  .agy-composer-options [role='option'],
+  .agy-execution-menu button {
     min-block-size: 44px;
   }
 
@@ -1065,6 +1070,21 @@ html:not([data-okw-theme]) .okw-send-btn:disabled {
       display: none;
     }
   }
+}
+
+.agy-execution-menu {
+  max-block-size: min(20rem, calc(var(--app-height, 100dvh) * 0.6));
+}
+
+.agy-mode-choice::after {
+  content: '';
+  flex: none;
+  inline-size: 0.875rem;
+  color: var(--okw-accent, #6366f1);
+}
+
+.agy-mode-choice[aria-checked='true']::after {
+  content: '✓' / '';
 }
 
 .agy-composer-drag > .agy-composer-input,

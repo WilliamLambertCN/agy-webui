@@ -416,13 +416,13 @@ export default function App() {
           disabled={false}
           configOptions={effectiveConfigOptions}
           modes={effectiveModes}
-          turboEnabled={turboEnabled}
+          toolPermission={ui.status?.toolPermission}
           availableCommands={effectiveCommands}
           onSend={ui.sendPrompt}
           onCancel={ui.cancelTurn}
           onSetConfig={ui.setConfigOption}
           onSetMode={ui.setMode}
-          onToggleTurbo={() => void ui.toggleTurbo()}
+          onSetTurbo={ui.setTurbo}
           onOpenResume={handleOpenResume}
           onOpenSideChat={handleOpenSideChat}
           onPreviewImage={setPreviewImage}
