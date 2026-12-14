@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   Brain,
   Cpu,
@@ -9,25 +9,36 @@ import {
   Send,
   Slash,
   Square,
+  Workflow,
   X,
 } from 'lucide-react';
 import type {
   AcpConfigOption,
   AcpModesState,
   AcpSlashCommand,
+  ContextUsage,
   FilePreviewRequest,
+  SessionSnapshot,
   ToolPermissionOption,
 } from '@shared/protocol';
 import { api } from '../lib/api';
 import { computeCtrlLeftAcrossNewline } from '../lib/composerKeys';
+import { addSubagentRequest } from '../lib/subagentDraft';
+import { ComposerContextUsage } from './ComposerStatus';
 import { CustomSelect } from './CustomSelect';
 import { ExecutionModeMenu } from './ExecutionModeMenu';
 import type { ImagePreviewTarget } from './ImageLightbox';
+import { SessionActivity } from './SessionActivity';
 
 interface ComposerProps {
   sessionId: string | null;
   cwd: string;
   isRunning: boolean;
+  sending: boolean;
+  onPendingSendChange: (pending: { sessionId: string | null } | null) => void;
+  contextUsage?: ContextUsage | null;
+  activitySession?: SessionSnapshot | null;
+  clockOffsetMs?: number;
   disabled: boolean;
   configOptions: AcpConfigOption[];
   modes: AcpModesState | null;
@@ -104,13 +115,14 @@ function composerPlaceholder(narrow: boolean, running: boolean, touch: boolean):
 }
 
 function ComposerOptions({
-  model, thought, modes, toolPermission, onSetConfig, onSetMode, onSetTurbo,
-}: Pick<ComposerProps, 'modes' | 'toolPermission' | 'onSetConfig' | 'onSetMode' | 'onSetTurbo'> & {
+  model, thought, modes, toolPermission, contextUsage, onSetConfig, onSetMode, onSetTurbo,
+}: Pick<ComposerProps, 'modes' | 'toolPermission' | 'contextUsage' | 'onSetConfig' | 'onSetMode' | 'onSetTurbo'> & {
   model?: AcpConfigOption;
   thought?: AcpConfigOption;
 }) {
   return (
     <div className="agy-composer-options mb-2 flex flex-wrap items-center gap-1.5 min-[360px]:flex-nowrap">
+      <ComposerContextUsage usage={contextUsage} />
       {model && (
         <CustomSelect
           value={model.currentValue}
@@ -149,10 +161,118 @@ function ComposerOptions({
   );
 }
 
+function ComposerActions({
+  menuRef, open, disabled, sending, onToggle, onPickImage, onPickFile, onRequestSubagent,
+}: {
+  menuRef: React.RefObject<HTMLDivElement | null>;
+  open: boolean;
+  disabled: boolean;
+  sending: boolean;
+  onToggle: () => void;
+  onPickImage: () => void;
+  onPickFile: () => void;
+  onRequestSubagent: () => void;
+}) {
+  const menuId = useId();
+  const actionsDisabled = disabled || sending;
+  const show = open && !actionsDisabled;
+  const actionClass = 'flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-medium transition hover:bg-[var(--color-hover,rgba(148,163,184,0.12))]';
+  return (
+    <div ref={menuRef} className="agy-composer-attach relative shrink-0">
+      <button
+        type="button"
+        disabled={actionsDisabled}
+        onClick={onToggle}
+        className="okw-pill agy-attach-trigger flex size-11 items-center justify-center rounded-full border transition disabled:cursor-not-allowed disabled:opacity-40 sm:size-8"
+        title="附件与更多操作"
+        aria-label="附件与更多操作"
+        aria-expanded={show}
+        aria-controls={show ? menuId : undefined}
+      >
+        <Paperclip className="h-3.5 w-3.5" aria-hidden="true" />
+      </button>
+      {show && (
+        <div id={menuId} className="okw-menu agy-pop-up absolute bottom-full left-0 z-30 mb-2 w-56 max-w-[calc(100vw-2rem)] rounded-xl border p-1 shadow-xl">
+          <button type="button" onClick={onPickImage} className={actionClass}>
+            <ImageIcon className="h-3.5 w-3.5 shrink-0 text-sky-400" aria-hidden="true" />
+            <span>图片 / 相册</span>
+          </button>
+          <button type="button" onClick={onPickFile} className={actionClass}>
+            <FileText className="h-3.5 w-3.5 shrink-0 text-[var(--okw-accent,#6366f1)]" aria-hidden="true" />
+            <span>选择文件</span>
+          </button>
+          <button type="button" onClick={onRequestSubagent} className={actionClass}>
+            <Workflow className="h-3.5 w-3.5 shrink-0 text-[var(--okw-accent,#6366f1)]" aria-hidden="true" />
+            <span className="min-w-0">
+              请求后台子代理
+              <span className="block text-[11px] font-normal text-slate-600 dark:text-slate-300">插入提示词，由 AGY 决定是否派发</span>
+            </span>
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function ComposerEditorMirror({ text }: { text: string }) {
+  const mirrorText = !text ? '\u200b' : text.endsWith('\n') ? `${text}\u200b` : text;
+  return (
+    <div
+      aria-hidden="true"
+      className="pointer-events-none invisible col-start-1 row-start-1 max-h-32 min-w-0 select-none overflow-hidden whitespace-pre-wrap break-words py-1.5 text-base leading-5 sm:max-h-44 sm:text-sm"
+    >
+      {mirrorText}
+    </div>
+  );
+}
+
+function ComposerSendControls({ isRunning, disabled, sending, text, attachmentCount, onSend, onCancel }: {
+  isRunning: boolean;
+  disabled: boolean;
+  sending: boolean;
+  text: string;
+  attachmentCount: number;
+  onSend: () => void;
+  onCancel: () => void;
+}) {
+  return (
+    <div className="agy-composer-actions flex shrink-0 items-center gap-1 sm:gap-1.5">
+      {isRunning && (
+        <button
+          type="button"
+          onClick={onCancel}
+          className="flex h-11 min-w-11 items-center justify-center gap-1 rounded-xl bg-rose-600 px-2.5 text-xs font-medium text-white transition hover:bg-rose-500 sm:h-8 sm:min-w-0"
+          title="中断当前任务"
+          aria-label="中断当前任务"
+        >
+          <Square className="h-3 w-3 fill-current" aria-hidden="true" />
+          <span className="hidden sm:inline">停止</span>
+        </button>
+      )}
+
+      <button
+        type="button"
+        onClick={onSend}
+        disabled={disabled || sending || (!text.trim() && attachmentCount === 0)}
+        className="okw-send-btn flex size-11 items-center justify-center rounded-full shadow-sm transition active:scale-95 disabled:cursor-not-allowed sm:size-9"
+        title={isRunning ? '插话纠偏 (Steer)' : '发送'}
+        aria-label={sending ? '发送中' : isRunning ? '插话' : '发送'}
+      >
+        <Send className="h-4 w-4 -translate-x-0.5 translate-y-0.25" aria-hidden="true" />
+      </button>
+    </div>
+  );
+}
+
 export function Composer({
   sessionId,
   cwd,
   isRunning,
+  sending,
+  onPendingSendChange,
+  contextUsage,
+  activitySession,
+  clockOffsetMs = 0,
   disabled,
   configOptions,
   modes,
@@ -176,7 +296,7 @@ export function Composer({
   const [attachments, setAttachments] = useState<PendingAttachment[]>([]);
   const [attachMenuOpen, setAttachMenuOpen] = useState(false);
   const [dragActive, setDragActive] = useState(false);
-  const [sending, setSending] = useState(false);
+  const setSending = (pending: boolean) => onPendingSendChange(pending ? { sessionId } : null);
   const [fileSuggestions, setFileSuggestions] = useState<string[]>([]);
   const [activeMention, setActiveMention] = useState<{ start: number; query: string } | null>(null);
   const [selectedIndex, setSelectedIndex] = useState(0);
@@ -228,7 +348,11 @@ export function Composer({
       }
     };
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setAttachMenuOpen(false);
+      if (e.key !== 'Escape') return;
+      if (attachMenuRef.current?.contains(document.activeElement)) {
+        attachMenuRef.current.querySelector('button')?.focus();
+      }
+      setAttachMenuOpen(false);
     };
     document.addEventListener('pointerdown', onPointerDown);
     document.addEventListener('keydown', onKeyDown);
@@ -256,10 +380,6 @@ export function Composer({
         (c.aliases || []).some((a) => a.toLowerCase().includes(slashQuery))
     );
   }, [availableCommands, slashQuery]);
-
-  // Mirror text for zero-collapse CSS Grid textarea auto-grow (avoids `height = 'auto'` reflow thrash
-  // that temporarily expands ChatArea and clamps its scrollTop upward, falsely unpinning stick-to-bottom).
-  const mirrorText = !text ? '\u200b' : text.endsWith('\n') ? `${text}\u200b` : text;
 
   // Debounced `@` file search
   useEffect(() => {
@@ -333,6 +453,18 @@ export function Composer({
     setActiveMention(null);
     setFileSuggestions([]);
     window.requestAnimationFrame(() => textareaRef.current?.focus());
+  };
+
+  const handleRequestSubagent = () => {
+    setAttachMenuOpen(false);
+    setText(addSubagentRequest);
+    setActiveMention(null);
+    setFileSuggestions([]);
+    const editor = textareaRef.current;
+    if (editor) {
+      editor.focus();
+      window.requestAnimationFrame(() => { editor.scrollTop = 0; });
+    }
   };
 
   const handleSend = async () => {
@@ -590,6 +722,7 @@ export function Composer({
   return (
     <div className="okw-composer-dock safe-pb relative shrink-0 border-t px-3 pt-2.5 sm:px-6">
       <div className="relative mx-auto max-w-4xl">
+        {activitySession && <SessionActivity key={activitySession.sessionId} session={activitySession} clockOffsetMs={clockOffsetMs} onOpenFile={onOpenFile} />}
         {/* Slash Commands Popover */}
         {matchedCommands.length > 0 && (
           <div className="okw-menu agy-pop-up absolute right-0 bottom-full left-0 z-30 mb-2 max-h-64 overflow-y-auto rounded-xl border p-1.5 shadow-xl">
@@ -654,11 +787,12 @@ export function Composer({
           onDragOver={handleDragOver}
           onDragLeave={handleDragLeave}
           onDrop={handleDrop}
-          className={`okw-composer-card agy-composer-frame contents${dragActive ? ' agy-composer-drag' : ''}`}
+          className={`okw-composer-card agy-composer-frame sm:rounded-[15px] sm:border sm:px-3 sm:py-2.5 sm:transition${dragActive ? ' agy-composer-drag' : ''}`}
         >
           <ComposerOptions
             model={modelOpt}
             thought={thoughtOpt}
+            contextUsage={contextUsage}
             modes={modes}
             toolPermission={toolPermission}
             onSetConfig={onSetConfig}
@@ -733,7 +867,7 @@ export function Composer({
             </div>
           )}
 
-          <div className="okw-composer-card agy-composer-input contents sm:flex sm:items-end sm:gap-2 sm:rounded-[15px] sm:border sm:px-3 sm:py-2.5 sm:transition">
+          <div className="agy-composer-input contents sm:flex sm:items-end sm:gap-2">
             <input
               ref={imageInputRef}
               type="file"
@@ -758,47 +892,19 @@ export function Composer({
               }}
             />
 
-            <div ref={attachMenuRef} className="agy-composer-attach relative shrink-0">
-              {attachMenuOpen && (
-                <div className="okw-menu agy-pop-up absolute bottom-full left-0 z-30 mb-2 w-40 rounded-xl border p-1 shadow-xl">
-                  <button
-                    type="button"
-                    onClick={() => openPicker(imageInputRef)}
-                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-medium transition hover:bg-[var(--color-hover,rgba(148,163,184,0.12))]"
-                  >
-                    <ImageIcon className="h-3.5 w-3.5 text-sky-400" />
-                    <span>图片 / 相册</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => openPicker(fileInputRef)}
-                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-medium transition hover:bg-[var(--color-hover,rgba(148,163,184,0.12))]"
-                  >
-                    <FileText className="h-3.5 w-3.5 text-[var(--okw-accent,#6366f1)]" />
-                    <span>选择文件</span>
-                  </button>
-                </div>
-              )}
-              <button
-                type="button"
-                disabled={disabled || sending}
-                onClick={() => setAttachMenuOpen((v) => !v)}
-                className="okw-pill agy-attach-trigger flex size-11 items-center justify-center rounded-full border transition disabled:cursor-not-allowed disabled:opacity-40 sm:size-8"
-                title="添加图片或文件附件"
-                aria-label="添加图片或文件附件"
-                aria-expanded={attachMenuOpen}
-              >
-                <Paperclip className="h-3.5 w-3.5" />
-              </button>
-            </div>
+            <ComposerActions
+              menuRef={attachMenuRef}
+              open={attachMenuOpen}
+              disabled={disabled}
+              sending={sending}
+              onToggle={() => setAttachMenuOpen((v) => !v)}
+              onPickImage={() => openPicker(imageInputRef)}
+              onPickFile={() => openPicker(fileInputRef)}
+              onRequestSubagent={handleRequestSubagent}
+            />
 
             <div className="agy-composer-editor grid max-h-32 min-w-0 flex-1 grid-cols-1 sm:max-h-44">
-              <div
-                aria-hidden="true"
-                className="pointer-events-none invisible col-start-1 row-start-1 max-h-32 min-w-0 select-none overflow-hidden whitespace-pre-wrap break-words py-1.5 text-base leading-5 sm:max-h-44 sm:text-sm"
-              >
-                {mirrorText}
-              </div>
+              <ComposerEditorMirror text={text} />
               <textarea
                 ref={textareaRef}
                 rows={1}
@@ -820,31 +926,15 @@ export function Composer({
               />
             </div>
 
-            <div className="agy-composer-actions flex shrink-0 items-center gap-1 sm:gap-1.5">
-              {isRunning && (
-                <button
-                  type="button"
-                  onClick={onCancel}
-                  className="flex h-11 min-w-11 items-center justify-center gap-1 rounded-xl bg-rose-600 px-2.5 text-xs font-medium text-white transition hover:bg-rose-500 sm:h-8 sm:min-w-0"
-                  title="中断当前任务"
-                  aria-label="中断当前任务"
-                >
-                  <Square className="h-3 w-3 fill-current" aria-hidden="true" />
-                  <span className="hidden sm:inline">停止</span>
-                </button>
-              )}
-
-              <button
-                type="button"
-                onClick={() => void handleSend()}
-                disabled={disabled || sending || (!text.trim() && attachments.length === 0)}
-                className="okw-send-btn flex size-11 items-center justify-center rounded-full shadow-sm transition active:scale-95 disabled:cursor-not-allowed sm:size-9"
-                title={isRunning ? '插话纠偏 (Steer)' : '发送'}
-                aria-label={sending ? '发送中' : isRunning ? '插话' : '发送'}
-              >
-                <Send className="h-4 w-4 -translate-x-0.5 translate-y-0.25" aria-hidden="true" />
-              </button>
-            </div>
+            <ComposerSendControls
+              isRunning={isRunning}
+              disabled={disabled}
+              sending={sending}
+              text={text}
+              attachmentCount={attachments.length}
+              onSend={() => void handleSend()}
+              onCancel={onCancel}
+            />
           </div>
         </div>
       </div>

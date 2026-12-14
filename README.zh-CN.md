@@ -14,7 +14,7 @@
 
 一个可自托管的远程 Web 控制台，基于 Google Antigravity CLI（`agy`）官方公开的 ACP 协议与命令行子命令，让你可以在手机、平板或其他电脑的浏览器中操控本机的 `agy`。
 
-> **合规边界与使用约束**：根据现行 *Google Antigravity Additional Terms of Service*（`https://antigravity.google/terms`），官方已明确允许通过官方支持接口运行未修改的 Antigravity harness（包括通过 **ACP / Agent Client Protocol** 封装第三方 UI 及以 headless 模式调用 CLI）。本项目严格遵守官方条款：仅调用原版 **`agy acp`** 标准 stdio 接口与官方 CLI 命令（只读查询 `agy --version` / `agy models` / `agy conversations list` / `agy agents` / `agy plugin list` / `agy changelog` / `agy -p "/<cmd>" --output-format json`，以及仅在用户手动点击确认后触发的官方 `agy update`），绝不读取、解析或转发任何 OAuth 凭证，不修改/绕过官方运行时与权限审批，也不存在自定义模型代理循环。请务必将本项目限定为**本人单人私有远程操控本机环境**，严禁多用户共享、汇集（pooling）或转售个人订阅配额，严禁公开暴露未认证端口；如需官方托管方案或企业级 API 计费条款，可同时参考官方 `agy remote-control` 或 `GEMINI_API_KEY` / Vertex AI。
+> **合规边界与使用约束**：根据现行 *Google Antigravity Additional Terms of Service*（`https://antigravity.google/terms`），官方已明确允许通过官方支持接口运行未修改的 Antigravity harness（包括通过 **ACP / Agent Client Protocol** 封装第三方 UI 及以 headless 模式调用 CLI）。本项目使用原版 **`agy acp`** 标准 stdio 接口与官方 CLI 命令管理会话（只读查询 `agy --version` / `agy models` / `agy conversations list` / `agy agents` / `agy plugin list` / `agy changelog` / `agy -p "/<cmd>" --output-format json`，以及仅在用户手动点击确认后触发的官方 `agy update`）。对于受支持的 CLI 版本，还会只读本机会话的 checkpoint 和对话记录，估算压缩后的上下文用量，并将可核对的 token 统计对应到各段回复；绝不读取、解析或转发任何 OAuth 凭证，不修改/绕过官方运行时与权限审批，也不存在自定义模型代理循环。请务必将本项目限定为**本人单人私有远程操控本机环境**，严禁多用户共享、汇集（pooling）或转售个人订阅配额，严禁公开暴露未认证端口；如需官方托管方案或企业级 API 计费条款，可同时参考官方 `agy remote-control` 或 `GEMINI_API_KEY` / Vertex AI。
 
 ---
 
@@ -113,6 +113,16 @@ npm start          # 默认仅监听 127.0.0.1:3080（最安全，适合本地�
 # 或监听局域网 / Tailscale 网卡，供手机/平板访问：
 npm run start:lan  # 等价于 node dist/server/server/index.js --host 0.0.0.0
 ```
+
+Windows 用户也可运行 `scripts\start-agy-webui.bat` 启动 HTTPS 代理。脚本会检测现有实例：运行中可选 **R** 重启、**S** 停止或 **Q** 保持运行并退出菜单；也支持 `--status`、`--stop`、`--restart` 参数。
+
+压缩完成后，使用 ACP 协议 1 和共享进程模式的 AGY 1.5.30 会话可立即显示上下文用量估算值；下一次模型请求后自动换成实测值。不支持的版本或无法读取 checkpoint 时会保持待更新，不会猜测数值。Node 20 使用可选依赖 `better-sqlite3` 只读会话数据库，Node 22.13+ 和 24+ 使用内置 SQLite。
+
+在受支持的 AGY 模式下，WebUI 可根据本地记录显示每次模型生成的首 token 延迟（TTFT）、流式 TPS 估算和缓存用量。流式 TPS 用总输出（含思考）除以首 token 后的流式耗时，不是逐 token 实测。多个步骤共享一次生成时，统计会标注为共享。计算缓存命中率所需的计数缺失时，显示为未知。
+
+「后台 Bash」只显示 AGY 分配了原生任务 ID 的后台命令。WebUI 在 AGY 1.5.30、ACP 1 共享进程模式下只读本机会话数据库，入口数字只统计当前连接能确认仍在运行的任务。父回合结束后仍会跟踪守护进程。断连或重启后，无法确认的任务显示「状态未知」；退出码取自 AGY 的任务记录，可能与命令内部子进程的退出码不同。已结束但缺少退出码的任务显示「退出码未知」。`0` 表示已确认运行中的任务数为零，`—` 表示当前模式不受支持或任务列表暂时无法读取。
+
+为观察子代理，WebUI 会向 AGY 会话附加专用的本地 hooks 目录，并在本机保存生命周期元数据；打开详情时才通过 ACP 加载子会话内容。启用观察之前的历史可能不完整。受支持的共享进程模式可实时查看子会话，在子任务运行中排队追加指令；子任务正常停止且父请求仍在运行时，也可继续原来的子会话。父请求结束后改为只读；单会话独立进程模式仅提供快照。子代理的实际派发仍由 AGY 决定。
 
 首次启动时，若未设置 `AUTH_TOKEN`，程序会自动生成高强度随机口令并保存至项目根目录的 `.agy-webui.token`（同时打印在启动终端中），打开浏览器输入口令即可登录。
 

@@ -2,6 +2,8 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
+import os from 'node:os';
+import { createSubagentObserver } from './subagent-observer.js';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
 import { WebSocketServer, type WebSocket } from 'ws';
@@ -32,6 +34,7 @@ if (process.argv.includes('--self-check')) {
     console.error(`[self-check] missing client entry: ${checkClientIndex}`);
     process.exit(1);
   }
+  fs.accessSync(path.join(import.meta.dirname, 'subagent-observer-handler.mjs'), fs.constants.R_OK);
   const checkVersion = readWebuiVersion(checkRuntimeRoot);
   express();
   console.log(`AGY_SELF_CHECK_OK ${checkVersion}`);
@@ -67,14 +70,26 @@ const turnMetrics = new TurnMetricsStore({
   filePath: path.join(config.projectRoot, TURN_METRICS_FILE_NAME),
 });
 const cli = new CliBridge(config);
+const observerKey = crypto.createHash('sha256').update(config.projectRoot).digest('hex').slice(0, 16);
+const observer = await createSubagentObserver({
+  dataRoot: path.join(os.homedir(), '.agy-webui', observerKey),
+  runtimeRoot,
+  onChange: row => sessions.publishSubagents(row.rootConversationId, row),
+  onError: stage => console.warn('[observer] Metadata operation failed:', stage),
+}).catch(() => {
+  console.warn('[observer] Unable to enable background agent observation');
+  return undefined;
+});
 const acp = new AcpClient({
   agyBin: config.agyBin,
   processPerSession: config.processPerSession,
   cwd: config.projectRoot,
-  env: config.childEnv,
+  env: observer?.envForAcp(config.childEnv) ?? config.childEnv,
+  observerDirectory: observer?.additionalDirectory,
   clientVersion: webuiVersion,
 });
-const sessions = new SessionManager(acp, workspaces, {
+const sessions: SessionManager = new SessionManager(acp, workspaces, {
+  observer,
   agySettingsPath: config.agySettingsPath,
   webuiSettingsPath: config.webuiSettingsPath,
   applyCliPermissions: config.applyCliPermissions,
@@ -452,6 +467,8 @@ function shutdown(signal: string): void {
   shuttingDown = true;
   console.log(`\n[server] Received ${signal}, shutting down...`);
   acp.dispose();
+  observer?.markDisconnected();
+  const flushed = observer?.close();
   attachments.dispose();
   // Close active WS clients with standard 1001 Going Away (never 4001, so browser reconnects cleanly)
   const closeReason = signal === 'SELF_UPDATE' ? 'Server restarting' : 'Server shutting down';
@@ -463,7 +480,10 @@ function shutdown(signal: string): void {
     }
   }
   wss.close();
-  server.close(() => process.exit(0));
+  server.close(async () => {
+    await flushed;
+    process.exit(0);
+  });
   // Immediately close idle Keep-Alive HTTP sockets so the old process exits quickly instead of holding the port
   server.closeIdleConnections?.();
   setTimeout(() => {

@@ -1,7 +1,8 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { TurnFinishStatus, TurnRequestMetrics } from '../shared/protocol.js';
+import { sanitizeModelCallHistoryMetrics, type ModelCallStepMetric } from '../shared/model-call-history.js';
+import type { AssistantStepUsage, TurnFinishStatus, TurnRequestMetrics } from '../shared/protocol.js';
 
 export const TURN_METRICS_FILE_NAME = '.agy-webui.turn-metrics.json';
 const TURN_METRICS_SCHEMA_VERSION = 1;
@@ -20,17 +21,26 @@ export interface StoredTextBlockMetric {
   isTurnFinal?: boolean;
 }
 
+export interface StoredPlannerStepMetric {
+  stepIndex: number;
+  blockHash: string;
+  usage: AssistantStepUsage;
+}
+
 export interface StoredToolMetric {
   toolCallId: string;
   startedAt: string;
   completedAt?: string;
   durationMs?: number;
+  modelCall?: ModelCallStepMetric;
 }
 
 export interface StoredThoughtBlockMetric {
   startedAt: string;
   completedAt?: string;
   durationMs?: number;
+  blockHash?: string;
+  modelCall?: ModelCallStepMetric;
 }
 
 export interface StoredTurnMetric {
@@ -44,9 +54,10 @@ export interface StoredTurnMetric {
   waitMs: number;
   status: TurnFinishStatus;
   textBlocks: StoredTextBlockMetric[];
+  plannerSteps?: StoredPlannerStepMetric[];
   thoughtBlocks?: StoredThoughtBlockMetric[];
   tools?: StoredToolMetric[];
-  metrics?: TurnRequestMetrics;
+  requestMetrics?: TurnRequestMetrics[];
   updatedAt: number;
 }
 
@@ -57,6 +68,14 @@ interface TurnMetricsFilePayload {
 
 export function hashPromptText(normalizedText: string): string {
   return crypto.createHash('sha256').update(normalizedText).digest('hex').slice(0, 16);
+}
+
+export function hashPlannerBlockText(sessionId: string, text: string): string {
+  return crypto.createHash('sha256').update(sessionId).update('\0').update(text, 'utf16le').digest('hex');
+}
+
+function isValidBlockHash(value: unknown): value is string {
+  return typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
 }
 
 function isValidIso(val: unknown): val is string {
@@ -71,131 +90,125 @@ function isValidTurnStatus(val: unknown): val is TurnFinishStatus {
   return val === 'completed' || val === 'cancelled' || val === 'failed';
 }
 
-function sanitizeTurnRequestMetrics(raw: unknown): TurnRequestMetrics | undefined {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
-  const r = raw as Record<string, unknown>;
-  const cleanNum = (val: unknown, max = Number.MAX_SAFE_INTEGER): number | undefined =>
-    typeof val === 'number' && Number.isFinite(val) && val >= 0 && val <= max ? val : undefined;
-  const out: TurnRequestMetrics = {};
-  const ttftMs = cleanNum(r.ttftMs);
-  if (ttftMs !== undefined) out.ttftMs = ttftMs;
-  const llmDurationMs = cleanNum(r.llmDurationMs);
-  if (llmDurationMs !== undefined) out.llmDurationMs = llmDurationMs;
-  const outputTokens = cleanNum(r.outputTokens);
-  if (outputTokens !== undefined) out.outputTokens = Math.round(outputTokens);
-  const thoughtTokens = cleanNum(r.thoughtTokens);
-  if (thoughtTokens !== undefined) out.thoughtTokens = Math.round(thoughtTokens);
-  const inputTokens = cleanNum(r.inputTokens);
-  if (inputTokens !== undefined) out.inputTokens = Math.round(inputTokens);
-  const cacheReadTokens = cleanNum(r.cacheReadTokens);
-  if (cacheReadTokens !== undefined) out.cacheReadTokens = Math.round(cacheReadTokens);
-  const cacheWriteTokens = cleanNum(r.cacheWriteTokens);
-  if (cacheWriteTokens !== undefined) out.cacheWriteTokens = Math.round(cacheWriteTokens);
-  const tps = cleanNum(r.tps, 1_000_000);
-  if (tps !== undefined) out.tps = Math.round(tps * 10) / 10;
-  const cacheHitRate = cleanNum(r.cacheHitRate, 1);
-  if (cacheHitRate !== undefined) out.cacheHitRate = cacheHitRate;
-  if (typeof r.model === 'string' && r.model.trim()) {
-    out.model = r.model.trim().slice(0, 128);
+function sanitizeTurnRequestMetrics(raw: unknown): TurnRequestMetrics {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const counts = raw as Record<string, unknown>;
+  const keys: (keyof TurnRequestMetrics)[] = [
+    'firstTextLatencyMs', 'inputTokens', 'outputTokens', 'thoughtTokens',
+    'cacheReadTokens', 'cacheWriteTokens', 'totalTokens',
+  ];
+  return Object.fromEntries(keys.map((key) => [key, counts[key]]).filter(([, count]) =>
+    typeof count === 'number' && Number.isSafeInteger(count) && count >= 0
+  ));
+}
+
+function readStoredRequestMetrics(entry: Record<string, unknown>): TurnRequestMetrics[] | undefined {
+  if (Array.isArray(entry.requestMetrics)) return entry.requestMetrics.map(sanitizeTurnRequestMetrics);
+  if (entry.steeringPrompts || entry.metrics === undefined) return undefined;
+  const counts = sanitizeTurnRequestMetrics(entry.metrics);
+  return Object.keys(counts).length ? [counts] : undefined;
+}
+
+function isValidTurnIndex(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0;
+}
+
+function hasValidStoredTurnFields(entry: Record<string, unknown>): entry is Record<string, unknown> & Pick<
+  StoredTurnMetric,
+  'sessionId' | 'userTurnIndex' | 'textHash' | 'sentAt' | 'completedAt' | 'durationMs' | 'waitMs' | 'status'
+> {
+  return typeof entry.sessionId === 'string' && !!entry.sessionId &&
+    isValidTurnIndex(entry.userTurnIndex) &&
+    typeof entry.textHash === 'string' &&
+    isValidIso(entry.sentAt) &&
+    isValidIso(entry.completedAt) &&
+    isValidDuration(entry.durationMs) &&
+    isValidDuration(entry.waitMs) &&
+    isValidTurnStatus(entry.status);
+}
+
+function readStoredTextBlocks(raw: unknown): StoredTextBlockMetric[] {
+  if (!Array.isArray(raw)) return [];
+  const blocks: StoredTextBlockMetric[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const block = item as Record<string, unknown>;
+    if (!isValidIso(block.timestamp) || !isValidDuration(block.elapsedMs) || !isValidDuration(block.waitMs)) continue;
+    blocks.push({
+      timestamp: block.timestamp,
+      elapsedMs: block.elapsedMs,
+      waitMs: Math.min(block.elapsedMs, block.waitMs),
+      ...(typeof block.isTurnFinal === 'boolean' ? { isTurnFinal: block.isTurnFinal } : {}),
+    });
   }
-  return Object.keys(out).length > 0 ? out : undefined;
+  return blocks;
+}
+
+function readStoredSteeringPrompts(raw: unknown): StoredSteeringPromptMetric[] | undefined {
+  if (!(Array.isArray(raw) && raw.length > 0)) return undefined;
+  const prompts: StoredSteeringPromptMetric[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const prompt = item as Record<string, unknown>;
+    if (!isValidTurnIndex(prompt.userTurnIndex) || typeof prompt.textHash !== 'string' || !isValidIso(prompt.sentAt)) continue;
+    prompts.push({
+      userTurnIndex: prompt.userTurnIndex,
+      textHash: prompt.textHash,
+      sentAt: prompt.sentAt,
+    });
+  }
+  return prompts.length > 0 ? prompts : undefined;
+}
+
+function readStoredCompletionTiming(item: Record<string, unknown>): Pick<StoredThoughtBlockMetric, 'completedAt' | 'durationMs'> {
+  return {
+    ...(isValidIso(item.completedAt) ? { completedAt: item.completedAt } : {}),
+    ...(isValidDuration(item.durationMs) ? { durationMs: item.durationMs } : {}),
+  };
+}
+
+function readStoredThoughtBlock(item: unknown, completed: boolean): StoredThoughtBlockMetric | undefined {
+  if (!item || typeof item !== 'object') return undefined;
+  const block = item as Record<string, unknown>;
+  if (!isValidIso(block.startedAt)) return undefined;
+  const timing = { startedAt: block.startedAt, ...readStoredCompletionTiming(block) };
+  const { blockHash } = block;
+  if (!completed || !isValidBlockHash(blockHash)) return timing;
+  const modelCall = readStoredModelCall(block.modelCall);
+  return modelCall ? { ...timing, blockHash, modelCall } : timing;
+}
+
+function readStoredThoughtBlocks(raw: unknown, completed: boolean): StoredThoughtBlockMetric[] | undefined {
+  if (!(Array.isArray(raw) && raw.length > 0)) return undefined;
+  const blocks = raw.map((item) => readStoredThoughtBlock(item, completed)).filter((block) => block !== undefined);
+  return blocks.length > 0 ? blocks : undefined;
+}
+
+function readStoredTool(item: unknown): StoredToolMetric | undefined {
+  if (!item || typeof item !== 'object') return undefined;
+  const tool = item as Record<string, unknown>;
+  if (typeof tool.toolCallId !== 'string' || !tool.toolCallId || !isValidIso(tool.startedAt)) return undefined;
+  const modelCall = readStoredModelCall(tool.modelCall);
+  return { toolCallId: tool.toolCallId, startedAt: tool.startedAt, ...readStoredCompletionTiming(tool), ...(modelCall ? { modelCall } : {}) };
+}
+
+function readStoredTools(raw: unknown): StoredToolMetric[] | undefined {
+  if (!(Array.isArray(raw) && raw.length > 0)) return undefined;
+  const tools = raw.map(readStoredTool).filter((tool): tool is StoredToolMetric => tool !== undefined);
+  return tools.length > 0 ? tools : undefined;
 }
 
 function sanitizeStoredEntry(raw: unknown): StoredTurnMetric | null {
   if (!raw || typeof raw !== 'object') return null;
   const r = raw as Record<string, unknown>;
-  if (
-    typeof r.sessionId !== 'string' ||
-    !r.sessionId ||
-    typeof r.userTurnIndex !== 'number' ||
-    !Number.isInteger(r.userTurnIndex) ||
-    r.userTurnIndex < 0 ||
-    typeof r.textHash !== 'string' ||
-    !isValidIso(r.sentAt) ||
-    !isValidIso(r.completedAt) ||
-    !isValidDuration(r.durationMs) ||
-    !isValidDuration(r.waitMs) ||
-    !isValidTurnStatus(r.status)
-  ) {
-    return null;
-  }
+  if (!hasValidStoredTurnFields(r)) return null;
 
   const clampedWaitMs = Math.min(r.durationMs, r.waitMs);
-  const textBlocks: StoredTextBlockMetric[] = [];
-  if (Array.isArray(r.textBlocks)) {
-    for (const tb of r.textBlocks) {
-      if (!tb || typeof tb !== 'object') continue;
-      const b = tb as Record<string, unknown>;
-      if (isValidIso(b.timestamp) && isValidDuration(b.elapsedMs) && isValidDuration(b.waitMs)) {
-        textBlocks.push({
-          timestamp: b.timestamp,
-          elapsedMs: b.elapsedMs,
-          waitMs: Math.min(b.elapsedMs, b.waitMs),
-          ...(typeof b.isTurnFinal === 'boolean' ? { isTurnFinal: b.isTurnFinal } : {}),
-        });
-      }
-    }
-  }
-
-  let steeringPrompts: StoredSteeringPromptMetric[] | undefined;
-  if (Array.isArray(r.steeringPrompts) && r.steeringPrompts.length > 0) {
-    const cleaned: StoredSteeringPromptMetric[] = [];
-    for (const sp of r.steeringPrompts) {
-      if (!sp || typeof sp !== 'object') continue;
-      const s = sp as Record<string, unknown>;
-      if (
-        typeof s.userTurnIndex === 'number' &&
-        Number.isInteger(s.userTurnIndex) &&
-        s.userTurnIndex >= 0 &&
-        typeof s.textHash === 'string' &&
-        isValidIso(s.sentAt)
-      ) {
-        cleaned.push({
-          userTurnIndex: s.userTurnIndex,
-          textHash: s.textHash,
-          sentAt: s.sentAt,
-        });
-      }
-    }
-    if (cleaned.length > 0) steeringPrompts = cleaned;
-  }
-
-  let thoughtBlocks: StoredThoughtBlockMetric[] | undefined;
-  if (Array.isArray(r.thoughtBlocks) && r.thoughtBlocks.length > 0) {
-    const cleanedThoughts: StoredThoughtBlockMetric[] = [];
-    for (const tb of r.thoughtBlocks) {
-      if (!tb || typeof tb !== 'object') continue;
-      const item = tb as Record<string, unknown>;
-      if (!isValidIso(item.startedAt)) continue;
-      cleanedThoughts.push({
-        startedAt: item.startedAt,
-        ...(isValidIso(item.completedAt) ? { completedAt: item.completedAt } : {}),
-        ...(isValidDuration(item.durationMs) ? { durationMs: item.durationMs } : {}),
-      });
-    }
-    if (cleanedThoughts.length > 0) thoughtBlocks = cleanedThoughts;
-  }
-
-  let tools: StoredToolMetric[] | undefined;
-  if (Array.isArray(r.tools) && r.tools.length > 0) {
-    const cleanedTools: StoredToolMetric[] = [];
-    for (const t of r.tools) {
-      if (!t || typeof t !== 'object') continue;
-      const item = t as Record<string, unknown>;
-      if (typeof item.toolCallId !== 'string' || !item.toolCallId || !isValidIso(item.startedAt)) {
-        continue;
-      }
-      cleanedTools.push({
-        toolCallId: item.toolCallId,
-        startedAt: item.startedAt,
-        ...(isValidIso(item.completedAt) ? { completedAt: item.completedAt } : {}),
-        ...(isValidDuration(item.durationMs) ? { durationMs: item.durationMs } : {}),
-      });
-    }
-    if (cleanedTools.length > 0) tools = cleanedTools;
-  }
-
-  const metrics = sanitizeTurnRequestMetrics(r.metrics);
+  const textBlocks = readStoredTextBlocks(r.textBlocks);
+  const steeringPrompts = readStoredSteeringPrompts(r.steeringPrompts);
+  const thoughtBlocks = readStoredThoughtBlocks(r.thoughtBlocks, r.status === 'completed');
+  const tools = readStoredTools(r.tools);
+  const requestMetrics = readStoredRequestMetrics(r);
 
   const updatedAt =
     typeof r.updatedAt === 'number' && Number.isFinite(r.updatedAt)
@@ -215,9 +228,57 @@ function sanitizeStoredEntry(raw: unknown): StoredTurnMetric | null {
     textBlocks,
     ...(thoughtBlocks ? { thoughtBlocks } : {}),
     ...(tools ? { tools } : {}),
-    ...(metrics ? { metrics } : {}),
+    ...(requestMetrics ? { requestMetrics } : {}),
     updatedAt,
   };
+}
+
+function readStoredTokenCount(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+
+function readStoredModelCall(raw: unknown): ModelCallStepMetric | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const data = raw as Record<string, unknown>;
+  if (typeof data.shared !== 'boolean') return undefined;
+  const metrics = sanitizeModelCallHistoryMetrics(data.metrics);
+  return Object.keys(metrics).length ? { metrics, shared: data.shared } : undefined;
+}
+
+function readStoredStepUsage(raw: unknown): AssistantStepUsage | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const data = raw as Record<string, unknown>;
+  const outputTokensIncludingThoughts = readStoredTokenCount(data.outputTokensIncludingThoughts);
+  const cliReportedCacheReadTokens = readStoredTokenCount(data.cliReportedCacheReadTokens);
+  const modelCall = readStoredModelCall(data.modelCall);
+  if (outputTokensIncludingThoughts === undefined && cliReportedCacheReadTokens === undefined && !modelCall) return undefined;
+  return {
+    ...(outputTokensIncludingThoughts !== undefined ? { outputTokensIncludingThoughts } : {}),
+    ...(cliReportedCacheReadTokens !== undefined ? { cliReportedCacheReadTokens } : {}),
+    ...(modelCall ? { modelCall } : {}),
+  };
+}
+
+function readStoredPlannerSteps(raw: unknown): StoredPlannerStepMetric[] {
+  if (!Array.isArray(raw)) return [];
+  const steps: StoredPlannerStepMetric[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const { blockHash, stepIndex: rawIndex, usage: rawUsage } = item as Record<string, unknown>;
+    const stepIndex = readStoredTokenCount(rawIndex);
+    if (stepIndex === undefined || !isValidBlockHash(blockHash)) continue;
+    const usage = readStoredStepUsage(rawUsage);
+    if (usage) steps.push({ stepIndex, blockHash, usage });
+  }
+  return steps;
+}
+
+function readStoredTurnMetric(raw: unknown): StoredTurnMetric | null {
+  const entry = sanitizeStoredEntry(raw);
+  if (entry?.status !== 'completed') return entry;
+  const steps = readStoredPlannerSteps((raw as Record<string, unknown>).plannerSteps);
+  if (steps.length) entry.plannerSteps = steps;
+  return entry;
 }
 
 /**
@@ -253,7 +314,7 @@ export class TurnMetricsStore {
         return;
       }
       for (const item of parsed.entries) {
-        const clean = sanitizeStoredEntry(item);
+        const clean = readStoredTurnMetric(item);
         if (!clean) continue;
         this.entries.set(this.entryKey(clean.sessionId, clean.userTurnIndex), clean);
       }
@@ -305,7 +366,7 @@ export class TurnMetricsStore {
   }
 
   recordTurn(metric: Omit<StoredTurnMetric, 'updatedAt'> & { updatedAt?: number }): void {
-    const clean = sanitizeStoredEntry({
+    const clean = readStoredTurnMetric({
       ...metric,
       updatedAt: metric.updatedAt ?? Date.now(),
     });

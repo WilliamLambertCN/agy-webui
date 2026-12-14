@@ -1,23 +1,22 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   SessionStateVersionTracker,
   WEBUI_BRIDGED_COMMANDS,
   type AcpConfigOption,
   type AcpModesState,
-  type ChatBlock,
-  type ChatMessage,
   type GitStatusSummary,
   type PendingElicitation,
   type PendingPermission,
   type ServerWsMessage,
-  type SessionDeltaPatch,
   type SessionSnapshot,
   type SessionSummary,
   type SystemStatus,
   type UsageSummary,
 } from '@shared/protocol';
 import { ApiError, ReconnectingWsClient, api } from '../lib/api';
+import { SubagentFeed } from '../lib/subagent-feed';
 import { playNotificationChime, showBrowserNotification } from '../lib/format';
+import { applyDeltaToSnapshot, markBackgroundTasksUnknown } from '../lib/session-delta';
 
 function getAdaptiveMessageLimit(): 'auto' | 'auto-desktop' {
   return typeof window !== 'undefined' && window.innerWidth >= 768 ? 'auto-desktop' : 'auto';
@@ -49,171 +48,6 @@ export type InfoModalTab =
   | 'updates'
   | 'help'
   | null;
-
-function applyDeltaToSnapshot(prev: SessionSnapshot, patch: SessionDeltaPatch): SessionSnapshot {
-  switch (patch.kind) {
-    case 'message_append':
-      if (prev.messages.some((m) => m.id === patch.message.id)) {
-        return prev;
-      }
-      return {
-        ...prev,
-        messages: [...prev.messages, patch.message],
-        totalMessages:
-          typeof prev.totalMessages === 'number'
-            ? prev.totalMessages + 1
-            : prev.messages.length + 1,
-      };
-
-    case 'block_text_delta': {
-      const messages = prev.messages.map((m) => {
-        if (m.id !== patch.messageId) return m;
-        const idx = m.blocks.findIndex((b) => b.id === patch.blockId);
-        if (idx >= 0) {
-          const existing = m.blocks[idx];
-          if (existing.kind === 'text') {
-            const nextBlocks = [...m.blocks];
-            // If a provisionally-finalized text block resumes streaming, clear its interim timing until it settles again
-            nextBlocks[idx] = { id: existing.id, kind: 'text', text: existing.text + patch.delta };
-            return { ...m, blocks: nextBlocks };
-          }
-          if (existing.kind === 'thought') {
-            const nextBlocks = [...m.blocks];
-            nextBlocks[idx] = { ...existing, text: existing.text + patch.delta };
-            return { ...m, blocks: nextBlocks };
-          }
-        }
-        const nextBlock: ChatBlock =
-          patch.blockKind === 'thought'
-            ? {
-                id: patch.blockId,
-                kind: 'thought',
-                text: patch.delta,
-                ...(patch.startedAt ? { startedAt: patch.startedAt } : {}),
-              }
-            : {
-                id: patch.blockId,
-                kind: 'text',
-                text: patch.delta,
-              };
-        return { ...m, blocks: [...m.blocks, nextBlock] };
-      });
-      return { ...prev, messages };
-    }
-
-    case 'tool_upsert': {
-      const messages = prev.messages.map((m) => {
-        if (m.id !== patch.messageId) return m;
-        const idx = m.blocks.findIndex(
-          (b) => b.kind === 'tool' && b.tool.toolCallId === patch.tool.toolCallId
-        );
-        const nextBlocks = [...m.blocks];
-        if (idx >= 0) {
-          nextBlocks[idx] = { id: nextBlocks[idx].id, kind: 'tool', tool: patch.tool };
-        } else {
-          nextBlocks.push({ id: `blk_${patch.tool.toolCallId}`, kind: 'tool', tool: patch.tool });
-        }
-        return { ...m, blocks: nextBlocks };
-      });
-      return { ...prev, messages };
-    }
-
-    case 'plan_update': {
-      const messages = prev.messages.map((m) => {
-        if (m.id !== patch.messageId) return m;
-        const idx = m.blocks.findIndex((b) => b.kind === 'plan');
-        const nextBlocks = [...m.blocks];
-        if (idx >= 0) {
-          nextBlocks[idx] = { id: nextBlocks[idx].id, kind: 'plan', entries: patch.entries };
-        } else {
-          nextBlocks.push({ id: `blk_plan_${m.id}`, kind: 'plan', entries: patch.entries });
-        }
-        return { ...m, blocks: nextBlocks };
-      });
-      return { ...prev, messages };
-    }
-
-    case 'usage_update':
-      return { ...prev, usage: patch.usage };
-
-    case 'compaction_state':
-      return { ...prev, isCompacting: patch.isCompacting };
-
-    case 'compaction_usage':
-      return {
-        ...prev,
-        messages: prev.messages.map((m) => m.id === patch.messageId && m.compaction
-          ? { ...m, compaction: { ...m.compaction, tokensAfter: patch.tokensAfter } }
-          : m),
-      };
-
-    case 'running_state':
-      return {
-        ...prev,
-        isRunning: patch.isRunning,
-        lastError: patch.lastError !== undefined ? patch.lastError : prev.lastError,
-        turnStartedAt:
-          patch.turnStartedAt !== undefined
-            ? patch.turnStartedAt
-            : patch.isRunning
-              ? (prev.turnStartedAt ?? null)
-              : null,
-      };
-
-    case 'message_meta_update': {
-      const messages = prev.messages.map((m) => {
-        if (m.id !== patch.messageId) return m;
-        let nextBlocks = m.blocks;
-        if (patch.blockMeta) {
-          const bm = patch.blockMeta;
-          nextBlocks = m.blocks.map((b) => {
-            if (b.id !== bm.blockId) return b;
-            if (b.kind === 'text') {
-              return {
-                ...b,
-                ...(bm.timestamp !== undefined ? { timestamp: bm.timestamp } : {}),
-                ...(bm.elapsedMs !== undefined ? { elapsedMs: bm.elapsedMs } : {}),
-                ...(bm.waitMs !== undefined ? { waitMs: bm.waitMs } : {}),
-                ...(bm.isTurnFinal !== undefined ? { isTurnFinal: bm.isTurnFinal } : {}),
-                ...(bm.timingSource !== undefined ? { timingSource: bm.timingSource } : {}),
-              };
-            }
-            if (b.kind === 'thought') {
-              return {
-                ...b,
-                ...(bm.startedAt !== undefined ? { startedAt: bm.startedAt } : {}),
-                ...(bm.completedAt !== undefined ? { completedAt: bm.completedAt } : {}),
-                ...(bm.durationMs !== undefined ? { durationMs: bm.durationMs } : {}),
-              };
-            }
-            return b;
-          });
-        }
-        return {
-          ...m,
-          ...(patch.messageMeta?.timestamp !== undefined ? { timestamp: patch.messageMeta.timestamp } : {}),
-          ...(patch.messageMeta?.completedAt !== undefined ? { completedAt: patch.messageMeta.completedAt } : {}),
-          ...(patch.messageMeta?.durationMs !== undefined ? { durationMs: patch.messageMeta.durationMs } : {}),
-          ...(patch.messageMeta?.waitMs !== undefined ? { waitMs: patch.messageMeta.waitMs } : {}),
-          ...(patch.messageMeta?.timingSource !== undefined ? { timingSource: patch.messageMeta.timingSource } : {}),
-          ...(patch.messageMeta?.turnStatus !== undefined ? { turnStatus: patch.messageMeta.turnStatus } : {}),
-          ...(patch.messageMeta?.metrics !== undefined ? { metrics: patch.messageMeta.metrics } : {}),
-          blocks: nextBlocks,
-        };
-      });
-      return { ...prev, messages };
-    }
-
-    case 'metadata_update':
-      return {
-        ...prev,
-        title: patch.title ?? prev.title,
-        configOptions: patch.configOptions ?? prev.configOptions,
-        modes: patch.modes ?? prev.modes,
-        availableCommands: patch.availableCommands ?? prev.availableCommands,
-      };
-  }
-}
 
 const LAST_USAGE_STORAGE_KEY = 'agy_webui_last_usage';
 const SESSION_CONFIG_PREFS_STORAGE_KEY = 'agy_webui_session_config_prefs';
@@ -345,6 +179,35 @@ function mergeSessionSnapshot(prev: SessionSnapshot | null, incoming: SessionSna
   };
 }
 
+type PromptAck = Awaited<ReturnType<typeof api.sendPrompt>>;
+type PromptStage = 'upload' | 'create' | 'send';
+
+function promptConfigFromOptions(options: AcpConfigOption[]): StoredConfigPrefs {
+  return {
+    model: options.find((o) => o.id === 'model' || o.category === 'model')?.currentValue,
+    thoughtLevel: options.find((o) => o.id === 'thought_level' || o.category === 'thought_level')?.currentValue,
+  };
+}
+
+function preferredPromptConfig(config: StoredConfigPrefs): StoredConfigPrefs | undefined {
+  return config.model || config.thoughtLevel ? config : undefined;
+}
+
+function promptErrorMessage(stage: PromptStage, err: unknown): string {
+  if (stage === 'upload') return err instanceof Error ? err.message : '附件上传失败';
+  if (stage === 'create') return err instanceof Error ? err.message : String(err);
+  if (err instanceof ApiError) return err.message;
+  const msg = err instanceof Error ? err.message : '';
+  return msg.includes('发送超时') ? msg : '网络连接异常，消息未送达（内容已保留，请检查网络后重试）';
+}
+
+function sessionWithChildApprovals(session: SessionSnapshot | null, permissions: PendingPermission[]) {
+  if (!session) return null;
+  const child = permissions.filter(p => p.rootSessionId === session.sessionId);
+  if (!child.length && !session.pendingPermissions.some(p => p.rootSessionId)) return session;
+  return { ...session, pendingPermissions: [...session.pendingPermissions.filter(p => !p.rootSessionId), ...child] };
+}
+
 export function useAgyWebUI() {
   const [authChecked, setAuthChecked] = useState(false);
   const [authenticated, setAuthenticated] = useState(false);
@@ -360,7 +223,7 @@ export function useAgyWebUI() {
   const [sideSession, setSideSession] = useState<SessionSnapshot | null>(null);
   const [sideSessionLoading, setSideSessionLoading] = useState(false);
   const [sessionLoading, setSessionLoading] = useState(false);
-  const [compacting, setCompacting] = useState(false);
+  const [manualCompactingSessions, setManualCompactingSessions] = useState<Set<string>>(() => new Set());
   const [loadingOlderMessages, setLoadingOlderMessages] = useState(false);
   const [clockOffsetMs, setClockOffsetMs] = useState(0);
   const [draftConfigOptions, setDraftConfigOptions] = useState<AcpConfigOption[]>([]);
@@ -380,7 +243,10 @@ export function useAgyWebUI() {
   });
 
   const wsRef = useRef<ReconnectingWsClient | null>(null);
+  const [subagentFeed] = useState(() => new SubagentFeed());
   const activeSessionIdRef = useRef<string | null>(null);
+  const compactingSessionsRef = useRef(new Set<string>());
+  const manualCompactingSessionsRef = useRef(new Set<string>());
   const sideSessionIdRef = useRef<string | null>(null);
   const sideSessionRef = useRef<SessionSnapshot | null>(null);
   const sideChatRequestIdRef = useRef(0);
@@ -413,6 +279,16 @@ export function useAgyWebUI() {
     modes: null,
   });
   const draftOverridesRef = useRef<StoredConfigPrefs>({});
+
+  const invalidateBackgroundTasks = useCallback(() => {
+    setActiveSession(markBackgroundTasksUnknown);
+    setSideSession(markBackgroundTasksUnknown);
+    sideSessionRef.current = markBackgroundTasksUnknown(sideSessionRef.current);
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!wsConnected || status?.acpConnected === false) invalidateBackgroundTasks();
+  }, [wsConnected, status?.acpConnected, activeSession?.backgroundTasks, sideSession?.backgroundTasks, invalidateBackgroundTasks]);
 
   const invalidateOlderMessagesLoad = useCallback(() => {
     olderMessagesReqIdRef.current += 1;
@@ -459,9 +335,11 @@ export function useAgyWebUI() {
     [invalidateOlderMessagesLoad, resetSideChat, updateClockOffset]
   );
 
+  const displayedSession = useMemo(() => sessionWithChildApprovals(activeSession, globalPermissions), [activeSession, globalPermissions]);
+
   const syncPendingFromSnapshot = useCallback((snap: SessionSnapshot) => {
     setGlobalPermissions((prev) => {
-      const others = prev.filter((p) => p.sessionId !== snap.sessionId);
+      const others = prev.filter((p) => (p.rootSessionId ?? p.sessionId) !== snap.sessionId);
       return [...others, ...snap.pendingPermissions];
     });
     setGlobalElicitations((prev) => {
@@ -490,6 +368,8 @@ export function useAgyWebUI() {
     activeSessionConfigRef.current = activeSession?.configOptions || [];
     if (activeSession) {
       activeSessionMetaRef.current = { title: activeSession.title, cwd: activeSession.cwd };
+      if (activeSession.isCompacting) compactingSessionsRef.current.add(activeSession.sessionId);
+      else compactingSessionsRef.current.delete(activeSession.sessionId);
     }
   }, [activeSession]);
 
@@ -1016,9 +896,18 @@ export function useAgyWebUI() {
     };
 
     const client = new ReconnectingWsClient(
-      handleWsMessage,
+      msg => {
+        if (msg.type === 'acp_status') {
+          const bootId = versionTrackerRef.current.getBootId();
+          if (!msg.connected || (msg.bootId && bootId && msg.bootId !== bootId)) invalidateBackgroundTasks();
+        }
+        subagentFeed.receive(msg);
+        handleWsMessage(msg);
+      },
       (connected) => {
+        if (!connected) invalidateBackgroundTasks();
         setWsConnected(connected);
+        subagentFeed.connection(connected, msg => client.send(msg));
         if (connected && sideSessionIdRef.current) {
           client.send({
             type: 'subscribe',
@@ -1071,9 +960,12 @@ export function useAgyWebUI() {
       document.removeEventListener('visibilitychange', onVisibility);
       client.disconnect();
       wsRef.current = null;
+      subagentFeed.connection(false);
     };
   }, [
     authenticated,
+    subagentFeed,
+    invalidateBackgroundTasks,
     invalidateOlderMessagesLoad,
     refreshBootstrap,
     refreshGitStatus,
@@ -1365,17 +1257,19 @@ export function useAgyWebUI() {
       showError('请先打开要压缩的会话');
       return;
     }
-    if (compacting) return;
-    setCompacting(true);
+    if (manualCompactingSessionsRef.current.has(sid) || compactingSessionsRef.current.has(sid)) return;
+    manualCompactingSessionsRef.current.add(sid);
+    setManualCompactingSessions(new Set(manualCompactingSessionsRef.current));
     try {
       await api.compactSession(sid);
       wsRef.current?.probeOrReconnect();
     } catch (err) {
       showError(err instanceof Error ? err.message : '压缩上下文失败');
     } finally {
-      setCompacting(false);
+      manualCompactingSessionsRef.current.delete(sid);
+      setManualCompactingSessions(new Set(manualCompactingSessionsRef.current));
     }
-  }, [compacting, showError]);
+  }, [showError]);
 
   const forkSession = useCallback(async (sessionId?: string) => {
     const sid = sessionId ?? activeSessionIdRef.current;
@@ -1423,293 +1317,250 @@ export function useAgyWebUI() {
     await refreshSessions(selectedWorkspaceRef.current, showAllWorkspacesRef.current);
   }, [refreshSessions, startDraftSession]);
 
+  const handlePromptCommand = useCallback(function handlePromptCommand(text: string, files: File[]) {
+    const trimmed = text.trim();
+    const command = trimmed.match(/^\/(compact|fork)(?:\s|$)/i)?.[1]?.toLowerCase();
+    if (command) {
+      if (files.length > 0) {
+        showError(`/${command} 不接收附件`);
+        return { accepted: false };
+      }
+      if (command === 'compact') {
+        void compactSession();
+        return { accepted: true };
+      }
+      return { accepted: true, completion: forkSession() };
+    }
+    if (!trimmed.startsWith('/') || files.length !== 0) return null;
+    const firstToken = trimmed.split(/\s+/)[0].slice(1).toLowerCase();
+    const modalMap: Record<string, InfoModalTab> = {
+      usage: 'usage',
+      quota: 'usage',
+      credits: 'usage',
+      config: 'config',
+      settings: 'config',
+      permissions: 'permissions',
+      skills: 'skills',
+      agents: 'agents',
+      plugin: 'plugin',
+      hooks: 'hooks',
+      changelog: 'changelog',
+      update: 'updates',
+      updates: 'updates',
+      help: 'help',
+    };
+    if (!(firstToken in modalMap)) return null;
+    setInfoModalTab(modalMap[firstToken]);
+    return { accepted: true };
+  }, [compactSession, forkSession, showError]);
+
+  const preparePrompt = useCallback(function preparePrompt(files: File[], clientMessageId?: string) {
+    const sid = activeSessionIdRef.current;
+    const cwd = activeSessionMetaRef.current.cwd || selectedWorkspace || undefined;
+    const draft = {
+      workspace: selectedWorkspace,
+      openRequestId: openRequestIdRef.current,
+      workspaceEpoch: draftWorkspaceEpochRef.current,
+      config: { ...promptConfigFromOptions(draftConfigOptions), mode: draftModes?.currentModeId },
+      overrides: { ...draftOverridesRef.current },
+    };
+    const pending = pendingPromptAttemptRef.current;
+    if (clientMessageId && pending?.clientMessageId === clientMessageId && (!sid || pending.sessionId === sid)) {
+      return {
+        draft,
+        sid: pending.sessionId || sid,
+        cwd: pending.cwd,
+        attachmentIds: pending.attachmentIds,
+        filesToUpload: [],
+      };
+    }
+    return { draft, sid, cwd, attachmentIds: [], filesToUpload: files };
+  }, [selectedWorkspace, draftConfigOptions, draftModes]);
+
+  const applyCreatedPromptSession = useCallback(function applyCreatedPromptSession(
+    snap: SessionSnapshot,
+    draft: ReturnType<typeof preparePrompt>['draft']
+  ) {
+    if (draft.overrides.model || draft.overrides.thoughtLevel) {
+      writeSessionConfigPrefs(snap.sessionId, draft.overrides);
+    }
+    draftOverridesRef.current = {};
+    if (statusDefaultsRef.current.configOptions.length > 0) {
+      setDraftConfigOptions(statusDefaultsRef.current.configOptions);
+    }
+    if (statusDefaultsRef.current.modes) {
+      setDraftModes(statusDefaultsRef.current.modes);
+    }
+    const sid = snap.sessionId;
+    const cwd = snap.cwd || draft.workspace;
+    const canApply = versionTrackerRef.current.shouldApplySnapshot(sid, snap.stateVersion, snap.bootId);
+    if (canApply && stayedInOriginalDraft()) {
+      setActiveSessionSync(snap);
+      writeSessionIdToHash(sid);
+      wsRef.current?.send({
+        type: 'subscribe',
+        sessionId: sid,
+        skipSnapshot: true,
+        messageLimit: getAdaptiveMessageLimit(),
+      });
+    }
+    if (showAllWorkspacesRef.current) {
+      void refreshSessions(selectedWorkspaceRef.current, true);
+    } else {
+      void refreshSessions(draft.workspace, false);
+    }
+    return { sid, cwd };
+
+    function stayedInOriginalDraft() {
+      return openRequestIdRef.current === draft.openRequestId &&
+        draftWorkspaceEpochRef.current === draft.workspaceEpoch &&
+        !activeSessionIdRef.current &&
+        (!selectedWorkspaceRef.current || selectedWorkspaceRef.current === draft.workspace);
+    }
+  }, [refreshSessions, setActiveSessionSync]);
+
+  const applyPromptAck = useCallback(function applyPromptAck(sid: string, ack: PromptAck, preferredConfig: StoredConfigPrefs) {
+    const acceptedMessage = ack.message;
+    const ackVer = typeof ack.stateVersion === 'number' ? ack.stateVersion : -1;
+    const activeBootId = versionTrackerRef.current.getBootId();
+    const ackBootMismatch = Boolean(ack.bootId && activeBootId && ack.bootId !== activeBootId);
+    const shouldApplyRunningFromAck = versionTrackerRef.current.shouldApplyPromptAck(sid, ack.stateVersion, ack.bootId);
+    if (ackBootMismatch) {
+      void refreshStatus();
+    } else if (activeSessionIdRef.current === sid) {
+      if (shouldApplyRunningFromAck) {
+        prevRunningRef.current = true;
+      }
+      setActiveSession((prev) => {
+        if (!prev || prev.sessionId !== sid) return prev;
+        const withMsg = applyDeltaToSnapshot(prev, {
+          kind: 'message_append',
+          message: acceptedMessage,
+        });
+        if (!shouldApplyRunningFromAck) return withMsg;
+        return applyDeltaToSnapshot(withMsg, {
+          kind: 'running_state',
+          isRunning: true,
+          lastError: null,
+          stateVersion: ackVer >= 0 ? ackVer : undefined,
+          turnStartedAt: withMsg.turnStartedAt || acceptedMessage.timestamp || new Date().toISOString(),
+        });
+      });
+      wsRef.current?.send({
+        type: 'subscribe',
+        sessionId: sid,
+        skipSnapshot: !ack.reloaded,
+        messageLimit: getAdaptiveMessageLimit(),
+        preferredConfig: preferredPromptConfig(preferredConfig),
+      });
+    }
+    if (!ackBootMismatch && shouldApplyRunningFromAck) {
+      setSessions((prev) =>
+        prev.map((s) => (s.sessionId === sid ? { ...s, isRunning: true } : s))
+      );
+    }
+    wsRef.current?.probeOrReconnect();
+  }, [refreshStatus]);
+
+  function pinActivePromptConfig(sid: string) {
+    const saved = readSessionConfigPrefs(sid);
+    if (activeSessionIdRef.current !== sid || (saved.model && saved.thoughtLevel) || !activeSessionConfigRef.current.length) {
+      return;
+    }
+    const { model, thoughtLevel } = promptConfigFromOptions(activeSessionConfigRef.current);
+    if (model || thoughtLevel) {
+      writeSessionConfigPrefs(sid, {
+        model: saved.model || model,
+        thoughtLevel: saved.thoughtLevel || thoughtLevel,
+      });
+    }
+  }
+
   const sendPrompt = useCallback(
-    async (text: string, files: File[] = [], clientMessageId?: string): Promise<boolean> => {
-      const trimmed = text.trim();
-      const command = trimmed.match(/^\/(compact|fork)(?:\s|$)/i)?.[1]?.toLowerCase();
+    async function sendPrompt(text: string, files: File[] = [], clientMessageId?: string): Promise<boolean> {
+      const command = handlePromptCommand(text, files);
       if (command) {
-        if (files.length > 0) {
-          showError(`/${command} 不接收附件`);
-          return false;
-        }
-        if (command === 'compact') void compactSession();
-        else await forkSession();
-        return true;
-      }
-      if (trimmed.startsWith('/') && files.length === 0) {
-        const firstToken = trimmed.split(/\s+/)[0].slice(1).toLowerCase();
-        const modalMap: Record<string, InfoModalTab> = {
-          usage: 'usage',
-          quota: 'usage',
-          credits: 'usage',
-          config: 'config',
-          settings: 'config',
-          permissions: 'permissions',
-          skills: 'skills',
-          agents: 'agents',
-          plugin: 'plugin',
-          hooks: 'hooks',
-          changelog: 'changelog',
-          update: 'updates',
-          updates: 'updates',
-          help: 'help',
-        };
-        if (firstToken in modalMap) {
-          setInfoModalTab(modalMap[firstToken]);
-          return true;
-        }
+        if (command.completion) await command.completion;
+        return command.accepted;
       }
 
-      // Snapshot target session & draft context BEFORE async uploads so switching sessions mid-upload never misdelivers
-      const initialSessionId = activeSessionIdRef.current;
-      const initialCwd = activeSessionMetaRef.current.cwd || selectedWorkspace || undefined;
-      const initialWorkspace = selectedWorkspace;
-      const initialOpenReqId = openRequestIdRef.current;
-      const initialDraftWorkspaceEpoch = draftWorkspaceEpochRef.current;
-      const initialDraftModel = draftConfigOptions.find((o) => o.id === 'model' || o.category === 'model')?.currentValue;
-      const initialDraftThought = draftConfigOptions.find(
-        (o) => o.id === 'thought_level' || o.category === 'thought_level'
-      )?.currentValue;
-      const initialDraftMode = draftModes?.currentModeId;
-      const initialDraftOverrides = { ...draftOverridesRef.current };
-
-      // Reuse already-created session & uploaded attachmentIds ONLY when retrying the exact same
-      // clientMessageId on the matching target session (or draft) so switching sessions never misdelivers (R14-02).
-      const cachedAttempt =
-        clientMessageId &&
-        pendingPromptAttemptRef.current?.clientMessageId === clientMessageId &&
-        (!initialSessionId || pendingPromptAttemptRef.current.sessionId === initialSessionId)
-          ? pendingPromptAttemptRef.current
-          : null;
-
-      let attachmentIds: string[] = cachedAttempt ? cachedAttempt.attachmentIds : [];
-      if (!cachedAttempt && files.length > 0) {
+      const attempt = preparePrompt(files, clientMessageId);
+      const { draft, filesToUpload } = attempt;
+      let { sid, cwd, attachmentIds } = attempt;
+      if (filesToUpload.length > 0) {
         try {
-          const uploaded = await Promise.all(files.map((f) => api.uploadAttachment(f)));
+          const uploaded = await Promise.all(filesToUpload.map((f) => api.uploadAttachment(f)));
           attachmentIds = uploaded.map((u) => u.attachmentId);
-          if (clientMessageId) {
-            pendingPromptAttemptRef.current = {
-              clientMessageId,
-              sessionId: initialSessionId || '',
-              cwd: initialCwd || initialWorkspace,
-              attachmentIds,
-            };
-          }
+          rememberAttempt('upload');
         } catch (err) {
-          if (err instanceof ApiError && err.status === 401) {
-            setAuthenticated(false);
-            showError('登录会话已过期，请重新登录后重发（内容已保留）');
-          } else {
-            showError(err instanceof Error ? err.message : '附件上传失败');
-          }
-          return false;
+          return failPrompt('upload', err);
         }
       }
 
-      let sid = cachedAttempt?.sessionId || initialSessionId;
-      let targetCwd = cachedAttempt ? cachedAttempt.cwd : initialCwd;
       if (!sid) {
-        if (!initialWorkspace) {
+        if (!draft.workspace) {
           showError('请先选择一个工作空间');
           return false;
         }
         try {
-          const snap = await api.createSession(
-            initialWorkspace,
-            {
-              model: initialDraftModel,
-              thoughtLevel: initialDraftThought,
-              mode: initialDraftMode,
-            },
-            clientMessageId
-          );
-          if (initialDraftOverrides.model || initialDraftOverrides.thoughtLevel) {
-            writeSessionConfigPrefs(snap.sessionId, initialDraftOverrides);
-          }
-          draftOverridesRef.current = {};
-          if (statusDefaultsRef.current.configOptions.length > 0) {
-            setDraftConfigOptions(statusDefaultsRef.current.configOptions);
-          }
-          if (statusDefaultsRef.current.modes) {
-            setDraftModes(statusDefaultsRef.current.modes);
-          }
-          sid = snap.sessionId;
-          targetCwd = snap.cwd || initialWorkspace;
-          const canApplyCreatedSnapshot = versionTrackerRef.current.shouldApplySnapshot(
-            snap.sessionId,
-            snap.stateVersion,
-            snap.bootId
-          );
-          // Only take over active view if the user stayed on the SAME workspace's draft screen (R13-03)
-          const stayedInOriginalDraft =
-            canApplyCreatedSnapshot &&
-            openRequestIdRef.current === initialOpenReqId &&
-            draftWorkspaceEpochRef.current === initialDraftWorkspaceEpoch &&
-            !activeSessionIdRef.current &&
-            (!selectedWorkspaceRef.current || selectedWorkspaceRef.current === initialWorkspace);
-          if (stayedInOriginalDraft) {
-            setActiveSessionSync(snap);
-            writeSessionIdToHash(snap.sessionId);
-            wsRef.current?.send({
-              type: 'subscribe',
-              sessionId: sid,
-              skipSnapshot: true,
-              messageLimit: getAdaptiveMessageLimit(),
-            });
-          }
-          if (showAllWorkspacesRef.current) {
-            void refreshSessions(selectedWorkspaceRef.current, true);
-          } else {
-            void refreshSessions(initialWorkspace, false);
-          }
+          const snap = await api.createSession(draft.workspace, draft.config, clientMessageId);
+          ({ sid, cwd } = applyCreatedPromptSession(snap, draft));
         } catch (err) {
-          if (err instanceof ApiError && err.status === 401) {
-            setAuthenticated(false);
-            showError('登录会话已过期，请重新登录后重发（内容已保留）');
-          } else {
-            if (
-              err instanceof ApiError &&
-              err.status >= 400 &&
-              err.status < 500 &&
-              pendingPromptAttemptRef.current?.clientMessageId === clientMessageId
-            ) {
-              pendingPromptAttemptRef.current = null;
-            }
-            showError(err instanceof Error ? err.message : String(err));
-          }
-          return false;
+          return failPrompt('create', err);
         }
       }
 
-      if (clientMessageId) {
-        pendingPromptAttemptRef.current = {
-          clientMessageId,
-          sessionId: sid,
-          cwd: targetCwd,
-          attachmentIds,
-        };
-      }
-
+      rememberAttempt('send');
       const preferredConfig = readSessionConfigPrefs(sid);
-      let ack: { ok: true; message: ChatMessage; reloaded?: boolean; stateVersion?: number; bootId?: string };
+      let ack: PromptAck;
       try {
         ack = await api.sendPrompt(sid, {
           text,
           attachmentIds,
-          cwd: targetCwd,
-          preferredConfig:
-            preferredConfig.model || preferredConfig.thoughtLevel ? preferredConfig : undefined,
+          cwd,
+          preferredConfig: preferredPromptConfig(preferredConfig),
           clientMessageId,
-        });
+        }, undefined, () => manualCompactingSessionsRef.current.has(sid) ||
+          (activeSessionIdRef.current === sid && compactingSessionsRef.current.has(sid)));
       } catch (err) {
+        return failPrompt('send', err);
+      }
+
+      clearMatchingAttempt();
+      applyPromptAck(sid, ack, preferredConfig);
+      pinActivePromptConfig(sid);
+      return true;
+
+      function rememberAttempt(stage: 'upload' | 'send') {
+        if (!clientMessageId) return;
+        pendingPromptAttemptRef.current = {
+          clientMessageId,
+          sessionId: sid || '',
+          cwd: stage === 'upload' ? cwd || draft.workspace : cwd,
+          attachmentIds,
+        };
+      }
+
+      function clearMatchingAttempt() {
+        if (pendingPromptAttemptRef.current?.clientMessageId === clientMessageId) {
+          pendingPromptAttemptRef.current = null;
+        }
+      }
+
+      function failPrompt(stage: PromptStage, err: unknown) {
         if (err instanceof ApiError && err.status === 401) {
           setAuthenticated(false);
           showError('登录会话已过期，请重新登录后重发（内容已保留）');
-        } else if (err instanceof ApiError) {
-          // Clear cached upload IDs on deterministic 4xx (e.g., expired attachment) so retry re-uploads cleanly
-          if (err.status >= 400 && err.status < 500 && pendingPromptAttemptRef.current?.clientMessageId === clientMessageId) {
-            pendingPromptAttemptRef.current = null;
-          }
-          showError(err.message);
         } else {
-          const msg = err instanceof Error ? err.message : '';
-          showError(
-            msg.includes('发送超时')
-              ? msg
-              : '网络连接异常，消息未送达（内容已保留，请检查网络后重试）'
-          );
+          if (stage !== 'upload' && err instanceof ApiError && err.status >= 400 && err.status < 500) {
+            clearMatchingAttempt();
+          }
+          showError(promptErrorMessage(stage, err));
         }
         return false;
       }
-
-      if (pendingPromptAttemptRef.current?.clientMessageId === clientMessageId) {
-        pendingPromptAttemptRef.current = null;
-      }
-
-      const acceptedMessage = ack.message;
-      const ackVer = typeof ack.stateVersion === 'number' ? ack.stateVersion : -1;
-      const activeBootId = versionTrackerRef.current.getBootId();
-      const ackBootMismatch = Boolean(ack.bootId && activeBootId && ack.bootId !== activeBootId);
-      // Validate strictly against the active bootId generation (never let a stale ACK switch bootId, R11-05)
-      const shouldApplyRunningFromAck = versionTrackerRef.current.shouldApplyPromptAck(
-        sid,
-        ack.stateVersion,
-        ack.bootId
-      );
-
-      // Immediately reflect server-accepted message (deduped by message.id against WS message_append);
-      // skip mutating React state when ACK comes from a mismatched boot generation and trigger live re-sync.
-      if (ackBootMismatch) {
-        void refreshStatus();
-      } else if (activeSessionIdRef.current === sid) {
-        if (shouldApplyRunningFromAck) {
-          prevRunningRef.current = true;
-        }
-        setActiveSession((prev) => {
-          if (!prev || prev.sessionId !== sid) return prev;
-          const withMsg = applyDeltaToSnapshot(prev, {
-            kind: 'message_append',
-            message: acceptedMessage,
-          });
-          if (!shouldApplyRunningFromAck) return withMsg;
-          return applyDeltaToSnapshot(withMsg, {
-            kind: 'running_state',
-            isRunning: true,
-            lastError: null,
-            stateVersion: ackVer >= 0 ? ackVer : undefined,
-            turnStartedAt: withMsg.turnStartedAt || acceptedMessage.timestamp || new Date().toISOString(),
-          });
-        });
-        // Guarantee WS subscription exists (critical when server auto-loaded an evicted/restarted session)
-        wsRef.current?.send({
-          type: 'subscribe',
-          sessionId: sid,
-          skipSnapshot: !ack.reloaded,
-          messageLimit: getAdaptiveMessageLimit(),
-          preferredConfig:
-            preferredConfig.model || preferredConfig.thoughtLevel ? preferredConfig : undefined,
-        });
-      }
-      if (!ackBootMismatch && shouldApplyRunningFromAck) {
-        setSessions((prev) =>
-          prev.map((s) => (s.sessionId === sid ? { ...s, isRunning: true } : s))
-        );
-      }
-      // Probe or immediately reconnect WS so streaming deltas arrive promptly
-      wsRef.current?.probeOrReconnect();
-
-      // Pin the session's active model & thought_level on first sent prompt so future settings.json
-      // default changes don't retroactively overwrite a session you already conversed in.
-      const existingSaved = readSessionConfigPrefs(sid);
-      if (
-        activeSessionIdRef.current === sid &&
-        (!existingSaved.model || !existingSaved.thoughtLevel) &&
-        activeSessionConfigRef.current.length > 0
-      ) {
-        const m = activeSessionConfigRef.current.find((o) => o.id === 'model' || o.category === 'model')?.currentValue;
-        const t = activeSessionConfigRef.current.find(
-          (o) => o.id === 'thought_level' || o.category === 'thought_level'
-        )?.currentValue;
-        if (m || t) {
-          writeSessionConfigPrefs(sid, {
-            model: existingSaved.model || m,
-            thoughtLevel: existingSaved.thoughtLevel || t,
-          });
-        }
-      }
-      return true;
     },
-    [
-      selectedWorkspace,
-      draftConfigOptions,
-      draftModes,
-      compactSession,
-      forkSession,
-      refreshSessions,
-      refreshStatus,
-      setActiveSessionSync,
-      showError,
-    ]
+    [handlePromptCommand, preparePrompt, applyCreatedPromptSession, applyPromptAck, showError]
   );
 
   const cancelTurn = useCallback(() => {
@@ -2036,7 +1887,7 @@ export function useAgyWebUI() {
     sessions,
     sessionsLoading,
     refreshSessions,
-    activeSession,
+    activeSession: displayedSession,
     sideSession,
     sideSessionLoading,
     sendSidePrompt,
@@ -2046,7 +1897,7 @@ export function useAgyWebUI() {
     sessionLoading,
     loadingOlderMessages,
     loadOlderMessages,
-    compacting: compacting || Boolean(activeSession?.isCompacting),
+    compacting: Boolean(activeSession && (manualCompactingSessions.has(activeSession.sessionId) || activeSession.isCompacting)),
     compactSession,
     forkSession,
     clockOffsetMs,
@@ -2071,6 +1922,7 @@ export function useAgyWebUI() {
     gitStatus,
     refreshGitStatus,
     wsConnected,
+    subagentFeed,
     toastError,
     showError,
     dismissError: () => setToastError(null),

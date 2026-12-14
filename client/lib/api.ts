@@ -80,6 +80,11 @@ async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  subagentAction: (rootId: string, childId: string, action: 'prompt' | 'cancel', key: string, text?: string) =>
+    fetchJson<{ accepted: boolean }>(
+      `/api/sessions/${encodeURIComponent(rootId)}/subagents/${encodeURIComponent(childId)}/${action}`,
+      { method: 'POST', body: JSON.stringify({ key, text }) },
+    ),
   checkAuth: (signal?: AbortSignal) =>
     fetchJson<{ authenticated: boolean }>('/api/auth/me', signal ? { signal } : undefined),
   login: (token: string) =>
@@ -223,10 +228,18 @@ export const api = {
       preferredConfig?: { model?: string; thoughtLevel?: string };
       clientMessageId?: string;
     },
-    timeoutMs = 45_000
+    timeoutMs = 45_000,
+    isCompacting?: () => boolean
   ): Promise<{ ok: true; message: ChatMessage; reloaded?: boolean; stateVersion?: number; bootId?: string }> => {
     const controller = new AbortController();
-    const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+    let timer = 0;
+    const scheduleTimeout = () => {
+      timer = window.setTimeout(() => {
+        if (isCompacting?.()) scheduleTimeout();
+        else controller.abort();
+      }, timeoutMs);
+    };
+    scheduleTimeout();
     try {
       return await fetchJson<{
         ok: true;
@@ -244,7 +257,7 @@ export const api = {
       );
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') {
-        throw new Error('发送超时，服务器未响应（内容已保留，请检查网络后重试）', { cause: err });
+        throw new Error('发送超时，未能确认服务器是否收到；请先检查会话后再重试（内容已保留）', { cause: err });
       }
       throw err;
     } finally {

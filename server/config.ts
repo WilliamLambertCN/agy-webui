@@ -534,12 +534,12 @@ export function applyContextLimitToUsage(
   const used = Math.max(0, Number(rawUsage.used) || 0);
   const effectiveSize =
     limitOverride && limitOverride > 0 ? limitOverride : Math.max(0, Number(rawUsage.size) || 0);
-  const percentage =
-    effectiveSize > 0 ? Math.min(100, Math.round((used / effectiveSize) * 1000) / 10) : 0;
+  const percentage = effectiveSize > 0 ? Math.round((used / effectiveSize) * 1000) / 10 : 0;
   return {
     used,
     size: effectiveSize,
     percentage,
+    ...(rawUsage.estimated ? { estimated: true } : {}),
   };
 }
 

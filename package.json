@@ -1,6 +1,6 @@
 {
   "name": "agy-webui",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "private": true,
   "license": "MIT",
   "description": "Self-hosted WebUI for Google Antigravity CLI via official ACP stdio protocol",
@@ -24,10 +24,13 @@
     "start:https": "node scripts/https-proxy.mjs",
     "lint": "eslint .",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.server.json --noEmit && tsc -p tsconfig.test.json --noEmit",
-    "test": "node --import tsx --test tests/core.test.ts tests/acp-and-sessions.test.ts tests/update-service.test.ts tests/update-release.test.ts tests/update-build-isolation.test.ts"
+    "test": "node --import tsx --test tests/core.test.ts tests/acp-and-sessions.test.ts tests/update-service.test.ts tests/update-release.test.ts tests/update-build-isolation.test.ts tests/https-proxy-status.test.mjs tests/start-windows.test.mjs tests/composer-status.test.ts tests/subagent-ui.test.ts tests/side-chat-ui.test.ts tests/step-metrics-ui.test.ts tests/session-activity.test.ts tests/command-status-ui.test.ts tests/command-summary.test.ts tests/agy-background-tasks.test.ts tests/session-background-tasks.test.ts tests/agy-context-estimate.test.ts tests/agy-generator-step-metrics.test.ts tests/planner-step-usage.test.ts tests/thought-step-storage.test.ts tests/thought-metrics-match.test.ts tests/session-generation-delta.test.ts tests/session-generation-replay.test.ts tests/generation-metrics-assignments.test.ts tests/generation-metrics-scheduler.test.ts tests/turn-generation-metrics.test.ts tests/subagent-observer.test.ts"
   },
   "engines": {
     "node": "^20.19.0 || ^22.13.0 || >=24.0.0"
+  },
+  "optionalDependencies": {
+    "better-sqlite3": "12.8.0"
   },
   "dependencies": {
     "dotenv": "^16.4.7",
@@ -42,6 +45,7 @@
   "devDependencies": {
     "@eslint/js": "^10.0.1",
     "@tailwindcss/vite": "^4.0.9",
+    "@types/better-sqlite3": "^9.6.0",
     "@types/express": "^4.17.21",
     "@types/node": "^22.13.5",
     "@types/react": "^19.0.10",

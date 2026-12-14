@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { ManagedSessionState } from '../server/session-manager.js';
-import type { UpdateJobStatus } from '../shared/protocol.js';
+import type { SessionSnapshot, UpdateJobStatus } from '../shared/protocol.js';
 import {
   BASE_BUILD_INFO_REL_PATH,
   BASE_BUILD_INFO_SCHEMA_VERSION,
@@ -55,6 +55,39 @@ export function makeEmptyManagedState(overrides: Partial<ManagedSessionState> = 
     subscribers: new Set(),
     lastError: null,
     ...overrides,
+  };
+}
+
+export function makeMetricsChatFixture(long = false): SessionSnapshot {
+  const timestamp = '2026-12-03T11:00:02Z';
+  const progress = long ? '这是一条用于检查窄屏换行和页脚对齐的进度消息。'.repeat(9) : '进度消息。';
+  const result = long ? '检查完成，整轮统计不能用作单段统计。'.repeat(11) : '检查完成。';
+  return {
+    sessionId: 'fixture', cwd: 'C:/fixture', title: 'Metrics fixture', isRunning: false,
+    usage: null, configOptions: [], modes: null, availableCommands: [], pendingPermissions: [], pendingElicitations: [],
+    messages: [
+      { id: 'prompt', role: 'user', blocks: [{ id: 'prompt-text', kind: 'text', text: '请报告进度和结果。' }] },
+      {
+        id: 'answer', role: 'assistant', durationMs: 3500, completedAt: timestamp,
+        requestMetrics: [{ firstTextLatencyMs: 1234, cacheReadTokens: 120000, cacheWriteTokens: 0, outputTokens: 460 }],
+        blocks: [
+          { id: 'progress', kind: 'text', text: progress, timestamp, elapsedMs: 1550 },
+          { id: 'check', kind: 'tool', tool: { toolCallId: 'check', name: 'fixture', title: '检查 fixture', status: 'completed' } },
+          { id: 'final', kind: 'text', text: result, timestamp, elapsedMs: 3500, isTurnFinal: true },
+        ],
+      },
+      {
+        id: 'history', role: 'assistant', blocks: [{ id: 'history-text', kind: 'text', text: '没有统计的历史消息。' }],
+      },
+      {
+        id: 'tool-ending', role: 'assistant', durationMs: 4200, completedAt: timestamp,
+        requestMetrics: [{}, { cacheReadTokens: 0 }],
+        blocks: [
+          { id: 'tool-progress', kind: 'text', text: '本轮以工具结束。', timestamp, elapsedMs: 1800 },
+          { id: 'last-tool', kind: 'tool', tool: { toolCallId: 'last-tool', name: 'fixture', title: '结束 fixture', status: 'completed' } },
+        ],
+      },
+    ],
   };
 }
 

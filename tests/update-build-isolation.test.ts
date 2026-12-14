@@ -646,6 +646,7 @@ test('R18-01 & R18-02: Atomic snapshot build cryptographically binds dist artifa
     await fs.writeFile(path.join(r1Dir, 'shared', 'protocol.ts'), 'export const BUILD_TAG = "C1";\n', 'utf8');
     await fs.writeFile(path.join(r1Dir, 'server', 'app.ts'), 'import { BUILD_TAG } from "../shared/protocol.js";\nexport const tag = BUILD_TAG;\n', 'utf8');
     await fs.writeFile(path.join(r1Dir, 'server', 'index.ts'), 'export { tag } from "./app.js";\n', 'utf8');
+    await fs.writeFile(path.join(r1Dir, 'server', 'subagent-observer-handler.mjs'), 'export const fixture = true;\n', 'utf8');
     await fs.writeFile(path.join(r1Dir, 'scripts', 'build.mjs'), buildScriptSrc, 'utf8');
     await fs.writeFile(path.join(r1Dir, 'scripts', 'write-build-info.mjs'), legacyStampScriptSrc, 'utf8');
     await git1(['add', '.']);
@@ -1171,6 +1172,7 @@ test('R19-01, R19-02 & R19-03: Inner/outer worktree cleanup strips & verifies li
     await fs.writeFile(path.join(dir, 'shared', 'protocol.ts'), `export const TAG = ${JSON.stringify(tag)};\n`, 'utf8');
     await fs.writeFile(path.join(dir, 'server', 'app.ts'), 'import { TAG } from "../shared/protocol.js";\nexport const tag = TAG;\n', 'utf8');
     await fs.writeFile(path.join(dir, 'server', 'index.ts'), 'export { tag } from "./app.js";\n', 'utf8');
+    await fs.writeFile(path.join(dir, 'server', 'subagent-observer-handler.mjs'), 'export const fixture = true;\n', 'utf8');
     await fs.writeFile(path.join(dir, 'scripts', 'build.mjs'), buildScriptSrc, 'utf8');
     await git(['add', '.']);
     await git(['commit', '-m', 'init']);
@@ -1392,12 +1394,22 @@ test('R19-01, R19-02 & R19-03: Inner/outer worktree cleanup strips & verifies li
       windowsHide: true,
     });
     const built3aHtml = await fs.readFile(path.join(r3a.dir, 'dist', 'client', 'index.html'), 'utf8');
+    const builtHandler = await fs.readFile(path.join(r3a.dir, 'dist', 'server', 'server', 'subagent-observer-handler.mjs'), 'utf8');
+    assert.equal(builtHandler.replace(/\r\n/g, '\n'), 'export const fixture = true;\n');
     assert.ok(built3aHtml.includes('CLEAN-C1'), 'Local post-checkout hook MUST NOT mutate snapshot build input');
     assert.ok(!built3aHtml.includes('HOOK-TAMPERED'));
     const info3a = readBaseBuildInfoSync(r3a.dir);
     assert.equal(info3a.valid, true);
     assert.equal(info3a.head, r3a.head);
     assert.equal(info3a.dirty, false);
+    await fs.unlink(path.join(r3a.dir, 'server', 'subagent-observer-handler.mjs'));
+    const missingHandler = await execFileAsync(process.execPath, [path.join(r3a.dir, 'scripts', 'build.mjs'), 'server'], {
+      cwd: r3a.dir,
+      windowsHide: true,
+    }).then(() => ({ failed: false, stderr: '' }))
+      .catch((err: { stderr?: string }) => ({ failed: true, stderr: String(err.stderr || '') }));
+    assert.equal(missingHandler.failed, true);
+    assert.match(missingHandler.stderr, /subagent-observer-handler\.mjs/);
 
     // 3B: Even if a build plugin mutates a tracked file inside the snapshot worktree mid-build,
     //     post-build `verifyCleanSnapshotWorktree` refuses to stamp a clean commit identity!
@@ -1507,6 +1519,7 @@ test('R20-01, R20-02 & R20-03: Outer self-update disables hooks & enforces clean
       'utf8'
     );
     await fs.writeFile(path.join(dir, 'server', 'index.ts'), 'export { tag } from "./app.js";\n', 'utf8');
+    await fs.writeFile(path.join(dir, 'server', 'subagent-observer-handler.mjs'), 'export const fixture = true;\n', 'utf8');
     await fs.writeFile(path.join(dir, 'scripts', 'build.mjs'), buildScriptSrc, 'utf8');
     await git(['add', '.']);
     await git(['commit', '-m', 'v1']);

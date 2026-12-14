@@ -3,6 +3,8 @@ import { Loader2, X } from 'lucide-react';
 import type { FilePreviewRequest } from '@shared/protocol';
 import { ChatArea } from './components/ChatArea';
 import { Composer } from './components/Composer';
+import { SubagentContext } from './lib/subagent-feed';
+import { SubagentDock } from './components/SubagentPanel';
 import { ElicitationBar } from './components/ElicitationBar';
 import { FileViewerDrawer } from './components/FileViewerDrawer';
 import { ImageLightbox, type ImagePreviewTarget } from './components/ImageLightbox';
@@ -73,6 +75,37 @@ function isElementClippedOutsideView(el: HTMLElement): boolean {
   return clippedY || clippedX;
 }
 
+type AppUI = ReturnType<typeof useAgyWebUI>;
+
+function useSessionHeader({ authenticated, activeSession }: AppUI) {
+  const sessionTitle = activeSession?.title || '';
+  const pageTitle = authenticated ? sessionTitle.trim() : '';
+  useEffect(() => {
+    document.title = pageTitle ? `${pageTitle} - AGY WebUI` : 'AGY WebUI';
+  }, [pageTitle]);
+
+  return {
+    sessionId: activeSession?.sessionId || null,
+    sessionTitle,
+    isRunning: Boolean(activeSession?.isRunning),
+    contextUsage: activeSession?.usage || null,
+  };
+}
+
+function resolveWorkspace({ status, selectedWorkspace }: AppUI, activeCwd: string) {
+  const workspaces = status?.workspaces || [];
+  const activeWsInfo = workspaces.find((w) => w.path === activeCwd) || workspaces.find((w) => w.path === selectedWorkspace);
+  return { workspaces, selectedWorkspaceName: activeWsInfo?.name || activeCwd };
+}
+
+function resolveComposerOptions({ activeSession, draftConfigOptions, draftModes, draftCommands }: AppUI) {
+  return {
+    configOptions: activeSession?.configOptions.length ? activeSession.configOptions : draftConfigOptions,
+    modes: activeSession?.modes || draftModes,
+    availableCommands: activeSession?.availableCommands.length ? activeSession.availableCommands : draftCommands,
+  };
+}
+
 export default function App() {
   const ui = useAgyWebUI();
   const [sidebarOpen, setSidebarOpen] = useState(false);
@@ -88,15 +121,16 @@ export default function App() {
   const [filePreviewReq, setFilePreviewReq] = useState<FilePreviewRequest | null>(null);
   const [fileDrawerMounted, setFileDrawerMounted] = useState(false);
   const [previewImage, setPreviewImage] = useState<ImagePreviewTarget | null>(null);
+  const [pendingSend, setPendingSend] = useState<{ sessionId: string | null } | null>(null);
   const activeCwdRef = useRef<string>('');
   const fileReturnTargetRef = useRef<HTMLElement | null>(null);
   const flashedFileSourceRef = useRef<HTMLElement | null>(null);
   const fileReturnDelayTimerRef = useRef<number | null>(null);
   const fileReturnFlashTimerRef = useRef<number | null>(null);
-  const currentActiveCwd = ui.activeSession?.cwd || ui.selectedWorkspace || '';
+  const activeCwd = ui.activeSession?.cwd || ui.selectedWorkspace;
   useEffect(() => {
-    activeCwdRef.current = currentActiveCwd;
-  }, [currentActiveCwd]);
+    activeCwdRef.current = activeCwd || '';
+  }, [activeCwd]);
 
   const clearFileReturnFlash = React.useCallback(() => {
     if (fileReturnDelayTimerRef.current !== null) {
@@ -182,10 +216,7 @@ export default function App() {
     });
   }, []);
 
-  const activeSessionTitle = ui.authenticated ? ui.activeSession?.title?.trim() || '' : '';
-  useEffect(() => {
-    document.title = activeSessionTitle ? `${activeSessionTitle} - AGY WebUI` : 'AGY WebUI';
-  }, [activeSessionTitle]);
+  const { sessionId, sessionTitle, isRunning, contextUsage } = useSessionHeader(ui);
 
   const [quotaNowMs, setQuotaNowMs] = useState<number>(() => Date.now());
   const fetchedUsageMs = ui.usage?.fetchedAt ? Date.parse(ui.usage.fetchedAt) : NaN;
@@ -254,10 +285,7 @@ export default function App() {
     );
   }
 
-  const workspaces = ui.status?.workspaces || [];
-  const activeCwd = ui.activeSession?.cwd || ui.selectedWorkspace;
-  const activeWsInfo = workspaces.find((w) => w.path === activeCwd) || workspaces.find((w) => w.path === ui.selectedWorkspace);
-  const selectedWorkspaceName = activeWsInfo?.name || activeCwd;
+  const { workspaces, selectedWorkspaceName } = resolveWorkspace(ui, activeCwd);
 
   const handleOpenResume = () => {
     setSidebarOpen(true);
@@ -279,16 +307,8 @@ export default function App() {
     }
   };
 
-  const effectiveConfigOptions =
-    ui.activeSession && ui.activeSession.configOptions.length > 0
-      ? ui.activeSession.configOptions
-      : ui.draftConfigOptions;
-  const effectiveModes = ui.activeSession?.modes || ui.draftModes;
+  const { configOptions, modes, availableCommands } = resolveComposerOptions(ui);
   const turboEnabled = ui.status?.toolPermission === 'always-proceed';
-  const effectiveCommands =
-    ui.activeSession && ui.activeSession.availableCommands.length > 0
-      ? ui.activeSession.availableCommands
-      : ui.draftCommands;
 
   return (
     <div className="okw-app-shell flex h-full w-full overflow-hidden text-slate-900 dark:text-slate-100">
@@ -308,7 +328,7 @@ export default function App() {
         onToggleShowAll={ui.setShowAllWorkspacesSessions}
         sessions={ui.sessions}
         sessionsLoading={ui.sessionsLoading}
-        activeSessionId={ui.activeSession?.sessionId || null}
+        activeSessionId={sessionId}
         onRefreshSessions={() => void ui.refreshSessions(ui.selectedWorkspace, ui.showAllWorkspacesSessions, true)}
         onCreateSession={(cwdOverride) => {
           if (cwdOverride) ui.setSelectedWorkspace(cwdOverride);
@@ -337,14 +357,14 @@ export default function App() {
           usage={displayUsageState.usage}
           usageLoading={ui.usageLoading}
           sessionLoading={ui.sessionLoading}
-          isSessionRunning={Boolean(ui.activeSession?.isRunning)}
+          isSessionRunning={isRunning}
           compacting={ui.compacting}
-          contextUsage={ui.activeSession?.usage || null}
+          contextUsage={contextUsage}
           gitStatus={ui.gitStatus}
           selectedWorkspaceName={selectedWorkspaceName}
           selectedWorkspacePath={activeCwd}
-          sessionId={ui.activeSession?.sessionId || null}
-          sessionTitle={ui.activeSession?.title || ''}
+          sessionId={sessionId}
+          sessionTitle={sessionTitle}
           wsConnected={ui.wsConnected}
           desktopSidebarCollapsed={desktopCollapsed}
           rightPanelTab={rightPanelTab}
@@ -382,6 +402,8 @@ export default function App() {
         <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
           <ChatArea
             session={ui.activeSession}
+            compacting={ui.compacting}
+            sending={pendingSend?.sessionId === sessionId}
             sessionLoading={ui.sessionLoading}
             loadingOlderMessages={ui.loadingOlderMessages}
             clockOffsetMs={ui.clockOffsetMs}
@@ -395,43 +417,51 @@ export default function App() {
           />
 
           <PermissionBar
-            currentSessionId={ui.activeSession?.sessionId || null}
+            currentSessionId={sessionId}
             allPermissions={ui.globalPermissions}
             onRespond={ui.respondPermission}
             onJumpToSession={(sid) => void ui.openSession(sid)}
           />
 
           <ElicitationBar
-            currentSessionId={ui.activeSession?.sessionId || null}
+            currentSessionId={sessionId}
             allElicitations={ui.globalElicitations}
             onRespond={ui.respondElicitation}
             onJumpToSession={(sid) => void ui.openSession(sid)}
           />
         </div>
 
-        <Composer
-          sessionId={ui.activeSession?.sessionId || null}
-          cwd={activeCwd}
-          isRunning={Boolean(ui.activeSession?.isRunning)}
-          disabled={false}
-          configOptions={effectiveConfigOptions}
-          modes={effectiveModes}
-          toolPermission={ui.status?.toolPermission}
-          availableCommands={effectiveCommands}
-          onSend={ui.sendPrompt}
-          onCancel={ui.cancelTurn}
-          onSetConfig={ui.setConfigOption}
-          onSetMode={ui.setMode}
-          onSetTurbo={ui.setTurbo}
-          onOpenResume={handleOpenResume}
-          onOpenSideChat={handleOpenSideChat}
-          onPreviewImage={setPreviewImage}
-          onOpenFile={openFilePreview}
-          onError={ui.showError}
-          inputRef={composerInputRef}
-        />
+        <SubagentContext.Provider value={ui.subagentFeed}>
+          <Composer
+            sessionId={sessionId}
+            cwd={activeCwd}
+            isRunning={isRunning}
+            sending={pendingSend !== null}
+            onPendingSendChange={setPendingSend}
+            contextUsage={ui.activeSession?.usage}
+            activitySession={ui.activeSession}
+            clockOffsetMs={ui.clockOffsetMs}
+            disabled={false}
+            configOptions={configOptions}
+            modes={modes}
+            toolPermission={ui.status?.toolPermission}
+            availableCommands={availableCommands}
+            onSend={ui.sendPrompt}
+            onCancel={ui.cancelTurn}
+            onSetConfig={ui.setConfigOption}
+            onSetMode={ui.setMode}
+            onSetTurbo={ui.setTurbo}
+            onOpenResume={handleOpenResume}
+            onOpenSideChat={handleOpenSideChat}
+            onPreviewImage={setPreviewImage}
+            onOpenFile={openFilePreview}
+            onError={ui.showError}
+            inputRef={composerInputRef}
+          />
+        </SubagentContext.Provider>
       </main>
 
+      <SubagentDock feed={ui.subagentFeed} session={ui.activeSession} onOpen={closeRightPanel} otherPanel={rightPanelTab} />
       <RightPanel
         openTab={rightPanelTab}
         onSelectTab={(tab) => {

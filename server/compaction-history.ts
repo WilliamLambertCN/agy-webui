@@ -20,10 +20,47 @@ interface TranscriptStep {
 interface Checkpoint extends ContextCompaction {
   step: number;
   timestamp?: string;
-  userTurns: number;
 }
 
-async function resolveTranscript(roots: string[], sessionId: string): Promise<string | undefined> {
+interface ReplayAnchor {
+  position: number;
+  step?: number;
+  time: number;
+}
+
+function replayMessageTime(message: ChatMessage): number {
+  if (message.timestamp) return Date.parse(message.timestamp);
+  for (const block of message.blocks) {
+    if (block.kind === 'text' && block.timestamp) return Date.parse(block.timestamp);
+  }
+  return Date.parse(message.completedAt ?? '');
+}
+
+function replayAnchors(messages: ChatMessage[], textSteps?: ReadonlyMap<number, { messageId: string }>): ReplayAnchor[] {
+  const firstSteps = new Map<string, number>();
+  for (const [step, { messageId }] of textSteps ?? []) {
+    firstSteps.set(messageId, Math.min(step, firstSteps.get(messageId) ?? Infinity));
+  }
+  return messages.flatMap((message, position) => {
+    if (message.role === 'system') return [];
+    const step = firstSteps.get(message.id);
+    const time = replayMessageTime(message);
+    return step !== undefined || Number.isFinite(time) ? [{ position, step, time }] : [];
+  });
+}
+
+function checkpointPosition(record: Checkpoint, anchors: ReplayAnchor[], end: number, pending: boolean): number {
+  const time = Date.parse(record.timestamp ?? '');
+  let afterPrevious = 0;
+  for (const anchor of anchors) {
+    const relative = anchor.step === undefined ? anchor.time - time : anchor.step - record.step;
+    if (relative > 0) return anchor.position;
+    if (relative < 0) afterPrevious = anchor.position + 1;
+  }
+  return pending ? end : afterPrevious;
+}
+
+export async function resolveTranscript(roots: string[], sessionId: string): Promise<string | undefined> {
   if (!SESSION_UUID_RE.test(sessionId)) return undefined;
   for (const root of roots) {
     const folder = path.join(root, sessionId, '.system_generated', 'logs');
@@ -48,27 +85,29 @@ function parseStep(line: string): TranscriptStep | undefined {
   }
 }
 
-function isUserTurn(row: TranscriptStep): boolean {
-  if (row.type !== 'USER_INPUT' || typeof row.content !== 'string') return false;
+function readUserRequest(row: TranscriptStep): string | undefined {
+  if (row.type !== 'USER_INPUT' || typeof row.content !== 'string') return undefined;
   const request = row.content.match(/<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/)?.[1];
-  if (request === undefined && row.source !== 'USER_EXPLICIT') return false;
-  return (request ?? row.content).trim() !== '/compact';
+  if (request === undefined && row.source !== 'USER_EXPLICIT') return undefined;
+  return (request ?? row.content).trim();
 }
 
-function readCheckpoint(row: TranscriptStep, userTurns: number, tokensBefore?: number): Checkpoint | undefined {
+function readCheckpoint(row: TranscriptStep, tokensBefore?: number): Checkpoint | undefined {
   if (!Number.isSafeInteger(row.step_index) || row.status !== 'DONE' || typeof row.content !== 'string') return undefined;
   const summary = row.content.match(/<summary>\s*([\s\S]+?)\s*<\/summary>/i)?.[1]?.trim();
   const truncated = /^# Resuming from a compaction\r?\n/.test(row.content) && /\n<truncated \d+ bytes>\s+NOTE: The output was truncated because it was too long\./.test(row.content);
   if (!summary && !truncated) return undefined;
-  return { step: row.step_index, timestamp: row.created_at, userTurns, tokensBefore, summary };
+  return { step: row.step_index, timestamp: row.created_at, tokensBefore, summary };
 }
 
-function inputTokens(row: TranscriptStep): number | undefined {
+function readPlannerInput(row: TranscriptStep, isCompactRequest: boolean): number | undefined {
+  if (row.type !== 'PLANNER_RESPONSE' || isCompactRequest) return undefined;
   const { input_tokens: input, cache_read_tokens: cached = 0 } = row;
-  if (typeof input !== 'number' || !Number.isFinite(input) || input < 0 || !Number.isFinite(cached) || cached < 0) {
+  if (typeof input !== 'number' || !Number.isSafeInteger(input) || input < 0 || !Number.isSafeInteger(cached) || cached < 0) {
     return undefined;
   }
-  return input + cached;
+  const total = input + cached;
+  return Number.isSafeInteger(total) ? total : undefined;
 }
 
 function readAutomaticKeys(file?: string): Set<string> {
@@ -106,23 +145,29 @@ export class CompactionHistory {
 
   private async readSteps(lines: AsyncIterable<string>): Promise<Checkpoint[]> {
     const records: Checkpoint[] = [];
-    let userTurns = 0;
+    let isCompactRequest = false;
     let lastInput: number | undefined;
     let pending: Checkpoint | undefined;
     for await (const line of lines) {
       const row = parseStep(line);
       if (!row) continue;
-      if (isUserTurn(row)) userTurns += 1;
+      const request = readUserRequest(row);
+      if (request !== undefined) isCompactRequest = request === '/compact';
       if (row.type === 'CHECKPOINT') {
-        pending = readCheckpoint(row, userTurns, lastInput);
-        if (pending) records.push(pending);
+        const checkpoint = readCheckpoint(row, lastInput);
+        if (!checkpoint) continue;
+        records.push(checkpoint);
+        pending = checkpoint;
+        isCompactRequest = true;
         lastInput = undefined;
-      } else if (row.type === 'PLANNER_RESPONSE') {
-        lastInput = inputTokens(row);
-        if (pending && lastInput !== undefined) {
-          pending.tokensAfter = lastInput;
-          pending = undefined;
-        }
+        continue;
+      }
+      const used = readPlannerInput(row, isCompactRequest);
+      if (used === undefined) continue;
+      lastInput = used;
+      if (pending) {
+        pending.tokensAfter = used;
+        pending = undefined;
       }
     }
     return records;
@@ -163,20 +208,28 @@ export class CompactionHistory {
     return undefined;
   }
 
-  async restore(sessionId: string, messages: ChatMessage[]): Promise<ChatMessage | undefined> {
+  async restore(
+    sessionId: string, messages: ChatMessage[], textSteps?: ReadonlyMap<number, { messageId: string }>,
+  ): Promise<ChatMessage | undefined> {
     const records = await this.read(sessionId);
     if (!records.length) return undefined;
-    const userPositions: number[] = [];
-    messages.forEach((message, index) => {
-      if (message.role === 'user') userPositions.push(index);
-    });
+    const anchors = replayAnchors(messages, textSteps);
+    const existing = new Map(messages.filter(message => message.compaction).map(message => [message.id, message]));
     const end = messages.length;
     const latest = records.at(-1);
     let pending: ChatMessage | undefined;
-    for (const record of records.reverse()) {
+    let position = 0;
+    let inserted = 0;
+    for (const record of records) {
       const message = this.toMessage(sessionId, record);
-      messages.splice(userPositions[record.userTurns] ?? end, 0, message);
-      if (record === latest && record.tokensAfter === undefined) pending = message;
+      const unmeasured = record === latest && record.tokensAfter === undefined;
+      const previous = existing.get(message.id);
+      if (unmeasured) pending = previous ?? message;
+      if (previous) continue;
+      position = Math.max(position, checkpointPosition(record, anchors, end, unmeasured));
+      messages.splice(position + inserted, 0, message);
+      existing.set(message.id, message);
+      inserted += 1;
     }
     return pending;
   }

@@ -20,9 +20,17 @@ export interface AcpServerRequestEvent {
 export interface AcpClientOptions {
   agyBin: string;
   processPerSession?: boolean;
+  observerDirectory?: string;
   cwd?: string;
   env?: NodeJS.ProcessEnv;
   clientVersion?: string;
+}
+
+export interface AcpConnectionIdentity {
+  readonly name?: string;
+  readonly version?: string;
+  readonly protocolVersion?: number;
+  readonly processPerSession: boolean;
 }
 
 export class AcpClient extends EventEmitter {
@@ -38,6 +46,7 @@ export class AcpClient extends EventEmitter {
   private connected = false;
   private serverName = 'Antigravity ACP Server';
   private serverVersion = 'unknown';
+  private connectionIdentity?: AcpConnectionIdentity;
   private restartAttempt = 0;
   private restartTimer: NodeJS.Timeout | null = null;
   private startPromise: Promise<void> | null = null;
@@ -55,6 +64,10 @@ export class AcpClient extends EventEmitter {
       version: this.serverVersion,
       stderrTail: this.stderrTail.slice(-10),
     };
+  }
+
+  getConnectionIdentity(): AcpConnectionIdentity | undefined {
+    return this.connected ? this.connectionIdentity : undefined;
   }
 
   async ensureStarted(): Promise<void> {
@@ -268,6 +281,7 @@ export class AcpClient extends EventEmitter {
     this.cleanupProcess();
 
     const args = ['acp'];
+    if (this.options.observerDirectory) args.push('--add-dir', this.options.observerDirectory);
     if (this.options.processPerSession) {
       args.push('--process-per-session');
     }
@@ -280,6 +294,7 @@ export class AcpClient extends EventEmitter {
     });
 
     this.proc = child;
+    this.emit('processStarted');
     this.stderrTail = [];
 
     child.stdin.on('error', (err) => {
@@ -324,6 +339,10 @@ export class AcpClient extends EventEmitter {
       this.scheduleRestart();
     });
 
+    await this.initializeConnection(child);
+  }
+
+  private async initializeConnection(child: ChildProcessWithoutNullStreams): Promise<void> {
     try {
       const initResp = (await this.sendRawRequest(
         'initialize',
@@ -341,6 +360,7 @@ export class AcpClient extends EventEmitter {
         },
         30_000
       )) as {
+        protocolVersion?: number;
         agentInfo?: { name?: string; version?: string };
       };
 
@@ -348,8 +368,14 @@ export class AcpClient extends EventEmitter {
         throw new Error('ACP process replaced during initialization');
       }
 
-      this.serverName = initResp?.agentInfo?.name || 'Antigravity ACP Server';
-      this.serverVersion = initResp?.agentInfo?.version || 'unknown';
+      this.connectionIdentity = {
+        name: initResp?.agentInfo?.name,
+        version: initResp?.agentInfo?.version,
+        protocolVersion: initResp?.protocolVersion,
+        processPerSession: Boolean(this.options.processPerSession),
+      };
+      this.serverName = this.connectionIdentity.name || 'Antigravity ACP Server';
+      this.serverVersion = this.connectionIdentity.version || 'unknown';
       this.connected = true;
       this.restartAttempt = 0;
       this.emitStatus();
@@ -488,6 +514,23 @@ export class AcpClient extends EventEmitter {
         reject(err instanceof Error ? err : new Error(String(err)));
       }
     });
+  }
+
+  private assertSubagentConnection(source: AcpConnectionIdentity) {
+    if (this.maintenancePaused || this.disposed || source.processPerSession || this.proc?.killed || this.getConnectionIdentity() !== source) {
+      throw new Error('子会话连接已变化');
+    }
+  }
+
+  promptSubagent(source: AcpConnectionIdentity, sessionId: string, text: string) {
+    this.assertSubagentConnection(source);
+    const params = { sessionId, prompt: [{ type: 'text', text }] };
+    return this.sendRawRequest('session/prompt', params, 0) as Promise<{ stopReason?: string }>;
+  }
+
+  cancelSubagent(source: AcpConnectionIdentity, sessionId: string) {
+    this.assertSubagentConnection(source);
+    this.writeJson({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId } });
   }
 
   async request<T = unknown>(

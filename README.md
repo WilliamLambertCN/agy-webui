@@ -14,7 +14,7 @@
 
 Control your local `agy` coding agent from your phone, tablet, or desktop browser—with full session interoperability, real-time permission approvals, file/diff preview drawers, quota monitoring, and built-in release updates.
 
-> **Compliance & Personal-Use Notice**: Under the *Google Antigravity Additional Terms of Service* (`https://antigravity.google/terms`), running an unmodified Antigravity harness through officially supported interfaces (including third-party UIs built on **ACP / Agent Client Protocol** and headless CLI commands) is permitted. AGY WebUI strictly invokes the stock **`agy acp`** stdio interface and official CLI commands (read-only queries plus user-triggered `agy update`). It **never** reads, parses, or forwards OAuth credentials, never bypasses runtime guardrails, and runs no custom model proxy loop. Restrict deployment strictly to **single-user personal remote access** to your own machine; never pool/share/resell personal quotas or expose an unauthenticated port publicly.
+> **Compliance & Personal-Use Notice**: Under the *Google Antigravity Additional Terms of Service* (`https://antigravity.google/terms`), running an unmodified Antigravity harness through officially supported interfaces (including third-party UIs built on **ACP / Agent Client Protocol** and headless CLI commands) is permitted. AGY WebUI uses the stock **`agy acp`** stdio interface and official CLI commands (read-only queries plus user-triggered `agy update`) for session operations. For supported CLI versions, it also reads local session checkpoints and transcripts in read-only mode to estimate context usage after compaction and associate reported token counts with individual replies. It **never** reads, parses, or forwards OAuth credentials, never bypasses runtime guardrails, and runs no custom model proxy loop. Restrict deployment strictly to **single-user personal remote access** to your own machine; never pool/share/resell personal quotas or expose an unauthenticated port publicly.
 
 > **UI Language Note**: Front-end UI labels and prompts are currently primarily in Simplified Chinese (contributions for English/i18n localization are welcome).
 
@@ -115,6 +115,16 @@ npm start          # Binds to 127.0.0.1:3080 by default (safest for local or tun
 # Or bind to LAN / Tailscale for phone & tablet access:
 npm run start:lan  # Equivalent to: node dist/server/server/index.js --host 0.0.0.0
 ```
+
+On Windows, `scripts\start-agy-webui.bat` starts the HTTPS proxy and checks for an existing instance. If one is running, choose **R** to restart, **S** to stop, or **Q** to leave it running. The script also accepts `--status`, `--stop`, and `--restart`.
+
+After compaction, AGY 1.5.30 sessions using ACP protocol 1 in shared-process mode can show an estimated context size immediately; the next model request replaces it with the measured value. Unsupported versions or unavailable checkpoint data remain pending rather than displaying a guess. Node 20 uses the optional `better-sqlite3` dependency to read session databases; Node 22.13+ and 24+ use built-in SQLite.
+
+In the same supported AGY mode, local records can provide per-generation statistics such as TTFT, estimated streaming TPS, and cache usage. The estimate divides total output (including thinking tokens) by the recorded streaming duration, excluding TTFT. It does not measure individual token arrivals. When several steps share one generation, the displayed statistics are marked as shared. The cache hit rate is shown only when the required counts are available.
+
+Background Bash lists only commands that AGY assigned a native background task ID. With AGY 1.5.30 and ACP 1 in shared-process mode, WebUI reads the local session database in read-only mode. The counter includes only tasks confirmed running on the current connection. Daemons remain tracked after the parent turn ends. After a disconnect or restart, unconfirmed tasks have unknown status. The exit code comes from the AGY task record and may differ from that of a subprocess. Finished tasks without a recorded exit code show an unknown exit code. `0` means no task is confirmed running; `—` means the mode is unsupported or the task list is unavailable.
+
+For subagent observation, WebUI attaches a dedicated local hooks directory to AGY sessions and stores lifecycle metadata locally. Child conversation contents are loaded through ACP when opened. History from before observation may be incomplete. In supported shared-process mode, you can watch a child live, queue an instruction while it runs, and continue the same child session after it stops normally while the parent request is still running. The child becomes read-only when the parent request ends; process-per-session mode provides a snapshot only. AGY remains responsible for actually dispatching subagents.
 
 When `AUTH_TOKEN` is unset on first start, AGY WebUI generates a high-entropy random token saved to `.agy-webui.token` (`0o600`) and prints it to the terminal.
 

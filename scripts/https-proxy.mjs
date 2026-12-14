@@ -1,3 +1,4 @@
+import { Buffer } from 'node:buffer';
 import { execFileSync, spawn } from 'node:child_process';
 import console from 'node:console';
 import fs from 'node:fs';
@@ -8,13 +9,24 @@ import os from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
 import { setTimeout as delay } from 'node:timers/promises';
-import dotenv from 'dotenv';
 
 const WEBUI_DIR = path.resolve(import.meta.dirname, '..');
-dotenv.config({ path: path.join(WEBUI_DIR, '.env') });
-
 const WEBUI_ENTRY = path.join(WEBUI_DIR, 'dist', 'server', 'server', 'index.js');
 const PID_FILE = path.join(WEBUI_DIR, '.agy-webui-proxy.pid');
+
+const args = new Set(process.argv.slice(2));
+const MODE = args.has('--stop')
+  ? 'stop'
+  : args.has('--restart') || args.has('--replace')
+    ? 'restart'
+    : args.has('--status')
+      ? 'status'
+      : 'start';
+
+if (MODE !== 'status') {
+  const { default: dotenv } = await import('dotenv');
+  dotenv.config({ path: path.join(WEBUI_DIR, '.env') });
+}
 
 const BACKEND_HOST = '127.0.0.1';
 const BACKEND_PORT = Number(process.env.AGY_BACKEND_PORT || process.env.PORT || 3080);
@@ -28,15 +40,6 @@ const KEY_PATH =
   process.env.AGY_TLS_KEY?.trim() ||
   path.join(os.homedir(), '.open-kimi-web', 'tls', 'local-ca', 'server.key');
 
-const args = new Set(process.argv.slice(2));
-const MODE = args.has('--stop')
-  ? 'stop'
-  : args.has('--restart') || args.has('--replace')
-    ? 'restart'
-    : args.has('--status')
-      ? 'status'
-      : 'start';
-
 function isPidAlive(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
@@ -47,52 +50,98 @@ function isPidAlive(pid) {
   }
 }
 
-function findRunningAgyProcesses() {
-  if (process.platform === 'win32') {
-    try {
-      const psScript = [
-        `$self = ${process.pid};`,
-        `$ppid = ${process.ppid || 0};`,
-        'Get-CimInstance Win32_Process | Where-Object {',
-        '  $_.Name -ieq "node.exe" -and $_.ProcessId -ne $self -and $_.ProcessId -ne $ppid -and $_.CommandLine -and (',
-        '    $_.CommandLine -match "https-proxy\\.mjs" -or',
-        '    $_.CommandLine -match "agy-webui\\\\dist\\\\server\\\\server\\\\index\\.js" -or',
-        '    $_.CommandLine -match "agy-webui/dist/server/server/index\\.js"',
-        '  )',
-        '} | Select-Object ProcessId, Name, CommandLine | ConvertTo-Json -Compress',
-      ].join(' ');
-      const out = execFileSync(
-        'powershell.exe',
-        ['-NoProfile', '-NonInteractive', '-Command', psScript],
-        { encoding: 'utf8', windowsHide: true, timeout: 8000 }
-      ).trim();
-      if (!out) return [];
-      const parsed = JSON.parse(out);
-      const list = Array.isArray(parsed) ? parsed : [parsed];
-      return list
-        .filter((item) => item && Number.isInteger(item.ProcessId) && item.ProcessId !== process.pid)
-        .map((item) => ({
-          pid: item.ProcessId,
-          name: item.Name || 'node.exe',
-          cmd: item.CommandLine || '',
-        }));
-    } catch {
-      // Fall back to PID file below
-    }
+function readPidFile() {
+  try {
+    return JSON.parse(fs.readFileSync(PID_FILE, 'utf8'));
+  } catch {
+    return null;
   }
+}
 
-  if (fs.existsSync(PID_FILE)) {
-    try {
-      const data = JSON.parse(fs.readFileSync(PID_FILE, 'utf8'));
-      const pids = [data?.proxyPid, data?.backendPid].filter(
-        (p) => Number.isInteger(p) && p !== process.pid && isPidAlive(p)
-      );
-      return pids.map((pid) => ({ pid, name: 'node', cmd: '' }));
-    } catch {
-      return [];
-    }
+function findPidFileProcesses() {
+  const data = readPidFile();
+  const pids = [data?.proxyPid, data?.backendPid].filter(
+    (pid) => pid !== process.pid && isPidAlive(pid)
+  );
+  return pids.map((pid) => ({ pid, name: 'node' }));
+}
+
+function isWindowsTargetPid(pid) {
+  return Number.isInteger(pid) && pid > 0 && pid !== process.pid && pid !== process.ppid;
+}
+
+function findWindowsAgyPids() {
+  try {
+    const entries = [import.meta.filename, WEBUI_ENTRY].map((entry) => entry.replaceAll('/', '\\'));
+    const encodedEntries = Buffer.from(JSON.stringify(entries), 'utf8').toString('base64');
+    const psScript = [
+      `$entries = ConvertFrom-Json ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${encodedEntries}')));`,
+      `Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction Stop | Where-Object {`,
+      `  $_.CommandLine -match '^(?:"[^"]+"|[^ \\t"]+)[ \\t]+("[^"]+"|[^ \\t"]+)(?=[ \\t]|\\z)' -and`,
+      '  [Array]::IndexOf($entries, $Matches[1].Trim([char]34).Replace([char]47, [char]92)) -ge 0',
+      '} | Select-Object -ExpandProperty ProcessId | ConvertTo-Json -Compress',
+    ].join(' ');
+    const out = execFileSync(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(psScript, 'utf16le').toString('base64')],
+      { encoding: 'utf8', windowsHide: true, timeout: 8000, stdio: ['ignore', 'pipe', 'pipe'] }
+    ).trim();
+    if (!out) return [];
+    const parsed = JSON.parse(out);
+    return (Array.isArray(parsed) ? parsed : [parsed]).filter(isWindowsTargetPid);
+  } catch {
+    return [];
   }
-  return [];
+}
+
+function readWindowsListeners() {
+  const listeners = new Set();
+  const systemRoot = process.env.SystemRoot;
+  if (!systemRoot) return listeners;
+  try {
+    const out = execFileSync(path.join(systemRoot, 'System32', 'netstat.exe'), ['-ano'], {
+      encoding: 'utf8', windowsHide: true, timeout: 2000, stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    for (const line of out.split(/\r?\n/)) {
+      const [protocol, local, , state, pid] = line.trim().split(/\s+/);
+      if (protocol !== 'TCP' || state !== 'LISTENING') continue;
+      listeners.add(`${pid}:${local.slice(local.lastIndexOf(':') + 1)}`);
+    }
+  } catch {
+  }
+  return listeners;
+}
+
+function findVerifiedWindowsPids() {
+  const { proxyPid, backendPid, httpsPort, backendPort } = readPidFile() ?? {};
+  const recorded = [[proxyPid, httpsPort], [backendPid, backendPort]];
+  const valid = recorded.every(([pid, port]) =>
+    isWindowsTargetPid(pid) && Number.isInteger(port) && port > 0 && port <= 65535
+  );
+  if (!valid || proxyPid === backendPid) return [];
+  const listeners = readWindowsListeners();
+  return recorded.every(([pid, port]) => listeners.has(`${pid}:${port}`))
+    ? [proxyPid, backendPid]
+    : [];
+}
+
+function findWindowsStatusPids() {
+  const verified = findVerifiedWindowsPids();
+  return verified.length > 0 ? verified : findWindowsAgyPids();
+}
+
+function reportStatus() {
+  const pids = process.platform === 'win32'
+    ? findWindowsStatusPids()
+    : findPidFileProcesses().map(({ pid }) => pid);
+  if (pids.length === 0) {
+    console.log('[https-proxy] Not running.');
+    return 1;
+  }
+  for (const pid of pids) {
+    console.log(`[https-proxy] Running PID=${pid}`);
+  }
+  return 0;
 }
 
 function findPortOwner(port) {
@@ -100,7 +149,7 @@ function findPortOwner(port) {
   try {
     const psScript =
       `$c = Get-NetTCPConnection -LocalPort ${port} -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1;` +
-      `if ($c) { $p = Get-CimInstance Win32_Process -Filter "ProcessId=$($c.OwningProcess)"; [PSCustomObject]@{ pid=$c.OwningProcess; name=$p.Name; cmd=$p.CommandLine } | ConvertTo-Json -Compress }`;
+      `if ($c) { $p = Get-CimInstance Win32_Process -Filter "ProcessId=$($c.OwningProcess)"; [PSCustomObject]@{ pid=$c.OwningProcess; name=$p.Name } | ConvertTo-Json -Compress }`;
     const out = execFileSync(
       'powershell.exe',
       ['-NoProfile', '-NonInteractive', '-Command', psScript],
@@ -127,15 +176,21 @@ function isPortListening(port, host = '127.0.0.1') {
   });
 }
 
+function killWindowsPidTrees(pids) {
+  const root = process.env.SystemRoot;
+  const taskkill = root ? path.join(root, 'System32', 'taskkill.exe') : 'taskkill.exe';
+  execFileSync(taskkill, [...pids.flatMap((pid) => ['/PID', String(pid)]), '/T', '/F'], {
+    stdio: 'ignore',
+    windowsHide: true,
+    timeout: 5000,
+  });
+}
+
 function killPidTree(pid) {
   if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) return;
   if (process.platform === 'win32') {
     try {
-      execFileSync('taskkill.exe', ['/PID', String(pid), '/T', '/F'], {
-        stdio: 'ignore',
-        windowsHide: true,
-        timeout: 5000,
-      });
+      killWindowsPidTrees([pid]);
       return;
     } catch {
       // Fallback to process.kill
@@ -148,28 +203,36 @@ function killPidTree(pid) {
   }
 }
 
-async function stopExistingInstances() {
-  const procs = findRunningAgyProcesses();
-  if (procs.length === 0) {
-    try {
-      if (fs.existsSync(PID_FILE)) fs.unlinkSync(PID_FILE);
-    } catch {
-      // ignore
-    }
-    return 0;
+function stopRunningAgyProcesses() {
+  if (process.platform === 'win32') {
+    const scanned = findWindowsAgyPids();
+    const pids = scanned.length > 0 ? scanned : findVerifiedWindowsPids();
+    if (pids.length === 0) return 0;
+    console.log(`[https-proxy] Stopping AGY WebUI (PIDs=${pids.join(', ')})`);
+    killWindowsPidTrees(pids);
+    return pids.length;
   }
 
+  const procs = findPidFileProcesses();
   for (const p of procs) {
     console.log(`[https-proxy] Stopping existing process PID=${p.pid} (${p.name})`);
     killPidTree(p.pid);
   }
+  return procs.length;
+}
 
-  const deadline = Date.now() + 4000;
-  while (Date.now() < deadline) {
-    const busyHttps = await isPortListening(HTTPS_PORT);
-    const busyBackend = await isPortListening(BACKEND_PORT);
-    if (!busyHttps && !busyBackend) break;
-    await delay(200);
+async function stopExistingInstances() {
+  const count = stopRunningAgyProcesses();
+  if (count === 0 && process.platform === 'win32') return 0;
+
+  if (count > 0) {
+    const deadline = Date.now() + 4000;
+    while (Date.now() < deadline) {
+      const busyHttps = await isPortListening(HTTPS_PORT);
+      const busyBackend = await isPortListening(BACKEND_PORT);
+      if (!busyHttps && !busyBackend) break;
+      await delay(200);
+    }
   }
 
   try {
@@ -177,7 +240,7 @@ async function stopExistingInstances() {
   } catch {
     // ignore
   }
-  return procs.length;
+  return count;
 }
 
 function removePidFile() {
@@ -237,33 +300,7 @@ function listLanUrls(port) {
   return Array.from(new Set(urls));
 }
 
-async function main() {
-  if (MODE === 'status') {
-    const procs = findRunningAgyProcesses();
-    if (procs.length === 0) {
-      console.log('[https-proxy] Not running.');
-      process.exit(1);
-    }
-    for (const p of procs) {
-      console.log(`[https-proxy] Running PID=${p.pid}: ${p.cmd}`);
-    }
-    process.exit(0);
-  }
-
-  if (MODE === 'stop') {
-    const count = await stopExistingInstances();
-    if (count === 0) {
-      console.log('[https-proxy] No running AGY WebUI / HTTPS proxy processes found.');
-    } else {
-      console.log(`[https-proxy] Stopped ${count} process(es).`);
-    }
-    process.exit(0);
-  }
-
-  if (MODE === 'restart') {
-    await stopExistingInstances();
-  }
-
+async function checkStartPrerequisites() {
   if (!fs.existsSync(WEBUI_ENTRY)) {
     console.error(`[https-proxy] Missing built agy-webui entry: ${WEBUI_ENTRY}`);
     console.error('[https-proxy] Run "npm run build" first.');
@@ -278,22 +315,18 @@ async function main() {
   for (const port of [HTTPS_PORT, BACKEND_PORT]) {
     if (await isPortListening(port)) {
       const owner = findPortOwner(port);
-      const isAgy =
-        owner?.cmd &&
-        (owner.cmd.includes('https-proxy.mjs') || owner.cmd.includes('agy-webui'));
-      if (isAgy) {
-        console.error(`[https-proxy] Port ${port} is already used by running AGY WebUI (PID=${owner.pid}).`);
-        console.error('[https-proxy] Run with "--stop" or "--restart" to replace it.');
-      } else {
-        console.error(
-          `[https-proxy] Port ${port} is already in use by another process` +
-            (owner ? ` (PID=${owner.pid}, ${owner.name})` : '') +
-            '.'
-        );
-      }
+      console.error(
+        `[https-proxy] Port ${port} is already in use by another process` +
+          (owner ? ` (PID=${owner.pid}, ${owner.name})` : '') +
+          '.'
+      );
       process.exit(2);
     }
   }
+}
+
+async function startProxy() {
+  await checkStartPrerequisites();
 
   const tlsOptions = {
     cert: fs.readFileSync(CERT_PATH),
@@ -438,8 +471,31 @@ async function main() {
   process.on('SIGTERM', shutdown);
 }
 
+async function main() {
+  if (MODE === 'status') {
+    process.exitCode = reportStatus();
+    return;
+  }
+
+  if (MODE === 'stop') {
+    const count = await stopExistingInstances();
+    if (count === 0) {
+      console.log('[https-proxy] No running AGY WebUI / HTTPS proxy processes found.');
+    } else {
+      console.log(`[https-proxy] Stopped ${count} process(es).`);
+    }
+    process.exit(0);
+  }
+
+  if (MODE === 'restart') {
+    await stopExistingInstances();
+  }
+
+  await startProxy();
+}
+
 main().catch((err) => {
   console.error('[https-proxy] Fatal error:', err);
-  removePidFile();
+  if (MODE !== 'status') removePidFile();
   process.exit(1);
 });

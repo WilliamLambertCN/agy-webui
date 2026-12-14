@@ -705,6 +705,44 @@ export function createApiRouter(deps: RouteDeps): Router {
     }
   });
 
+  router.get('/sessions/:id/subagents', (req: Request, res: Response) => {
+    try {
+      res.set('Cache-Control', 'no-store').json({ subagents: sessions.listSubagents(req.params.id) });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  router.get('/sessions/:id/subagents/:childId', async (req: Request, res: Response) => {
+    try {
+      if (rejectIfUpdating(res) || rejectIfCliMaintenance(res)) return;
+      const snapshot = await sessions.subagentSnapshot(req.params.id, req.params.childId);
+      res.set('Cache-Control', 'no-store').json(snapshot);
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  router.post('/sessions/:id/subagents/:childId/prompt', (req: Request, res: Response) => {
+    try {
+      if (rejectIfUpdating(res) || rejectIfCliMaintenance(res)) return;
+      const mode = sessions.sendSubagentPrompt(req.params.id, req.params.childId, req.body?.key, req.body?.text);
+      res.status(202).set('Cache-Control', 'no-store').json({ accepted: true, mode });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  router.post('/sessions/:id/subagents/:childId/cancel', (req: Request, res: Response) => {
+    try {
+      if (rejectIfUpdating(res) || rejectIfCliMaintenance(res)) return;
+      sessions.cancelSubagentPrompt(req.params.id, req.params.childId, req.body?.key);
+      res.status(202).set('Cache-Control', 'no-store').json({ accepted: true });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
   router.get('/sessions/:id/messages', async (req: Request, res: Response) => {
     try {
       const before = typeof req.query.before === 'string' ? req.query.before.trim() : '';

@@ -27,6 +27,11 @@ const projectRoot = path.resolve(scriptDir, '..');
 const distDir = path.join(projectRoot, 'dist');
 const buildInfoPath = path.join(distDir, 'build-info.json');
 
+function copyObserverHandler(sourceRoot, targetDist) {
+  const name = 'subagent-observer-handler.mjs';
+  fs.copyFileSync(path.join(sourceRoot, 'server', name), path.join(targetDist, 'server', 'server', name));
+}
+
 function invalidateBuildInfo() {
   try {
     fs.rmSync(buildInfoPath, { force: true });
@@ -503,6 +508,7 @@ if (mode === 'client') {
 if (mode === 'server') {
   invalidateBuildInfo();
   runNodeBin(tscBin, ['-p', 'tsconfig.server.json'], projectRoot);
+  copyObserverHandler(projectRoot, distDir);
   process.exit(0);
 }
 
@@ -556,6 +562,7 @@ try {
 
   runNodeBin(viteBin, ['build', '--outDir', path.join(stageDistDir, 'client'), '--emptyOutDir'], buildRoot);
   runNodeBin(tscBin, ['-p', 'tsconfig.server.json', '--outDir', path.join(stageDistDir, 'server')], buildRoot);
+  copyObserverHandler(buildRoot, stageDistDir);
 
   if (worktreeAdded && gitState.head) {
     verifyCleanSnapshotWorktree(stageSrcDir, gitState.head, 'after build');

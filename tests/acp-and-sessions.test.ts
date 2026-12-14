@@ -8,7 +8,8 @@ import path from 'node:path';
 import test from 'node:test';
 import express from 'express';
 import { WebSocket, WebSocketServer } from 'ws';
-import { AcpClient } from '../server/acp-client.js';
+import { AcpClient, type AcpConnectionIdentity } from '../server/acp-client.js';
+import type { AgyContextEstimate, AgyEstimateRequest } from '../server/agy-context-estimate.js';
 import { AttachmentError, AttachmentStore } from '../server/attachment-store.js';
 import { AuthService } from '../server/auth.js';
 import {
@@ -663,6 +664,10 @@ test('R2-04 & R2-05: clampToolOutput truncates large object/diff payloads and re
   const clampedObj = clampToolOutput({ output: bigStr }) as { output: string };
   assert.ok(clampedObj.output.length < 135_000);
   assert.ok(clampedObj.output.includes('truncated'));
+  const clampedArray = clampToolOutput([bigStr, bigStr]);
+  assert.ok(typeof clampedArray === 'string' && clampedArray.length < 135_000);
+  assert.ok(clampedArray.includes('truncated'));
+  assert.deepEqual(clampToolOutput(['short', { value: 1 }]), ['short', { value: 1 }]);
 
   const state = makeEmptyManagedState();
   applyAcpSessionUpdate(state, {
@@ -1203,6 +1208,9 @@ test('G-02 & G-05: performLoadOrReload restores state on recycle failure; model 
   const otherFrames: string[] = [];
   const otherWs = { OPEN: 1, readyState: 1, send: (s: string) => otherFrames.push(s), on: () => {} };
   await mgr.subscribe(otherWs as never, 'sess-other', true);
+  assert.deepEqual(otherFrames.splice(0).map(frame => JSON.parse(frame).patch), [
+    { kind: 'background_tasks_update', backgroundTasks: null },
+  ]);
   await mgr.setConfigOption('sess-g02', 'thought_level', 'low');
   const otherUntouched = await mgr.loadOrGetSession('sess-other', 'D:\\Projects\\demo', false);
   assert.equal(otherUntouched.configOptions.find((o) => o.id === 'model')?.currentValue, 'gemini-4-neon');
@@ -1633,6 +1641,16 @@ test('Session adaptive pagination, cursor slicing, and lazy ToolCall detail endp
                   },
                 },
               });
+              fakeAcp.emit('notification', {
+                method: 'session/update',
+                params: {
+                  sessionId: sid,
+                  update: {
+                    sessionUpdate: 'tool_call', toolCallId: 'command-54', name: 'run_command', status: 'completed',
+                    rawInput: { CommandLine: 'fixture-command' }, rawOutput: { exit_code: 7, output: 'fixture-command-output' },
+                  },
+                },
+              });
             }
           }
           return { sessionId: sid, configOptions: [] };
@@ -1693,6 +1711,17 @@ test('Session adaptive pagination, cursor slicing, and lazy ToolCall detail endp
       const toolDetail = (await resTool.json()) as { tool: { rawInput: unknown; rawOutput: { content: string } } };
       assert.deepEqual(toolDetail.tool.rawInput, { Path: 'src/index.ts' });
       assert.match(toolDetail.tool.rawOutput.content, /^huge output /);
+
+      const command = toolMsg.blocks.find((b) => b.tool?.toolCallId === 'command-54')?.tool;
+      assert.equal(command?.detailOmitted, true);
+      assert.equal(command?.rawInput, undefined);
+      assert.deepEqual(command?.rawOutput, { exit_code: 7 });
+      assert.equal(JSON.stringify(snapAuto).includes('fixture-command-output'), false);
+      const resCommand = await fetch(`${base}/api/sessions/sess-page-1/tools/command-54`, { headers });
+      assert.equal(resCommand.status, 200);
+      const commandDetail = (await resCommand.json()) as { tool: { rawInput: unknown; rawOutput: unknown } };
+      assert.deepEqual(commandDetail.tool.rawInput, { CommandLine: 'fixture-command' });
+      assert.deepEqual(commandDetail.tool.rawOutput, { exit_code: 7, output: 'fixture-command-output' });
 
       // Explicit limit=20 returns tail 20 messages (36..55)
       const res1 = await fetch(`${base}/api/sessions/sess-page-1?limit=20`, { headers });
@@ -3881,7 +3910,7 @@ test('Message & tool timing: live multi-card elapsed/total, parallel wait union,
         }),
         JSON.stringify({ type: 'PLANNER_RESPONSE', source: 'MODEL', created_at: '2026-12-03T11:00:05Z', tool_calls: [{ name: 'read_file' }] }),
         JSON.stringify({ type: 'GENERIC', content: 'huge tool output skipped by pre-filter' }),
-        JSON.stringify({ type: 'PLANNER_RESPONSE', source: 'MODEL', created_at: '2026-12-03T11:00:18Z', content: 'Checking files...' }),
+        JSON.stringify({ type: 'PLANNER_RESPONSE', source: 'MODEL', created_at: '2026-12-03T11:00:18Z', content: 'Checking files...', input_tokens: 400, cache_read_tokens: 800 }),
         JSON.stringify({ type: 'PLANNER_RESPONSE', source: 'MODEL', created_at: '2026-12-03T11:01:05Z', content: 'All clean!' }),
       ].join('\n') + '\n',
       'utf8'
@@ -3928,6 +3957,7 @@ test('Message & tool timing: live multi-card elapsed/total, parallel wait union,
     assert.equal(histA.timingSource, 'transcript');
     assert.equal(histA.durationMs, 65_000);
     assert.equal(histA.waitMs, undefined, 'Transcript backfill must NEVER fabricate waitMs');
+    assert.equal(histA.requestMetrics, undefined, 'Planner log counts are not ACP response counts');
     const histTexts = histA.blocks.filter((b): b is Extract<typeof b, { kind: 'text' }> => b.kind === 'text');
     assert.equal(histTexts[0].elapsedMs, 18_000);
     assert.equal(histTexts[0].isTurnFinal, false);
@@ -4420,6 +4450,855 @@ async function writeNativeTranscript(brainRoot: string, sessionId: string, steps
   await fs.appendFile(path.join(logs, 'transcript_full.jsonl'), steps.map((step) => JSON.stringify(step)).join('\n') + '\n');
 }
 
+const verifiedAcp: AcpConnectionIdentity = {
+  name: 'Antigravity ACP Server', version: '1.5.30', protocolVersion: 1, processPerSession: false,
+};
+
+function plannerUser(step_index: number) {
+  return { type: 'USER_INPUT', step_index, source: 'USER_EXPLICIT', content: 'Synthetic test prompt' };
+}
+
+function plannerStep(step_index: number, content: string, output_tokens: unknown = 16, cache_read_tokens: unknown = 79) {
+  return { type: 'PLANNER_RESPONSE', status: 'DONE', step_index, content, output_tokens, cache_read_tokens };
+}
+
+type PlannerReplayUpdate = Record<string, unknown>;
+
+function plannerTextChunk(text: string, messageId?: string): PlannerReplayUpdate {
+  return { sessionUpdate: 'agent_message_chunk', messageId, content: { type: 'text', text } };
+}
+
+async function makePlannerUsageSession(t: import('node:test').TestContext, options: {
+  source?: AcpConnectionIdentity | null;
+  prior?: object[];
+  persist?: boolean;
+  readGeneratorMetrics?: typeof import('../server/agy-generator-step-metrics.js').readAgyGeneratorMetrics;
+} = {}) {
+  const { EventEmitter } = await import('node:events');
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-webui-step-usage-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const sid = '36d27b15-57cf-4794-b4bc-a9189dfca735';
+  const brain = path.join(root, 'brain');
+  const write = (steps: object[]) => writeNativeTranscript(brain, sid, steps);
+  if (options.prior) await write(options.prior);
+  let source = options.source === undefined ? verifiedAcp : options.source ?? undefined;
+  let trusted = true;
+  let sentPrompts = 0;
+  let replay: PlannerReplayUpdate[] = [];
+  const metricsFile = path.join(root, TURN_METRICS_FILE_NAME);
+  const tool = { sessionUpdate: 'tool_call', toolCallId: 'synthetic-read', status: 'completed' };
+  const emit = (emitter: InstanceType<typeof EventEmitter>, sessionId: string, update: PlannerReplayUpdate) => {
+    emitter.emit('notification', { method: 'session/update', params: { sessionId, update } });
+  };
+  const makeAcp = (identity: () => AcpConnectionIdentity | undefined, sessionId: string, history: () => PlannerReplayUpdate[]) => {
+    const emitter = new EventEmitter();
+    return Object.assign(emitter, {
+      getConnectionIdentity: identity,
+      getStatus: () => ({ connected: true, serverName: verifiedAcp.name, version: verifiedAcp.version, stderrTail: [] }),
+      async recycle() { if (source) source = { ...source }; },
+      async request(method: string) {
+        if (method === 'session/new') return { sessionId };
+        if (method === 'session/list') return { sessions: [{ sessionId, cwd: root, title: 'Synthetic session' }] };
+        if (method === 'session/load') {
+          for (const update of history()) emit(emitter, sessionId, update);
+          return { sessionId };
+        }
+        if (method !== 'session/prompt') return {};
+        sentPrompts += 1;
+        return new Promise((resolve, reject) => emitter.emit('prompt-dispatched', (stopReason = 'end_turn') => {
+          if (stopReason === 'fixture-error') reject(new Error('Synthetic prompt error'));
+          else resolve({ stopReason, usage: { outputTokens: 47, cachedReadTokens: 90 } });
+        }));
+      },
+      async notify() {},
+    });
+  };
+  const workspace = { id: 'fixture', name: 'fixture', path: root, normalizedPath: normalizeWorkspacePath(root), exists: true, source: 'env' };
+  const workspaces = {
+    listTrusted: () => trusted ? [workspace] : [],
+    assertTrusted: () => {
+      if (!trusted) throw new Error('Fixture workspace trust revoked');
+      return workspace;
+    },
+  };
+  const acp = makeAcp(() => source, sid, () => replay);
+  const makeManager = (client: typeof acp, brainRoot: string) => new SessionManager(client as never, workspaces as never, {
+    brainRoots: [brainRoot], initialMetaWaitMs: 0, readGeneratorMetrics: options.readGeneratorMetrics,
+    turnMetrics: options.persist ? new TurnMetricsStore({ filePath: metricsFile }) : undefined,
+  });
+  const manager = makeManager(acp, brain);
+  const events: import('../shared/protocol.js').ServerWsMessage[] = [];
+  const socket = { readyState: 1, OPEN: 1, send: (raw: string) => events.push(JSON.parse(raw)), on() {} };
+  await manager.createSession(root);
+  manager.registerSocket(socket as never);
+  await manager.subscribe(socket as never, sid, true);
+
+  const text = (text: string, messageId?: string) => emit(acp, sid, plannerTextChunk(text, messageId));
+  const accept = (prompt = 'Synthetic test prompt') => manager.acceptAndStartPrompt(sid, prompt);
+  return {
+    write, text, accept, tool, metricsFile, events,
+    update: (update: PlannerReplayUpdate, sessionId = sid) => emit(acp, sessionId, update),
+    snapshot: () => manager.getCachedSnapshot(sid),
+    disconnect: () => acp.emit('status', { connected: false, version: verifiedAcp.version }),
+    sentPrompts: () => sentPrompts,
+    cut: () => emit(acp, sid, tool),
+    async reload(history: PlannerReplayUpdate[]) {
+      replay = history;
+      return manager.loadOrGetSession(sid, root, true, undefined, 0);
+    },
+    async restart(history: PlannerReplayUpdate[], identity: AcpConnectionIdentity | null = verifiedAcp, sessionId = sid) {
+      const restartedAcp = makeAcp(() => identity ?? undefined, sessionId, () => history);
+      const restarted = makeManager(restartedAcp, path.join(root, 'missing-brain'));
+      return restarted.loadOrGetSession(sessionId, root, false, undefined, 0);
+    },
+    setTrusted: (value: boolean) => { trusted = value; },
+    reconnect: () => { source = { ...verifiedAcp }; },
+    async start(prompt?: string) {
+      const dispatched = new Promise<(stopReason?: string) => void>(resolve => {
+        acp.once('prompt-dispatched', resolve);
+      });
+      const { completion } = await accept(prompt);
+      return { completion, finish: await dispatched };
+    },
+    cancel: () => manager.cancelTurn(sid),
+    last: () => manager.getCachedSnapshot(sid)?.messages.at(-1),
+    patches: () => events.flatMap(event => event.type === 'session_delta' && event.patch.kind === 'message_meta_update'
+      && event.patch.blockMeta?.stepUsage ? [event.patch] : []),
+  };
+}
+
+const daemonTool = {
+  sessionUpdate: 'tool_call', toolCallId: 'daemon-fixture', name: 'run_command', kind: 'execute', status: 'in_progress',
+  rawInput: { CommandLine: 'node hold.cjs', IsDaemon: true, WaitMsBeforeAsync: 500 },
+};
+
+function daemonTiming(session: GenerationSession) {
+  const block = session.snapshot()?.messages.flatMap(message => message.blocks)
+    .find(item => item.kind === 'tool' && item.tool.toolCallId === daemonTool.toolCallId);
+  assert(block?.kind === 'tool');
+  return block.tool;
+}
+
+test('Daemon timing: end_turn leaves the command open until the same ID finishes during a later turn', async t => {
+  const session = await makePlannerUsageSession(t, { source: null, persist: true });
+  const first = await session.start();
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  session.update(daemonTool);
+  session.update({ sessionUpdate: 'tool_call_update', toolCallId: daemonTool.toolCallId, status: 'pending' });
+  session.update({ sessionUpdate: 'tool_call_update', toolCallId: daemonTool.toolCallId, status: 'in_progress' });
+  session.text('started');
+  now += 500;
+  first.finish();
+  await first.completion;
+  const running = daemonTiming(session);
+  assert.equal(session.last()?.turnStatus, 'completed');
+  assert.equal(session.snapshot()?.isRunning, false);
+  assert.equal(running.status, 'in_progress');
+  assert.equal(running.completedAt, undefined);
+  assert.equal(running.durationMs, undefined);
+  const patches = () => session.events.flatMap(event => event.type === 'session_delta' && event.patch.kind === 'tool_upsert' &&
+    event.patch.tool.toolCallId === daemonTool.toolCallId ? [event.patch] : []);
+  assert.deepEqual(patches().map(p => p.tool.status), ['in_progress', 'pending', 'in_progress']);
+  const second = await session.start('continue');
+  session.text('next');
+  now += 3100;
+  const done = { sessionUpdate: 'tool_call_update', toolCallId: daemonTool.toolCallId, status: 'completed', rawOutput: { exit_code: 0 } };
+  session.update(done);
+  const finished = daemonTiming(session);
+  assert.equal(finished.startedAt, running.startedAt);
+  assert.equal(finished.durationMs, 3600);
+  assert.equal(finished.completedAt, new Date(now).toISOString());
+  assert.equal(finished.status, 'completed');
+  assert.equal(patches().at(-1)?.messageId, patches()[0].messageId);
+  assert.equal(patches().at(-1)?.tool.durationMs, 3600);
+  assert.equal(session.last()?.blocks.some(block => block.kind === 'tool'), false);
+  now += 1000;
+  session.update(done);
+  second.finish();
+  await second.completion;
+  assert.equal(daemonTiming(session).durationMs, 3600);
+  const [stored] = new TurnMetricsStore({ filePath: session.metricsFile }).getSessionMetrics(session.snapshot()!.sessionId);
+  assert.equal(stored.tools?.[0].durationMs, 3600);
+  assert.equal(stored.tools?.[0].completedAt, finished.completedAt);
+});
+
+test('Daemon timing: disconnect after end_turn clears activity without claiming an exit', async t => {
+  const session = await makePlannerUsageSession(t, { source: null });
+  const { finish, completion } = await session.start();
+  session.update(daemonTool);
+  finish();
+  await completion;
+  session.disconnect();
+  const interrupted = daemonTiming(session);
+  assert.equal(interrupted.status, 'unknown');
+  assert.equal(interrupted.completedAt, undefined);
+  assert.equal(interrupted.durationMs, undefined);
+  assert(session.events.some(event => event.type === 'session_delta' && event.patch.kind === 'tool_upsert' &&
+    event.patch.tool.toolCallId === daemonTool.toolCallId && event.patch.tool.status === 'unknown'));
+});
+
+test('Daemon timing: idle cancel and mid-turn disconnect stop reporting an open command', async t => {
+  const idle = await makePlannerUsageSession(t, { source: null });
+  const first = await idle.start();
+  idle.update(daemonTool);
+  first.finish();
+  await first.completion;
+  await idle.cancel();
+  assert.equal(daemonTiming(idle).status, 'unknown');
+  assert.equal(daemonTiming(idle).completedAt, undefined);
+  const active = await makePlannerUsageSession(t, { source: null });
+  const second = await active.start();
+  active.update(daemonTool);
+  active.disconnect();
+  second.finish();
+  await second.completion;
+  assert.equal(daemonTiming(active).status, 'unknown');
+  assert.equal(daemonTiming(active).completedAt, undefined);
+});
+
+test('Daemon timing: cancellation stops the running indication and a real late failure takes precedence', async t => {
+  const session = await makePlannerUsageSession(t, { source: null });
+  const { finish, completion } = await session.start();
+  session.update(daemonTool);
+  await session.cancel();
+  finish('cancelled');
+  await completion;
+  assert.equal(daemonTiming(session).status, 'cancelled');
+  session.update({ sessionUpdate: 'tool_call_update', toolCallId: daemonTool.toolCallId, title: 'cleanup' });
+  assert.equal(daemonTiming(session).completedAt, undefined);
+  session.update({ sessionUpdate: 'tool_call_update', toolCallId: daemonTool.toolCallId, status: 'failed' });
+  assert.equal(daemonTiming(session).status, 'failed');
+  assert(daemonTiming(session).completedAt);
+});
+
+test('Daemon timing: ordinary tools retain the turn fallback, exact terminal status is preserved', async t => {
+  const session = await makePlannerUsageSession(t, { source: null });
+  const { finish, completion } = await session.start();
+  session.update({ ...daemonTool, status: 'failed' });
+  session.update({ ...daemonTool, toolCallId: 'foreground', rawInput: { IsDaemon: false } });
+  session.update({ ...daemonTool, toolCallId: 'other-tool', name: 'read_file' });
+  session.update({ ...daemonTool, toolCallId: 'bad-input', rawInput: { IsDaemon: 'true' } });
+  finish();
+  await completion;
+  const tools = session.last()!.blocks.flatMap(block => block.kind === 'tool' ? [block.tool] : []);
+  assert.deepEqual(tools.map(tool => tool.status), ['failed', 'completed', 'completed', 'completed']);
+  assert(tools.every(tool => tool.completedAt && tool.durationMs !== undefined));
+});
+
+type GenerationSession = Awaited<ReturnType<typeof makePlannerUsageSession>>;
+type NativeGeneration = import('../server/agy-generator-step-metrics.js').AgyGeneratorStepMetrics;
+type NativeBatch = import('../server/agy-generator-step-metrics.js').AgyGeneratorMetricsRequest;
+
+function syntheticGeneration(generationIndex: number, ...stepIndices: number[]): NativeGeneration {
+  return { generationIndex, stepIndices, shared: stepIndices.length > 1, metrics: {
+    ttftMs: 100 + generationIndex, streamingDurationMs: 200 + generationIndex,
+    outputTokens: 12 + generationIndex, cacheReadTokens: generationIndex * 4, cacheWriteTokens: generationIndex + 5,
+  } };
+}
+
+function generationBatch() {
+  const byStep = new Map<number, NativeGeneration>();
+  const byToolCallId = new Map<string, NativeGeneration>();
+  const reads: Array<{ steps: number[]; tools: string[] }> = [];
+  const readGeneratorMetrics = async (request: NativeBatch) => {
+    const steps = [...request.stepIndices!];
+    const tools = [...request.toolCallIds!];
+    reads.push({ steps, tools });
+    return {
+      byStep: new Map([...byStep].filter(([index]) => steps.includes(index))),
+      byToolCallId: new Map([...byToolCallId].filter(([id]) => tools.includes(id))),
+    };
+  };
+  return { byStep, byToolCallId, reads, readGeneratorMetrics };
+}
+
+function generationCards(snapshot: import('../shared/protocol.js').SessionSnapshot | null) {
+  return snapshot?.messages.flatMap(message => message.blocks.flatMap(block => {
+    if (block.kind === 'text' && block.stepUsage?.modelCall) return [{ kind: 'text', ...block.stepUsage.modelCall }];
+    if (block.kind === 'thought' && block.modelCall) return [{ kind: 'thought', ...block.modelCall }];
+    if (block.kind === 'tool' && block.tool.modelCall) return [{ kind: 'tool', ...block.tool.modelCall }];
+    return [];
+  })) ?? [];
+}
+
+async function awaitGeneration(condition: () => boolean): Promise<void> {
+  const deadline = Date.now() + 4000;
+  while (!condition() && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.ok(condition(), 'generation event did not arrive while prompt was pending');
+}
+
+function generationDeltas(session: GenerationSession) {
+  return session.events.flatMap(event => event.type === 'session_delta' ? [event.patch] : []);
+}
+
+const generationUser = { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'Synthetic test prompt' } };
+const generationUsage = { sessionUpdate: 'usage_update', used: 272, size: 8192 };
+const generationTool = { sessionUpdate: 'tool_call', toolCallId: 'fixture-long-tool', status: 'in_progress' };
+const generationDone = { ...generationTool, sessionUpdate: 'tool_call_update', status: 'completed' };
+const generationThought = { ...plannerTextChunk('Synthetic thinking.', 'step-1'), sessionUpdate: 'agent_thought_chunk' };
+const generationRows = [
+  { ...plannerUser(0), status: 'DONE' },
+  { ...plannerStep(1, ''), thinking: 'Synthetic thinking.' },
+  plannerStep(3, 'Synthetic result.', 25, 0),
+];
+
+test('Generation stream reads the native SQLite snapshot with the associated tool still running', async t => {
+  const session = await makePlannerUsageSession(t);
+  const sid = session.snapshot()!.sessionId;
+  const conversations = path.join(path.dirname(session.metricsFile), 'conversations');
+  await fs.mkdir(conversations);
+  const file = path.join(conversations, `${sid}.db`);
+  const { isBuiltin } = await import('node:module');
+  const db = isBuiltin('node:sqlite') ? new (await import('node:sqlite')).DatabaseSync(file)
+    : new (await import('better-sqlite3')).default(file);
+  try {
+    db.exec(`CREATE TABLE trajectory_meta (cascade_id TEXT);
+      CREATE TABLE steps (idx INTEGER, step_type INTEGER, status INTEGER, step_format INTEGER, step_payload BLOB, metadata BLOB);
+      CREATE TABLE gen_metadata (idx INTEGER, data BLOB)`);
+    db.prepare('INSERT INTO trajectory_meta VALUES (?)').run(sid);
+    const field = (tag: number, body: Buffer) => Buffer.concat([Buffer.from([tag * 8 + 2, body.length]), body]);
+    const call = field(1, Buffer.from(generationTool.toolCallId));
+    const declaration = field(7, call);
+    const payload = Buffer.concat([Buffer.from([8, 15, 32, 3, 162, 1, declaration.length]), declaration]);
+    const insert = db.prepare('INSERT INTO steps VALUES (?, ?, ?, 0, ?, ?)');
+    insert.run(1, 15, 3, payload, null);
+    insert.run(2, 132, 2, null, field(4, call));
+    const usage = Buffer.from([16, 37, 24, 12, 32, 6, 40, 81]);
+    const chat = Buffer.concat([field(4, usage), field(11, Buffer.from([8, 1])), field(12, Buffer.from([8, 2]))]);
+    db.prepare('INSERT INTO gen_metadata VALUES (0, ?)').run(Buffer.concat([field(1, chat), field(2, Buffer.from([1, 2]))]));
+    const prompt = await session.start();
+    await session.write(generationRows.slice(0, 2));
+    session.update(generationThought);
+    session.update(generationTool);
+    await awaitGeneration(() => generationCards(session.snapshot())[0]?.kind === 'tool');
+    const running = generationCards(session.snapshot());
+    assert.equal(session.snapshot()?.isRunning, true);
+    assert.deepEqual(running, [{ kind: 'tool', shared: true, metrics: {
+      ttftMs: 1000, streamingDurationMs: 2000, inputTokens: 37, outputTokens: 12, cacheWriteTokens: 6, cacheReadTokens: 81,
+    } }]);
+    db.exec('UPDATE steps SET status=3 WHERE idx=2');
+    session.update(generationDone);
+    prompt.finish();
+    await prompt.completion;
+    assert.deepEqual(generationCards(session.snapshot()), running);
+  } finally {
+    db.close();
+  }
+});
+
+test('Generation stream retries a late tool record once while the model prompt is still pending', async t => {
+  const native = generationBatch();
+  const session = await makePlannerUsageSession(t, {
+    readGeneratorMetrics: async request => {
+      const result = await native.readGeneratorMetrics(request);
+      native.byToolCallId.set(generationTool.toolCallId, syntheticGeneration(0, 1, 2));
+      return result;
+    },
+  });
+  const prompt = await session.start();
+  session.update(generationTool);
+  await awaitGeneration(() => generationCards(session.snapshot()).length === 1);
+  assert.equal(native.reads.length, 2);
+  session.update(generationTool);
+  assert.deepEqual(generationCards(session.snapshot()), []);
+  prompt.finish();
+  await prompt.completion;
+  assert.deepEqual(generationCards(session.snapshot()), []);
+});
+
+test('Generation stream moves one shared metric from thought to running tool to exact text, then clears invalid text', async t => {
+  const native = generationBatch();
+  const shared = syntheticGeneration(7, 1, 2, 3);
+  native.byStep.set(1, shared).set(3, shared);
+  native.byToolCallId.set(generationTool.toolCallId, shared);
+  const session = await makePlannerUsageSession(t, native);
+  const prompt = await session.start();
+  await session.write(generationRows);
+  session.update(generationThought);
+  session.update(generationUsage);
+  const cards = () => generationCards(session.snapshot());
+  await awaitGeneration(() => cards()[0]?.kind === 'thought');
+  session.update(generationTool);
+  await awaitGeneration(() => cards()[0]?.kind === 'tool');
+  assert.deepEqual(cards(), [{ kind: 'tool', metrics: shared.metrics, shared: true }]);
+  assert.equal(session.snapshot()?.isRunning, true);
+  assert.ok(generationDeltas(session).some(patch => patch.kind === 'message_meta_update' && patch.blockMeta?.modelCall === null));
+  session.update(generationDone);
+  const done = generationDeltas(session).filter(patch => patch.kind === 'tool_upsert').at(-1);
+  assert.equal(done?.tool.status, 'completed');
+  assert.deepEqual(done?.tool.modelCall?.metrics, shared.metrics);
+  for (const char of 'Synthetic result.') session.text(char, 'step-3');
+  await awaitGeneration(() => cards()[0]?.kind === 'text');
+  assert.deepEqual(cards(), [{ kind: 'text', metrics: shared.metrics, shared: true }]);
+  assert.equal(generationDeltas(session).filter(patch => patch.kind === 'tool_upsert').at(-1)?.tool.modelCall, undefined);
+  assert.deepEqual(native.reads.at(-1), { steps: [3, 1], tools: [generationTool.toolCallId] });
+  native.byStep.clear();
+  native.byToolCallId.clear();
+  session.update(generationUsage);
+  await awaitGeneration(() => cards().length === 0);
+  assert.deepEqual(session.patches().at(-1)?.blockMeta?.stepUsage, {});
+  prompt.finish();
+  await prompt.completion;
+  assert.deepEqual(cards(), []);
+  assert.deepEqual(session.patches().at(-1)?.blockMeta?.stepUsage, { outputTokensIncludingThoughts: 25, cliReportedCacheReadTokens: 0 });
+});
+
+test('Generation stream flushes distinct native metrics and restores only exact turn targets from disk', async t => {
+  const native = generationBatch();
+  const thought = syntheticGeneration(0, 1);
+  const tool = syntheticGeneration(1, 2, 4);
+  const text = syntheticGeneration(2, 3);
+  const last = syntheticGeneration(3, 5);
+  native.byStep.set(1, thought).set(3, text).set(5, last);
+  native.byToolCallId.set(generationTool.toolCallId, tool);
+  const session = await makePlannerUsageSession(t, { ...native, persist: true });
+  const prompt = await session.start();
+  await session.write([...generationRows, plannerStep(5, 'No counts.', null, null)]);
+  const reply = plannerTextChunk('Synthetic result.', 'step-3');
+  const tail = plannerTextChunk('No counts.', 'step-5');
+  const history = [generationUser, generationThought, generationTool, generationDone, reply, session.tool, tail];
+  for (const update of history.slice(1)) session.update(update);
+  prompt.finish();
+  await prompt.completion;
+  const expected = [
+    { kind: 'thought', metrics: thought.metrics, shared: false }, { kind: 'tool', metrics: tool.metrics, shared: true },
+    { kind: 'text', metrics: text.metrics, shared: false }, { kind: 'text', metrics: last.metrics, shared: false },
+  ];
+  assert.deepEqual(generationCards(session.snapshot()), expected);
+  const texts = session.last()?.blocks.filter(block => block.kind === 'text') ?? [];
+  assert.equal(texts[0].stepUsage?.outputTokensIncludingThoughts, 25);
+  assert.equal(texts[0].stepUsage?.cliReportedCacheReadTokens, 0);
+  assert.equal(texts[1].stepUsage?.outputTokensIncludingThoughts, undefined);
+  assert.equal(session.last()?.requestMetrics?.[0].outputTokens, 47);
+  const raw = await fs.readFile(session.metricsFile, 'utf8');
+  assert.doesNotMatch(raw, /Synthetic thinking|Synthetic result|No counts|Synthetic test prompt/);
+  assert.deepEqual(generationCards(await session.reload(history)), expected);
+  assert.deepEqual(generationCards(await session.restart(history)), expected);
+  assert.deepEqual(generationCards(await session.restart(history, null)), []);
+  const other = { ...generationUser, content: { type: 'text', text: 'Another prompt.' } };
+  assert.deepEqual(generationCards(await session.restart([other, ...history.slice(1)])), []);
+  assert.deepEqual(generationCards(await session.restart([generationUser, generationThought, other, generationTool])), [expected[0]]);
+  assert.deepEqual(generationCards(await session.restart([generationUser, generationThought, generationTool, generationThought, generationTool])), []);
+  const disk = JSON.parse(raw);
+  disk.entries[0].tools.push(disk.entries[0].tools[0]);
+  await fs.writeFile(session.metricsFile, JSON.stringify(disk));
+  assert.deepEqual(generationCards(await session.restart(history)), [expected[0], expected[2], expected[3]]);
+});
+
+test('Generation stream keeps adjacent command replies separate through deltas, session/load and a new manager', async t => {
+  const native = generationBatch();
+  const tool = syntheticGeneration(4, 3, 4);
+  const first = syntheticGeneration(1, 5);
+  const second = syntheticGeneration(2, 7);
+  native.byToolCallId.set(generationTool.toolCallId, tool);
+  native.byStep.set(5, first).set(7, second);
+  const session = await makePlannerUsageSession(t, { ...native, persist: true });
+  const prompt = await session.start();
+  const running = 'Running.';
+  const done = 'Done.';
+  await session.write([plannerUser(0), plannerStep(5, running, 13), { type: 'TOOL_RESULT', step_index: 6 }, plannerStep(7, done, 14)]);
+  session.update(generationTool);
+  session.text('Run', 'step-5');
+  session.text('ning.', 'step-5');
+  await awaitGeneration(() => generationCards(session.snapshot()).length === 2);
+  assert.equal(generationCards(session.snapshot())[1].metrics.outputTokens, 13);
+  session.update(generationDone);
+  session.text('\n\nDo', 'step-7');
+  session.text('ne.', 'step-7');
+  prompt.finish();
+  await prompt.completion;
+  const texts = session.last()?.blocks.filter(block => block.kind === 'text') ?? [];
+  assert.deepEqual(texts.map(block => [block.text, block.stepUsage?.modelCall?.metrics.outputTokens]), [[running, 13], ['\n\nDone.', 14]]);
+  assert.notEqual(texts[0].id, texts[1].id);
+  assert.deepEqual(texts.map(block => block.isTurnFinal), [false, true]);
+  assert.ok(texts.every(block => block.timestamp && block.elapsedMs !== undefined));
+  const deltas = generationDeltas(session).filter(patch => patch.kind === 'block_text_delta');
+  assert.deepEqual(deltas.map(delta => delta.blockId), [texts[0].id, texts[0].id, texts[1].id, texts[1].id]);
+  assert.deepEqual(session.patches().map(p => p.blockMeta?.stepUsage?.modelCall?.metrics.outputTokens), [13, 14]);
+  const expected = [
+    { kind: 'tool', metrics: tool.metrics, shared: true }, { kind: 'text', metrics: first.metrics, shared: false },
+    { kind: 'text', metrics: second.metrics, shared: false },
+  ];
+  assert.deepEqual(generationCards(session.snapshot()), expected);
+  const persisted = new TurnMetricsStore({ filePath: session.metricsFile }).getSessionMetrics(session.snapshot()!.sessionId);
+  assert.deepEqual(persisted[0].plannerSteps?.map(step => [step.stepIndex, step.usage.modelCall?.metrics.outputTokens]), [[5, 13], [7, 14]]);
+  const history = [generationUser, generationTool, plannerTextChunk(running, 'step-5'), generationDone,
+    plannerTextChunk('\n\n', 'step-7'), plannerTextChunk(done, 'step-7')];
+  assert.deepEqual(generationCards(await session.reload(history)), expected);
+  assert.deepEqual(generationCards(await session.restart(history)), expected);
+  assert.deepEqual(generationCards(await session.restart(history, null)), []);
+  const altered = { ...generationUser, content: { type: 'text', text: 'Other prompt' } };
+  assert.deepEqual(generationCards(await session.restart([altered, ...history.slice(1)])), []);
+  const mixed = [generationUser, plannerTextChunk('Run', 'step-5'), plannerTextChunk('ning.', 'step-7')];
+  assert.deepEqual(plannerUsageFromSnapshot(await session.restart(mixed)), [undefined]);
+});
+
+test('Generation stream separates adjacent plain replies before any metrics arrive and drops both on abort', async t => {
+  for (const reason of ['complete', 'cancel', 'disconnect', 'steering']) {
+    await t.test(reason, async t => {
+      const native = generationBatch();
+      native.byStep.set(5, syntheticGeneration(1, 5)).set(7, syntheticGeneration(2, 7));
+      const session = await makePlannerUsageSession(t, { ...native, persist: true });
+      const prompt = await session.start();
+      session.text('Same', 'step-5');
+      session.text('Same', 'step-7');
+      const rows = [plannerUser(0), plannerStep(5, 'Same', 13), plannerStep(7, 'Same', 14)];
+      await session.write(rows);
+      session.update(generationUsage);
+      await awaitGeneration(() => generationCards(session.snapshot()).length === 2);
+      if (reason === 'cancel') await session.cancel();
+      if (reason === 'disconnect') session.disconnect();
+      if (reason === 'steering') {
+        const steer = await session.start('Synthetic steering');
+        steer.finish();
+        await steer.completion;
+      }
+      prompt.finish();
+      await prompt.completion;
+      const expected = reason === 'complete' ? [13, 14] : [];
+      assert.deepEqual(generationCards(session.snapshot()).map(card => card.metrics.outputTokens), expected);
+      const history = [generationUser, plannerTextChunk('Same', 'step-5'), plannerTextChunk('Same', 'step-7')];
+      assert.deepEqual(generationCards(await session.restart(history)).map(card => card.metrics.outputTokens), expected);
+    });
+  }
+});
+
+test('Generation stream drops a pending read on cancellation, disconnect, trust or connection change, error and steering', async t => {
+  for (const reason of ['cancel', 'disconnect', 'reconnect', 'trust', 'error', 'steering']) {
+    await t.test(reason, async t => {
+      const native = generationBatch();
+      native.byToolCallId.set(generationTool.toolCallId, syntheticGeneration(3, 1, 2));
+      let resume!: () => void;
+      const pending = new Promise<void>(resolve => { resume = resolve; });
+      const session = await makePlannerUsageSession(t, {
+        persist: true,
+        readGeneratorMetrics: async request => {
+          const result = await native.readGeneratorMetrics(request);
+          if (native.reads.length > 1) await pending;
+          return result;
+        },
+      });
+      const prompt = await session.start();
+      session.update(generationTool);
+      await awaitGeneration(() => generationCards(session.snapshot()).length === 1);
+      session.update(generationUsage);
+      await awaitGeneration(() => native.reads.length === 2);
+      if (reason === 'cancel') await session.cancel();
+      if (reason === 'disconnect') session.disconnect();
+      if (reason === 'reconnect') session.reconnect();
+      if (reason === 'trust') session.setTrusted(false);
+      if (reason === 'steering') {
+        const second = await session.start('Synthetic steering');
+        second.finish();
+        await second.completion;
+      }
+      prompt.finish(reason === 'error' ? 'fixture-error' : 'end_turn');
+      resume();
+      await prompt.completion;
+      session.setTrusted(true);
+      assert.deepEqual(generationCards(session.snapshot()), []);
+      assert.equal(native.reads.length, 2);
+      assert.doesNotMatch(await fs.readFile(session.metricsFile, 'utf8'), /modelCall/);
+      const updates = generationDeltas(session).filter(patch => patch.kind === 'tool_upsert');
+      assert.equal(updates.filter(patch => patch.tool.modelCall).length, 1);
+    });
+  }
+});
+
+test('Generation stream rejects missing, reused and ambiguous IDs, old generations and unsupported handshakes', async t => {
+  const native = generationBatch();
+  native.byToolCallId.set(generationTool.toolCallId, syntheticGeneration(3, 1, 2));
+  const session = await makePlannerUsageSession(t, { ...native, prior: generationRows });
+  const first = await session.start();
+  session.update(generationTool, 'another-session');
+  session.update({ sessionUpdate: 'tool_call', status: 'completed' });
+  session.update(generationTool);
+  await awaitGeneration(() => native.reads.length === 1);
+  assert.deepEqual(native.reads[0].tools, [generationTool.toolCallId]);
+  assert.deepEqual(generationCards(session.snapshot()), []);
+  native.byToolCallId.set(generationTool.toolCallId, syntheticGeneration(4, 5, 6));
+  session.update(generationTool);
+  first.finish();
+  await first.completion;
+  const second = await session.start();
+  session.update(generationDone);
+  second.finish();
+  await second.completion;
+  assert.equal(native.reads.length, 1);
+  assert.deepEqual(generationCards(session.snapshot()), []);
+  const unsupported = await makePlannerUsageSession(t, { ...native, source: { ...verifiedAcp, version: '1.5.31' } });
+  const prompt = await unsupported.start();
+  unsupported.update(generationTool);
+  prompt.finish();
+  await prompt.completion;
+  assert.equal(native.reads.length, 1);
+  assert.deepEqual(generationCards(unsupported.snapshot()), []);
+});
+
+test('Planner step cache preserves only valid per-generation metrics on reload', async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-webui-step-model-cache-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const filePath = path.join(root, TURN_METRICS_FILE_NAME);
+  const entry = {
+    sessionId: 'synthetic-session', userTurnIndex: 0, textHash: 'synthetic',
+    sentAt: '2026-01-01T00:00:00Z', completedAt: '2026-01-01T00:00:01Z',
+    durationMs: 1000, waitMs: 0, status: 'completed', textBlocks: [],
+    tools: [{ toolCallId: 'synthetic-tool', startedAt: '2026-01-01T00:00:00Z',
+      modelCall: { shared: true, metrics: { ttftMs: 850, outputTokens: 20, privatePayload: 'discard' } } }],
+    plannerSteps: [{ stepIndex: 1, blockHash: 'a'.repeat(64), usage: {
+      modelCall: { shared: true, metrics: { ttftMs: 1250, outputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: -1, privatePayload: 'discard' } },
+    } }, { stepIndex: 2, blockHash: 'b'.repeat(64), usage: {
+      modelCall: { shared: 'unknown', metrics: { ttftMs: 999 } },
+    } }],
+  };
+  await fs.writeFile(filePath, JSON.stringify({ schemaVersion: 1, entries: [entry] }));
+  const store = new TurnMetricsStore({ filePath });
+  const cached = store.getSessionMetrics(entry.sessionId)[0];
+  assert.equal(cached.plannerSteps?.length, 1);
+  assert.deepEqual(cached.plannerSteps?.[0].usage, {
+    modelCall: { shared: true, metrics: { ttftMs: 1250, outputTokens: 10, cacheReadTokens: 0 } },
+  });
+  assert.deepEqual(cached.tools?.[0].modelCall, { shared: true, metrics: { ttftMs: 850, outputTokens: 20 } });
+  store.recordTurn(cached);
+  assert.deepEqual(new TurnMetricsStore({ filePath }).getSessionMetrics(entry.sessionId)[0].plannerSteps, cached.plannerSteps);
+  assert.doesNotMatch(await fs.readFile(filePath, 'utf8'), /privatePayload|discard/);
+});
+
+test('Planner step observation can verify text without transcript counts for generator metrics', async (t) => {
+  const { PlannerStepObservation } = await import('../server/planner-step-usage.js');
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-webui-step-target-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const sid = 'a1f5be42-6f2d-4a70-8c5e-bb570af3143f';
+  const observation = new PlannerStepObservation(root, sid, verifiedAcp);
+  await observation.ready;
+  observation.startCollecting();
+  const block = { id: 'synthetic-block', kind: 'text' as const, text: 'Synthetic answer.' };
+  observation.record('synthetic-message', block, 'step-1');
+  await writeNativeTranscript(root, sid, [plannerUser(0), plannerStep(1, block.text, null, null)]);
+  assert.deepEqual(await observation.match(), []);
+  assert.deepEqual(await observation.match(true), [{
+    messageId: 'synthetic-message', block, stepIndex: 1, usage: {},
+  }]);
+});
+
+test('Planner step usage attaches to verified text blocks and emits only numeric metadata', async (t) => {
+  const session = await makePlannerUsageSession(t);
+  const turn = await session.start();
+  session.text('Synthetic ', 'step-1');
+  session.text('progress.', 'step-1');
+  session.cut();
+  session.text('\n\nSynthetic result.', 'step-4');
+  await session.write([
+    plannerUser(0), plannerStep(1, 'Synthetic progress.'), { type: 'TOOL_RESULT', step_index: 3 },
+    plannerStep(4, 'Synthetic result.', 20, 0),
+  ]);
+  assert.deepEqual(session.patches(), []);
+  turn.finish();
+  await turn.completion;
+  const answer = session.last()!;
+  const texts = answer.blocks.filter(block => block.kind === 'text');
+  const usage = [
+    { outputTokensIncludingThoughts: 16, cliReportedCacheReadTokens: 79 },
+    { outputTokensIncludingThoughts: 20, cliReportedCacheReadTokens: 0 },
+  ];
+  assert.deepEqual(texts.map(block => block.stepUsage), usage);
+  assert.deepEqual(session.patches(), texts.map((block, index) => ({
+    kind: 'message_meta_update', messageId: answer.id, blockMeta: { blockId: block.id, stepUsage: usage[index] },
+  })));
+  assert.equal(answer.requestMetrics?.[0].outputTokens, 47);
+  assert.equal(answer.requestMetrics?.[0].cacheReadTokens, 90);
+
+  const next = await session.start();
+  session.text('Synthetic follow-up.', 'step-7');
+  await session.write([plannerUser(6), plannerStep(7, 'Synthetic follow-up.', null, 0)]);
+  next.finish();
+  await next.completion;
+  assert.deepEqual(session.patches().at(-1)?.blockMeta?.stepUsage, { cliReportedCacheReadTokens: 0 });
+});
+
+async function recordPlannerStepCacheFixture(t: import('node:test').TestContext) {
+  const session = await makePlannerUsageSession(t, { persist: true });
+  const prompt = 'Synthetic test prompt';
+  const progress = 'Synthetic cached progress.';
+  const result = '\n\nSynthetic cached result.';
+  const user = { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: prompt } };
+  const first = plannerTextChunk(progress, 'step-1');
+  const second = plannerTextChunk(result, 'step-4');
+  const history = [user, first, session.tool, second];
+  const expected = [
+    { outputTokensIncludingThoughts: 16, cliReportedCacheReadTokens: 79 },
+    { outputTokensIncludingThoughts: 0, cliReportedCacheReadTokens: 0 },
+  ];
+  const turn = await session.start(prompt);
+  session.text(progress, 'step-1');
+  session.cut();
+  session.text(result, 'step-4');
+  await session.write([plannerUser(0), plannerStep(1, progress), plannerStep(4, result.slice(2), 0, 0)]);
+  turn.finish();
+  await turn.completion;
+  return { session, history, user, first, second, progress, result, expected };
+}
+
+function plannerUsageFromSnapshot(snapshot: import('../shared/protocol.js').SessionSnapshot) {
+  return snapshot.messages.filter(message => message.role === 'assistant').flatMap(message =>
+    message.blocks.filter(block => block.kind === 'text').map(block => block.stepUsage),
+  );
+}
+
+test('Planner step cache preserves exact per-block counts across reload and restart without reply plaintext', async (t) => {
+  const { session, history, user, first, second, progress, result, expected } = await recordPlannerStepCacheFixture(t);
+  const raw = await fs.readFile(session.metricsFile, 'utf8');
+  assert.ok(!raw.includes(progress) && !raw.includes(result.trim()));
+  const payload = JSON.parse(raw);
+  assert.equal(payload.schemaVersion, 1);
+  const stored = payload.entries[0].plannerSteps;
+  assert.deepEqual(stored.map((step: { stepIndex: number }) => step.stepIndex), [1, 4]);
+  assert.ok(stored.every((step: { blockHash: string }) => /^[0-9a-f]{64}$/.test(step.blockHash)));
+  assert.deepEqual(stored.map((step: { usage: unknown }) => step.usage), expected);
+
+  assert.deepEqual(plannerUsageFromSnapshot(await session.reload(history)), expected);
+  const inserted = plannerTextChunk('An extra synthetic card.', 'step-8');
+  const boundary = { ...session.tool, toolCallId: 'synthetic-boundary' };
+  const shifted = [user, inserted, boundary, second, session.tool, first];
+  assert.deepEqual(plannerUsageFromSnapshot(await session.restart(shifted)), [undefined, expected[1], expected[0]]);
+});
+
+test('Planner step cache declines ambiguous or unverifiable replay and leaves other blocks alone', async (t) => {
+  const { session, history, user, first, second, progress, expected } = await recordPlannerStepCacheFixture(t);
+  const boundary = { ...session.tool, toolCallId: 'synthetic-boundary' };
+  const cases = [
+    { name: 'identical text under a different ID', replay: [user, plannerTextChunk(progress, 'step-5'), session.tool, second], expected: [undefined, expected[1]] },
+    { name: 'same ID with different whitespace', replay: [user, plannerTextChunk(progress + ' ', 'step-1'), session.tool, second], expected: [undefined, expected[1]] },
+    { name: 'one chunk lacks replay ID', replay: [user, plannerTextChunk(progress.slice(0, 10), 'step-1'), plannerTextChunk(progress.slice(10)), session.tool, second], expected: [undefined, expected[1]] },
+    { name: 'a block merges two IDs but the contents still match', replay: [user, plannerTextChunk(progress.slice(0, 10), 'step-1'), plannerTextChunk(progress.slice(10), 'step-8'), session.tool, second], expected: [undefined, expected[1]] },
+    { name: 'a split ID touches two cards even though one matches exactly', replay: [user, first, boundary, plannerTextChunk('An extra fragment.', 'step-1'), session.tool, second], expected: [undefined, undefined, expected[1]] },
+    { name: 'replay handshake is absent', replay: history, identity: null, expected: [undefined, undefined] },
+    { name: 'another session has the same text and IDs', replay: history, sessionId: '04d50324-f87d-427e-a129-188b38c19a27', expected: [undefined, undefined] },
+  ];
+  for (const scenario of cases) {
+    await t.test(scenario.name, async () => {
+      const snapshot = await session.restart(scenario.replay, scenario.identity, scenario.sessionId);
+      assert.deepEqual(plannerUsageFromSnapshot(snapshot), scenario.expected);
+    });
+  }
+});
+
+test('Planner step cache ignores duplicate records and keeps legacy turn timings without fabricating step counts', async (t) => {
+  const { session, history, expected } = await recordPlannerStepCacheFixture(t);
+  const payload = JSON.parse(await fs.readFile(session.metricsFile, 'utf8'));
+  const entry = payload.entries[0];
+  const duplicate = { ...entry, userTurnIndex: 1, plannerSteps: [entry.plannerSteps[0]] };
+  await fs.writeFile(session.metricsFile, JSON.stringify({ ...payload, entries: [entry, duplicate] }));
+  assert.deepEqual(plannerUsageFromSnapshot(await session.restart(history)), [undefined, expected[1]]);
+
+  delete entry.plannerSteps;
+  await fs.writeFile(session.metricsFile, JSON.stringify(payload));
+  const legacy = await session.restart(history);
+  assert.deepEqual(plannerUsageFromSnapshot(legacy), [undefined, undefined]);
+  assert.equal(legacy.messages.at(-1)?.timingSource, 'cache');
+  assert.equal(legacy.messages.at(-1)?.requestMetrics?.[0].outputTokens, 47);
+});
+
+test('Planner step usage stays unknown for ambiguous or unsupported matches', async (t) => {
+  type Fixture = Awaited<ReturnType<typeof makePlannerUsageSession>>;
+  const singleText = (fixture: Fixture) => fixture.text('Synthetic answer.', 'step-1');
+  const matching = [plannerUser(0), plannerStep(1, 'Synthetic answer.')];
+  const cases: Array<{
+    name: string;
+    options?: Parameters<typeof makePlannerUsageSession>[1];
+    chunks?: (fixture: Fixture) => void;
+    steps?: object[];
+    beforeFinish?: (fixture: Fixture) => void | Promise<void>;
+    stopReason?: string;
+  }> = [
+    { name: 'merged ACP IDs', chunks: fixture => {
+      fixture.text('Synthetic ', 'step-1'); fixture.text('answer.', 'step-2');
+    } },
+    { name: 'split ACP ID, even with a fully matching card', chunks: fixture => {
+      singleText(fixture); fixture.cut(); fixture.text('More.', 'step-1');
+    } },
+    { name: 'a chunk lacks an ID', chunks: fixture => {
+      fixture.text('Synthetic ', 'step-1'); fixture.text('answer.');
+    } },
+    { name: 'opaque ACP ID', chunks: fixture => fixture.text('Synthetic answer.', 'message-v1') },
+    { name: 'mismatched content', steps: [plannerUser(0), plannerStep(1, 'Synthetic answer. ')] },
+    { name: 'no matching step number', steps: [plannerUser(0), plannerStep(2, 'Synthetic answer.')] },
+    { name: 'duplicate transcript index', steps: [...matching, plannerStep(1, 'Synthetic answer.')] },
+    { name: 'a historical row with identical text and ID', options: { prior: matching }, steps: [plannerUser(2)] },
+    { name: 'no transcript', steps: [] },
+    { name: 'invalid or missing counts', steps: [plannerUser(0), plannerStep(1, 'Synthetic answer.', -1, null)] },
+    { name: 'unfinished response row', steps: [plannerUser(0), { ...matching[1], status: 'RUNNING' }] },
+    { name: 'multiple user inputs in the same log window', steps: [...matching, plannerUser(2)] },
+    { name: 'unverified handshake even with a verified display version', options: { source: null } },
+    { name: 'a nearby unverified version', options: { source: { ...verifiedAcp, version: '1.5.30-dev' } } },
+    { name: 'unverified process-per-session mode', options: { source: { ...verifiedAcp, processPerSession: true } } },
+    { name: 'workspace trust revoked', beforeFinish: fixture => fixture.setTrusted(false) },
+    { name: 'ACP reconnected', beforeFinish: fixture => fixture.reconnect() },
+    { name: 'aborted prompt', stopReason: 'cancelled' },
+    { name: 'local cancellation before a normal ACP response', beforeFinish: fixture => fixture.cancel() },
+  ];
+  for (const scenario of cases) {
+    await t.test(scenario.name, async (t) => {
+      const fixture = await makePlannerUsageSession(t, scenario.options);
+      const turn = await fixture.start();
+      (scenario.chunks ?? singleText)(fixture);
+      const steps = scenario.steps ?? matching;
+      if (steps.length) await fixture.write(steps);
+      await scenario.beforeFinish?.(fixture);
+      turn.finish(scenario.stopReason);
+      await turn.completion;
+      fixture.setTrusted(true);
+      const texts = fixture.last()?.blocks.filter(block => block.kind === 'text') ?? [];
+      assert.ok(texts.length);
+      assert.ok(texts.every(block => !('stepUsage' in block)));
+      assert.deepEqual(fixture.patches(), []);
+    });
+  }
+});
+
+test('Planner step usage cannot dispatch a prompt cancelled during the transcript baseline read', async (t) => {
+  const session = await makePlannerUsageSession(t, { prior: [plannerUser(0), plannerStep(1, 'Synthetic history.')] });
+  const realpath = fs.realpath;
+  let notifyEntered!: () => void;
+  const entered = new Promise<void>(resolve => { notifyEntered = resolve; });
+  let unblock!: () => void;
+  const release = new Promise<void>(resolve => { unblock = resolve; });
+  t.mock.method(fs, 'realpath', async (file: Parameters<typeof realpath>[0]) => {
+    if (String(file).endsWith('transcript_full.jsonl')) {
+      notifyEntered();
+      await release;
+    }
+    return realpath(file);
+  });
+  const turn = await session.accept();
+  try {
+    await entered;
+    await session.cancel();
+  } finally {
+    unblock();
+  }
+  await turn.completion;
+  assert.equal(session.sentPrompts(), 0);
+  assert.deepEqual(session.patches(), []);
+});
+
+test('Planner step usage does not assign transcript counts across overlapping ACP requests', async (t) => {
+  const session = await makePlannerUsageSession(t);
+  const first = await session.start();
+  const second = await session.start('Synthetic steering prompt');
+  session.text('Synthetic result.', 'step-1');
+  await session.write([plannerUser(0), plannerStep(1, 'Synthetic result.')]);
+  second.finish();
+  await second.completion;
+  first.finish();
+  await first.completion;
+  assert.deepEqual(session.patches(), []);
+  const answer = session.last()!;
+  assert.equal(answer.requestMetrics?.length, 2);
+  assert.ok(answer.blocks.every(block => !('stepUsage' in block)));
+});
+
 function nativeCheckpoint(step_index: number, summary = 'Keep the reference code **QA-73F8**.') {
   return {
     step_index, type: 'CHECKPOINT', status: 'DONE', source: 'SYSTEM',
@@ -4442,7 +5321,8 @@ test('CompactionHistory restores full native summaries in order and compares onl
     await writeNativeTranscript(root, sid, [
       makeUser(0, 'first'), model(1, 50000, 200000), makeUser(2, '<USER_REQUEST>\n/compact\n</USER_REQUEST>'),
       nativeCheckpoint(3, summary), makeUser(4, next), model(5, 11400, 20000),
-      { ...nativeCheckpoint(6), content: '# Resuming from a compaction\n\n# User Requests\n1. Long request\n<truncated 10898 bytes>\n\nNOTE: The output was truncated because it was too long. Use a more targeted query or a smaller range to get the information you need.' },
+      { ...nativeCheckpoint(6), created_at: '2026-12-10T05:05:00Z', content: '# Resuming from a compaction\n\n# User Requests\n1. Long request\n<truncated 10898 bytes>\n\nNOTE: The output was truncated because it was too long. Use a more targeted query or a smaller range to get the information you need.' },
+      model(7, 90000, 40000),
     ]);
     const dir = path.join(root, sid, '.system_generated', 'logs');
     await fs.writeFile(path.join(dir, 'transcript.jsonl'), JSON.stringify({ ...nativeCheckpoint(3), content: 'Truncated' }) + '\n');
@@ -4460,7 +5340,13 @@ test('CompactionHistory restores full native summaries in order and compares onl
       applyAcpSessionUpdate(replay, { sessionUpdate: `${role}_message_chunk`, content: { type: 'text', text } });
     }
     const restored = replay.messages;
-    const pending = await new CompactionHistory([root], metadata).restore(sid, restored);
+    restored[0].timestamp = '2026-12-10T04:58:00Z';
+    restored[1].timestamp = '2026-12-10T04:59:00Z';
+    restored[2].timestamp = '2026-12-10T05:01:00Z';
+    restored[3].timestamp = '2026-12-10T05:02:00Z';
+    const restoredHistory = new CompactionHistory([root], metadata);
+    const pending = await restoredHistory.restore(sid, restored);
+    assert.equal(await restoredHistory.restore(sid, restored), pending);
     assert.deepEqual(restored.map((m) => m.role), ['user', 'assistant', 'system', 'user', 'assistant', 'system']);
     assert.equal(restored[2].id, `compact_${sid}_3`);
     assert.equal(restored[2].compaction?.trigger, 'auto');
@@ -4472,7 +5358,101 @@ test('CompactionHistory restores full native summaries in order and compares onl
   }
 });
 
-test('SessionManager records TTFT, TPS and cache hit rate and confirms each /compact using its native checkpoint', async () => {
+test('SessionManager restores historical compaction cards inline when ACP omits older prompts', async (t) => {
+  const user = (step: number, content: string, created_at?: string) => ({ ...plannerUser(step), content, created_at });
+  const session = await makePlannerUsageSession(t, { prior: [
+    user(0, 'Omitted one'), user(1, 'Omitted two'), user(2, 'Omitted three'),
+    { ...nativeCheckpoint(3), created_at: undefined },
+    user(4, 'Omitted continuation'), plannerStep(5, 'First visible reply'),
+    nativeCheckpoint(6), user(7, 'Continue again', '2026-12-10T05:01:00Z'), plannerStep(8, 'Second visible reply'),
+    { ...nativeCheckpoint(9), created_at: '2026-12-10T05:02:00Z' },
+    user(10, 'Final request', '2026-12-10T05:03:00Z'), plannerStep(11, 'Latest reply'),
+  ] });
+  const replayUser = (text: string) => ({ sessionUpdate: 'user_message_chunk', content: { type: 'text', text } });
+  const snapshot = await session.reload([
+    plannerTextChunk('First visible reply', 'step-5'),
+    replayUser('Continue again'), plannerTextChunk('Second visible reply', 'step-8'),
+    replayUser('Final request'), plannerTextChunk('Latest reply', 'step-11'),
+  ]);
+  const checkpointId = (step: number) => `compact_${snapshot.sessionId}_${step}`;
+  assert.deepEqual(snapshot.messages.map(message => {
+    const text = message.blocks[0];
+    return text?.kind === 'text' ? text.text : message.id;
+  }), [
+    checkpointId(3), 'First visible reply', checkpointId(6), 'Continue again', 'Second visible reply',
+    checkpointId(9), 'Final request', 'Latest reply',
+  ]);
+  assert.equal(session.sentPrompts(), 0);
+});
+
+test('ACP request statistics keep response scope, preserve zero and ignore context usage', async (t) => {
+  const { EventEmitter } = await import('node:events');
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-webui-request-metrics-'));
+  t.after(() => fs.rm(tmpDir, { recursive: true, force: true }));
+  let now = 100;
+  t.mock.method(performance, 'now', () => now);
+  const sid = 'a3bf9800-07a3-4b34-8a12-f9480b443f42';
+  const pending: Array<(usage?: unknown) => void> = [];
+  const acp = Object.assign(new EventEmitter(), {
+    async request(method: string) {
+      if (method === 'session/new') return { sessionId: sid };
+      if (method !== 'session/prompt') return {};
+      return new Promise((resolve) => pending.push((usage) => resolve({ stopReason: 'end_turn', usage })));
+    },
+    getStatus: () => ({ connected: true, serverName: 'ACP', version: 'fixture', stderrTail: [] }),
+  });
+  const workspace = { id: '1', name: 'fixture', path: tmpDir, normalizedPath: normalizeWorkspacePath(tmpDir), exists: true, source: 'env' as const };
+  const workspaces = { listTrusted: () => [workspace], assertTrusted: () => workspace };
+  const metricsFile = path.join(tmpDir, TURN_METRICS_FILE_NAME);
+  const manager = new SessionManager(acp as never, workspaces as never, {
+    initialMetaWaitMs: 0,
+    brainRoots: [tmpDir],
+    agySettingsPath: path.join(tmpDir, 'settings.json'),
+    turnMetrics: new TurnMetricsStore({ filePath: metricsFile }),
+  });
+  const update = (sessionUpdate: string, data: object, at: number) => {
+    now = at;
+    acp.emit('notification', { method: 'session/update', params: { sessionId: sid, update: { sessionUpdate, ...data } } });
+  };
+  const text = (value: string, at: number) => update('agent_message_chunk', { content: { type: 'text', text: value } }, at);
+  const last = () => manager.getCachedSnapshot(sid)?.messages.at(-1);
+
+  await manager.createSession(tmpDir);
+  const single = await manager.acceptAndStartPrompt(sid, 'Report progress in two parts');
+  update('agent_thought_chunk', { content: { type: 'text', text: 'Thinking' } }, 125);
+  text(' ', 150);
+  text('Progress ready.', 350);
+  update('tool_call', { toolCallId: 'fixture-check', status: 'completed' }, 400);
+  assert.equal(last()?.requestMetrics, undefined, 'Response counts are not available in mid-turn updates');
+  update('usage_update', { used: 500, size: 4000, cachedReadTokens: 499 }, 450);
+  text('Result ready.', 500);
+  pending[0]({ inputTokens: 900, cachedReadTokens: 0, outputTokens: 40, cachedWriteTokens: -1, thoughtTokens: 1.5 });
+  await single.completion;
+
+  const metrics = [{ firstTextLatencyMs: 250, inputTokens: 900, cacheReadTokens: 0, outputTokens: 40 }];
+  assert.deepEqual(last()?.requestMetrics, metrics);
+  const blocks = last()?.blocks.filter((block) => block.kind === 'text') ?? [];
+  assert.equal(blocks.length, 2);
+  assert.ok(blocks.every((block) => !('requestMetrics' in block) && !('metrics' in block)));
+  assert.deepEqual(new TurnMetricsStore({ filePath: metricsFile }).getSessionMetrics(sid)[0].requestMetrics, metrics);
+
+  const original = await manager.acceptAndStartPrompt(sid, 'Start again');
+  const steering = await manager.acceptAndStartPrompt(sid, 'New direction');
+  text('Reply to the overlapping prompts.', 800);
+  pending[2]({ cachedReadTokens: 9 });
+  await steering.completion;
+  pending[1]({ output_tokens: 17 });
+  await original.completion;
+  assert.deepEqual(last()?.requestMetrics, [{ outputTokens: 17 }, { cacheReadTokens: 9 }]);
+
+  const unreported = await manager.acceptAndStartPrompt(sid, 'Do not report usage');
+  update('agent_thought_chunk', { content: { type: 'text', text: 'Thought only' } }, 900);
+  pending[3]();
+  await unreported.completion;
+  assert.deepEqual(last()?.requestMetrics, [{}]);
+});
+
+test('SessionManager keeps ACP response counts and confirms each /compact using its native checkpoint', async () => {
   const { EventEmitter } = await import('node:events');
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-webui-metrics-compact-'));
   try {
@@ -4573,11 +5553,11 @@ test('SessionManager records TTFT, TPS and cache hit rate and confirms each /com
 
     const snap = mgr.getCachedSnapshot(sid)!;
     const assistantMsg = snap.messages.find((m) => m.role === 'assistant');
-    assert.ok(assistantMsg?.metrics, 'Expected live TTFT/TPS/cache metrics on assistant message');
-    assert.ok((assistantMsg.metrics.ttftMs ?? -1) >= 20);
-    assert.ok((assistantMsg.metrics.tps ?? 0) > 0);
-    assert.equal(assistantMsg.metrics.cacheHitRate, 0.8);
-    assert.equal(assistantMsg.metrics.outputTokens, 150);
+    assert.ok(assistantMsg?.requestMetrics);
+    assert.equal(assistantMsg.requestMetrics.length, 1);
+    const [{ firstTextLatencyMs, ...counts }] = assistantMsg.requestMetrics;
+    assert.ok((firstTextLatencyMs ?? -1) >= 20);
+    assert.deepEqual(counts, { inputTokens: 2000, cacheReadTokens: 8000, cacheWriteTokens: 0, outputTokens: 150, thoughtTokens: 50 });
 
     await Promise.all([mgr.compactSession(snap.sessionId), mgr.compactSession(snap.sessionId)]);
     await mgr.compactSession(snap.sessionId);
@@ -4590,6 +5570,316 @@ test('SessionManager records TTFT, TPS and cache hit rate and confirms each /com
     assert.deepEqual(after.messages.filter((m) => m.compaction).map((m) => m.id), [`compact_${sid}_2`, `compact_${sid}_3`]);
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('SessionManager synchronizes measured post-compaction CTX without using summarizer tokens', async (t) => {
+  const { EventEmitter } = await import('node:events');
+  for (const measuredImmediately of [true, false]) {
+    await t.test(measuredImmediately ? 'measured at completion' : 'waiting and later backfilled', async (t) => {
+      const root = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-webui-compact-usage-'));
+      t.after(() => fs.rm(root, { recursive: true, force: true }));
+      const sid = '4e319a82-07d2-4844-ab21-3bd427002c2f';
+      const size = 100_000;
+      const emitter = new EventEmitter();
+      const measured = { used: 5122, size, percentage: 5.1 };
+      const prompts: string[] = [];
+      const user = (step_index: number, content: string) => ({ step_index, type: 'USER_INPUT', source: 'USER_EXPLICIT', content });
+      const planner = (step_index: number, input_tokens: number, cache_read_tokens: number) => ({
+        step_index, type: 'PLANNER_RESPONSE', input_tokens, cache_read_tokens,
+      });
+      const nextSteps = [user(6, 'Continue'), planner(7, 4357, 765)];
+      const emitUsage = (used: number) => emitter.emit('notification', {
+        method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'usage_update', used, size } },
+      });
+      await writeNativeTranscript(root, sid, [user(0, 'Start'), planner(1, 60000, 20000)]);
+      const acp = Object.assign(emitter, {
+        getStatus: () => ({ connected: true, serverName: 'ACP', version: '1.5.30', stderrTail: [] }),
+        async request(method: string, params: Record<string, unknown>) {
+          if (method === 'session/new') return { sessionId: sid };
+          if (method === 'session/load') emitUsage(80000);
+          if (method !== 'session/prompt') return {};
+          assert.equal(params.sessionId, sid);
+          const [{ text }] = params.prompt as Array<{ text: string }>;
+          prompts.push(text);
+          if (text === '/compact') {
+            emitUsage(19000);
+            await writeNativeTranscript(root, sid, [
+              user(2, '/compact'), planner(3, 22000, 19000), nativeCheckpoint(4), planner(5, 5000, 42000),
+              ...(measuredImmediately ? nextSteps : []),
+            ]);
+            return { stopReason: 'end_turn', usage: { inputTokens: 19000, outputTokens: 400 } };
+          }
+          assert.equal(text, 'Continue');
+          await writeNativeTranscript(root, sid, nextSteps);
+          return { stopReason: 'end_turn' };
+        },
+      });
+      const workspace = { id: 'test', name: 'test', path: root, normalizedPath: normalizeWorkspacePath(root), exists: true, source: 'env' };
+      const ws = { listTrusted: () => [workspace], assertTrusted: () => workspace };
+      const makeManager = () => new SessionManager(acp as never, ws as never, { brainRoots: [root], initialMetaWaitMs: 0 });
+      const mgr = makeManager();
+      await mgr.createSession(root);
+      emitUsage(80000);
+      const events: import('../shared/protocol.js').ServerWsMessage[] = [];
+      const socket = { readyState: 1, OPEN: 1, send: (raw: string) => events.push(JSON.parse(raw)), on() {} };
+      mgr.registerSocket(socket as never);
+      await mgr.subscribe(socket as never, sid, true);
+
+      await mgr.compactSession(sid);
+      const compacted = mgr.getCachedSnapshot(sid)!;
+      const checkpoint = compacted.messages.at(-1)!;
+      assert.deepEqual(prompts, ['/compact'], 'Must not send a prompt to obtain usage');
+      assert.equal(compacted.isCompacting, false);
+      assert.equal(checkpoint.compaction?.tokensBefore, 80000);
+      assert.equal(checkpoint.compaction?.tokensAfter, measuredImmediately ? measured.used : undefined);
+      assert.deepEqual(compacted.usage, measuredImmediately ? measured : null);
+      assert.deepEqual(events.flatMap((e) => e.type === 'session_delta' && e.patch.kind === 'usage_update' ? [e.patch.usage] : []),
+        measuredImmediately ? [measured] : []);
+      assert.ok(events.some((e) => e.type === 'session_delta' && e.patch.kind === 'message_append'
+        && e.patch.message.id === checkpoint.id && e.patch.message.compaction?.tokensAfter === checkpoint.compaction?.tokensAfter));
+      if (measuredImmediately) return;
+
+      assert.ok(events.some((e) => e.type === 'session_snapshot' && e.snapshot.usage === null));
+      emitUsage(17000);
+      mgr.refreshContextLimits();
+      assert.equal(mgr.getCachedSnapshot(sid)!.usage, null);
+      const restored = await makeManager().loadOrGetSession(sid, root);
+      assert.equal(restored.usage, null);
+      assert.equal(restored.messages.at(-1)?.compaction?.tokensAfter, undefined);
+
+      const turn = await mgr.acceptAndStartPrompt(sid, 'Continue');
+      await turn.completion;
+      assert.deepEqual(prompts, ['/compact', 'Continue']);
+      const updated = mgr.getCachedSnapshot(sid)!;
+      assert.deepEqual(updated.usage, measured);
+      assert.equal(updated.messages.find((m) => m.id === checkpoint.id)?.compaction?.tokensAfter, measured.used);
+      assert.ok(events.some((e) => e.type === 'session_delta' && e.patch.kind === 'compaction_usage'
+        && e.patch.messageId === checkpoint.id && e.patch.tokensAfter === measured.used));
+    });
+  }
+});
+
+const estimatedContext = { estimated: true as const, used: 12_000, size: 240_000, percentage: 5 };
+
+async function compactionEstimateFixture(t: import('node:test').TestContext) {
+  const { EventEmitter } = await import('node:events');
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-webui-compact-estimate-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const brain = path.join(root, 'brain');
+  const webuiSettingsPath = path.join(root, 'webui.json');
+  const sid = '9ab5380a-82f6-4176-bfd0-2a54d313ad82';
+  const prompts: string[] = [];
+  const calls: AgyEstimateRequest[] = [];
+  const events: import('../shared/protocol.js').ServerWsMessage[] = [];
+  const emitter = new EventEmitter();
+  const emitUsage = (used: number, size = 100_000, sessionId = sid) => emitter.emit('notification', {
+    method: 'session/update', params: { sessionId, update: { sessionUpdate: 'usage_update', used, size } },
+  });
+  const writeSteps = (steps: object[]) => writeNativeTranscript(brain, sid, steps);
+  const fixture = {
+    source: verifiedAcp,
+    trusted: true,
+    replayUsage: 80_000 as number | undefined,
+    ordinaryUsage: undefined as number | undefined,
+    stopReason: 'end_turn',
+    read: async (): Promise<AgyContextEstimate | undefined> => ({ ...estimatedContext, step: 4 }),
+  };
+  const acp = Object.assign(emitter, {
+    getStatus: () => ({ connected: true, serverName: verifiedAcp.name, version: fixture.source.version, stderrTail: [] }),
+    getConnectionIdentity: () => fixture.source,
+    async recycle() { fixture.source = { ...fixture.source }; },
+    async request(method: string, params: Record<string, unknown>) {
+      if (method === 'session/new') return { sessionId: sid };
+      if (method === 'session/load' && fixture.replayUsage !== undefined) emitUsage(fixture.replayUsage, 100_000, String(params.sessionId));
+      if (method !== 'session/prompt') return {};
+      assert.equal(params.sessionId, sid);
+      const [{ text }] = params.prompt as Array<{ text: string }>;
+      prompts.push(text);
+      if (text === '/compact') {
+        emitUsage(51_000);
+        await writeSteps([
+          { ...plannerUser(2), content: '/compact' }, { ...plannerStep(3, 'summary'), input_tokens: 51_000 }, nativeCheckpoint(4),
+        ]);
+        return { stopReason: fixture.stopReason, usage: { inputTokens: 51_000, outputTokens: 300 } };
+      }
+      if (fixture.ordinaryUsage !== undefined) emitUsage(fixture.ordinaryUsage, 300_000);
+      await writeSteps([plannerUser(5), { ...plannerStep(6, 'reply', 123, 700), input_tokens: 5200 }]);
+      return { stopReason: 'end_turn', usage: { inputTokens: 5200, outputTokens: 123 } };
+    },
+  });
+  const workspace = { id: 'test', name: 'test', path: root, normalizedPath: normalizeWorkspacePath(root), exists: true, source: 'env' };
+  const ws = {
+    listTrusted: () => [workspace],
+    assertTrusted: () => {
+      if (!fixture.trusted) throw new Error('Workspace revoked');
+      return workspace;
+    },
+  };
+  const mgr = new SessionManager(acp as never, ws as never, {
+    brainRoots: [brain], webuiSettingsPath, initialMetaWaitMs: 0,
+    readContextEstimate: async (request) => {
+      calls.push(request);
+      return fixture.read();
+    },
+  });
+  await writeSteps([plannerUser(0), { ...plannerStep(1, 'first', 200, 20_000), input_tokens: 60_000 }]);
+  await mgr.createSession(root);
+  emitUsage(80_000);
+  const socket = { readyState: 1, OPEN: 1, send: (raw: string) => events.push(JSON.parse(raw)), on() {} };
+  mgr.registerSocket(socket as never);
+  await mgr.subscribe(socket as never, sid, true);
+  events.length = 0;
+  const setLimit = async (defaultContextLimit: number | null) => {
+    await fs.writeFile(webuiSettingsPath, JSON.stringify({ defaultContextLimit, modelContextLimits: {}, autoCompact: true }));
+    mgr.refreshContextLimits();
+  };
+  const snapshot = () => mgr.getCachedSnapshot(sid)!;
+  const reload = () => mgr.loadOrGetSession(sid, root, true);
+  const patches = () => events.flatMap((e) => e.type === 'session_delta' ? [e.patch] : []);
+  return { mgr, sid, root, prompts, fixture, calls, events, emitUsage, writeSteps, setLimit, snapshot, reload, patches };
+}
+
+test('SessionManager broadcasts a checkpoint estimate, restores it and measures the first normal request', async (t) => {
+  const f = await compactionEstimateFixture(t);
+  await f.mgr.compactSession(f.sid);
+  assert.deepEqual(f.calls, [{
+    source: verifiedAcp, checkpointStep: 4, sessionId: f.sid, conversationsDir: path.join(f.root, 'conversations'),
+  }]);
+  assert.deepEqual(f.prompts, ['/compact']);
+  const compacted = f.snapshot();
+  const card = compacted.messages.at(-1)!;
+  assert.deepEqual(compacted.usage, estimatedContext);
+  assert.equal(card.compaction?.estimated, true);
+  assert.equal(card.compaction?.tokensBefore, 80_000);
+  assert.equal(card.compaction?.tokensAfter, 12_000);
+  assert.deepEqual(f.patches().map(p => p.kind), ['compaction_state', 'usage_update', 'message_append', 'compaction_state']);
+  assert.deepEqual(f.patches()[1], { kind: 'usage_update', usage: estimatedContext });
+  assert.ok(f.patches().some(p => p.kind === 'message_append' && p.message.compaction?.estimated && p.message.compaction.tokensAfter === 12_000));
+  assert.ok(!f.events.some(e => e.type === 'session_snapshot'));
+  f.emitUsage(52_000);
+  await f.setLimit(60_000);
+  assert.deepEqual(f.snapshot().usage, { ...estimatedContext, size: 60_000, percentage: 20 });
+  await f.setLimit(null);
+  assert.deepEqual(f.snapshot().usage, estimatedContext);
+  const restored = await f.reload();
+  assert.equal(f.calls.length, 2);
+  assert.deepEqual(restored.usage, estimatedContext);
+  assert.deepEqual(restored.messages.at(-1)?.compaction, card.compaction);
+  f.emitUsage(51_000);
+  await f.setLimit(10_000);
+  assert.deepEqual(f.snapshot().usage, { ...estimatedContext, size: 10_000, percentage: 120 });
+  const turn = await f.mgr.acceptAndStartPrompt(f.sid, 'Continue');
+  await turn.completion;
+  assert.deepEqual(f.prompts, ['/compact', 'Continue']);
+  assert.deepEqual(f.snapshot().usage, { used: 5900, size: 10_000, percentage: 59 });
+  const updated = f.snapshot().messages.find(m => m.id === card.id)?.compaction;
+  assert.equal(updated?.tokensAfter, 5900);
+  assert.equal(updated?.estimated, undefined);
+  assert.equal(restored.messages.at(-1)?.compaction?.estimated, true);
+  assert.ok(f.patches().some(p => p.kind === 'compaction_usage' && p.messageId === card.id && p.tokensAfter === 5900));
+  await f.setLimit(null);
+  assert.deepEqual(f.snapshot().usage, { used: 5900, size: 240_000, percentage: 2.5 });
+  f.fixture.replayUsage = undefined;
+  const measured = await f.reload();
+  assert.deepEqual(measured.usage, f.snapshot().usage);
+  assert.equal(measured.usage?.used, 5900);
+  assert.equal(measured.usage?.estimated, undefined);
+  assert.deepEqual(measured.messages.at(-1)?.compaction, updated);
+  assert.equal(f.calls.length, 2);
+});
+
+test('SessionManager preserves newer live ACP context while measuring the first post-compaction planner input', async (t) => {
+  const f = await compactionEstimateFixture(t);
+  f.fixture.ordinaryUsage = 7500;
+  await f.mgr.compactSession(f.sid);
+  const turn = await f.mgr.acceptAndStartPrompt(f.sid, 'Continue');
+  await turn.completion;
+  const measured = { used: 7500, size: 300_000, percentage: 2.5 };
+  assert.deepEqual(f.snapshot().usage, measured);
+  const card = f.snapshot().messages.find(m => m.compaction)?.compaction;
+  assert.equal(card?.tokensAfter, 5900);
+  assert.equal(card?.estimated, undefined);
+  await f.setLimit(50_000);
+  assert.deepEqual(f.snapshot().usage, { ...measured, size: 50_000, percentage: 15 });
+  await f.setLimit(null);
+  assert.deepEqual(f.snapshot().usage, measured);
+});
+
+test('SessionManager falls back when a compaction estimate is unavailable or unverified', async (t) => {
+  for (const scenario of ['missing', 'unsupported sqlite', 'wrong step', 'old version', 'other protocol', 'isolated process', 'reloaded without data']) {
+    await t.test(scenario, async (t) => {
+      const f = await compactionEstimateFixture(t);
+      if (scenario === 'old version') f.fixture.source = { ...verifiedAcp, version: '1.5.29' };
+      if (scenario === 'other protocol') f.fixture.source = { ...verifiedAcp, protocolVersion: 2 };
+      if (scenario === 'isolated process') f.fixture.source = { ...verifiedAcp, processPerSession: true };
+      if (scenario === 'missing') f.fixture.read = async () => undefined;
+      if (scenario === 'unsupported sqlite') f.fixture.read = async () => { throw new Error('SQLite unavailable'); };
+      if (scenario === 'wrong step') f.fixture.read = async () => ({ ...estimatedContext, step: 3 });
+      await f.mgr.compactSession(f.sid);
+      if (scenario === 'reloaded without data') {
+        assert.deepEqual(f.snapshot().usage, estimatedContext);
+        f.fixture.read = async () => undefined;
+        f.fixture.replayUsage = undefined;
+        await f.reload();
+      }
+      if (f.fixture.source !== verifiedAcp && scenario !== 'reloaded without data') assert.equal(f.calls.length, 0);
+      assert.ok(f.events.some(e => e.type === 'session_snapshot' && e.snapshot.usage === null));
+      f.emitUsage(53_000);
+      await f.setLimit(50_000);
+      assert.equal(f.snapshot().usage, null);
+      assert.equal(f.snapshot().messages.at(-1)?.compaction?.tokensAfter, undefined);
+      assert.equal(f.snapshot().messages.at(-1)?.compaction?.estimated, undefined);
+      assert.deepEqual(f.prompts, ['/compact']);
+    });
+  }
+});
+
+test('SessionManager rejects interrupted, expired or superseded checkpoint estimates across sessions', async (t) => {
+  for (const scenario of ['cancel', 'new checkpoint', 'reconnect', 'trust revoked', 'switch session']) {
+    await t.test(scenario, async (t) => {
+      const f = await compactionEstimateFixture(t);
+      if (scenario === 'cancel') {
+        f.fixture.stopReason = 'cancelled';
+        await assert.rejects(f.mgr.compactSession(f.sid), /cancelled/);
+        assert.equal(f.calls.length, 0);
+        assert.equal(f.snapshot().usage?.used, 80_000);
+        assert.equal(f.snapshot().messages.length, 0);
+        return;
+      }
+      let release!: () => void;
+      let started!: () => void;
+      const ready = new Promise<void>(resolve => { started = resolve; });
+      const wait = new Promise<void>(resolve => { release = resolve; });
+      f.fixture.read = async () => {
+        started();
+        await wait;
+        return { ...estimatedContext, step: 4 };
+      };
+      const compact = f.mgr.compactSession(f.sid);
+      await ready;
+      const other = '4b6dba32-dba5-4c84-9cf1-7beed9e506bb';
+      if (scenario === 'new checkpoint') await f.writeSteps([nativeCheckpoint(5)]);
+      if (scenario === 'reconnect') f.fixture.source = { ...verifiedAcp };
+      if (scenario === 'trust revoked') f.fixture.trusted = false;
+      if (scenario === 'switch session') {
+        await f.mgr.loadOrGetSession(other, f.root);
+        f.emitUsage(9200, 100_000, other);
+      }
+      release();
+      await compact;
+      f.fixture.trusted = true;
+      f.mgr.refreshContextLimits();
+      if (scenario === 'switch session') {
+        assert.deepEqual(f.snapshot().usage, estimatedContext);
+        assert.deepEqual(f.mgr.getCachedSnapshot(other)?.usage, { used: 9200, size: 100_000, percentage: 9.2 });
+        assert.equal(f.mgr.getCachedSnapshot(other)?.messages.length, 0);
+      } else {
+        assert.equal(f.snapshot().usage, null);
+        assert.ok(!f.patches().some(p => p.kind === 'usage_update' && p.usage.estimated));
+        assert.ok(!f.snapshot().messages.some(m => m.compaction?.estimated));
+      }
+    });
   }
 });
 
@@ -4666,7 +5956,7 @@ test('SessionManager auto-compacts an overloaded reloaded session before sending
               sessionId: targetSid,
               update: {
                 sessionUpdate: 'usage_update',
-                used: 15500,
+                used: 7500,
                 size: 1048576,
               },
             },
@@ -4719,13 +6009,14 @@ test('SessionManager auto-compacts an overloaded reloaded session before sending
       trigger: 'auto', summary: 'Keep the reference code **QA-73F8**.', tokensBefore: 15000, tokensAfter: 3800,
     });
     assert.ok(wsEvents.some((e) => (e.patch as { kind?: string })?.kind === 'compaction_usage'));
+    assert.equal(result.usage?.used, 7500, 'Card backfill must not overwrite live context usage');
     assert.equal(result.isCompacting, false);
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });
 
-test('SessionManager pauses mid-turn between tools when live usage_update crosses configured limit and auto-resumes', async () => {
+test('SessionManager auto-resumes and compacts again on fresh mid-turn usage below the previous high-water mark', { timeout: 5000 }, async () => {
   const { EventEmitter } = await import('node:events');
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-webui-midcompact-'));
   try {
@@ -4742,9 +6033,13 @@ test('SessionManager pauses mid-turn between tools when live usage_update crosse
     const sid = '619cde72-04b7-42db-a431-18597644eca0';
     let created = 0;
     let cancelCalls = 0;
-    let cancelCallsBeforeToolDone = -1;
+    const cancelCallsBeforeToolDone: number[] = [];
     let resolveCancelledPrompt: ((val: { stopReason: string }) => void) | null = null;
     const promptsBySession = new Map<string, string[]>();
+    const update = (sessionUpdate: string, fields: object) => emitter.emit('notification', {
+      method: 'session/update', params: { sessionId: sid, update: { sessionUpdate, ...fields } },
+    });
+    const usage = (used: number) => update('usage_update', { used, size: 1048576 });
 
     const acp = Object.assign(emitter, {
       async notify(method: string) {
@@ -4780,67 +6075,32 @@ test('SessionManager pauses mid-turn between tools when live usage_update crosse
           list.push(txt);
           promptsBySession.set(targetSid, list);
 
+          const step = list.length * 4;
           if (txt === '/compact') {
-            await writeNativeTranscript(tmpDir, sid, [nativeCheckpoint(5)]);
+            usage(90_000);
+            await writeNativeTranscript(tmpDir, sid, [
+              nativeCheckpoint(step), { ...plannerStep(step + 1, 'Summary'), input_tokens: 90_000 },
+            ]);
             return { stopReason: 'end_turn' };
           }
-          if (list.length === 1) {
+          const used = list.length === 1 ? 15_000 : list.length === 3 ? 12_000 : 4_000;
+          await writeNativeTranscript(tmpDir, sid, [
+            { ...plannerUser(step), content: txt }, { ...plannerStep(step + 1, 'Working', 16, 0), input_tokens: used },
+          ]);
+          if (list.length < 5) {
             return await new Promise<{ stopReason: string }>((resolve) => {
               resolveCancelledPrompt = resolve;
-              emitter.emit('notification', {
-                method: 'session/update',
-                params: {
-                  sessionId: targetSid,
-                  update: {
-                    sessionUpdate: 'tool_call',
-                    toolCallId: 'tc-1',
-                    title: 'Editing file',
-                    kind: 'edit',
-                    status: 'in_progress',
-                  },
-                },
-              });
-              emitter.emit('notification', {
-                method: 'session/update',
-                params: {
-                  sessionId: targetSid,
-                  update: { sessionUpdate: 'usage_update', used: 12000, size: 1048576 },
-                },
-              });
+              const toolCallId = `tc-${list.length}`;
+              update('tool_call', { toolCallId, title: 'Editing file', kind: 'edit', status: 'in_progress' });
+              usage(used);
               setTimeout(() => {
-                cancelCallsBeforeToolDone = cancelCalls;
-                emitter.emit('notification', {
-                  method: 'session/update',
-                  params: {
-                    sessionId: targetSid,
-                    update: {
-                      sessionUpdate: 'tool_call_update',
-                      toolCallId: 'tc-1',
-                      status: 'completed',
-                    },
-                  },
-                });
+                cancelCallsBeforeToolDone.push(cancelCalls);
+                update('tool_call_update', { toolCallId, status: 'completed' });
               }, 25);
             });
           }
-
-          emitter.emit('notification', {
-            method: 'session/update',
-            params: {
-              sessionId: targetSid,
-              update: {
-                sessionUpdate: 'agent_message_chunk',
-                content: { type: 'text', text: 'Resumed task done.' },
-              },
-            },
-          });
-          emitter.emit('notification', {
-            method: 'session/update',
-            params: {
-              sessionId: targetSid,
-              update: { sessionUpdate: 'usage_update', used: 13000, size: 1048576 },
-            },
-          });
+          update('agent_message_chunk', { content: { type: 'text', text: 'Resumed task done.' } });
+          usage(used);
           return { stopReason: 'end_turn' };
         }
         return {};
@@ -4867,15 +6127,22 @@ test('SessionManager pauses mid-turn between tools when live usage_update crosse
 
     const deadline = Date.now() + 1500;
     while (Date.now() < deadline) {
-      if (!mgr.getCachedSnapshot(sid)?.isRunning && (promptsBySession.get(sid)?.length ?? 0) >= 3) break;
+      if (!mgr.getCachedSnapshot(sid)?.isRunning && (promptsBySession.get(sid)?.length ?? 0) >= 5) break;
       await new Promise((r) => setTimeout(r, 15));
     }
 
-    assert.equal(cancelCallsBeforeToolDone, 0, 'Must wait for in-progress tool completion before cancelling');
-    assert.equal(cancelCalls, 1);
+    assert.deepEqual(cancelCallsBeforeToolDone, [0, 1], 'Must wait for each tool to finish before cancelling');
+    assert.equal(cancelCalls, 2);
     assert.equal(created, 1);
     assert.deepEqual([...promptsBySession.keys()], [sid]);
-    assert.deepEqual(promptsBySession.get(sid), ['执行多步长任务', '/compact', '请从刚才暂停处继续完成当前任务。']);
+    const resume = '请从刚才暂停处继续完成当前任务。';
+    assert.deepEqual(promptsBySession.get(sid), ['执行多步长任务', '/compact', resume, '/compact', resume]);
+    const final = mgr.getCachedSnapshot(sid)!;
+    assert.equal(final.isCompacting, false);
+    assert.equal(final.usage?.used, 4_000);
+    assert.deepEqual(final.messages.flatMap(({ compaction }) => compaction ? [
+      [compaction.trigger, compaction.tokensBefore, compaction.tokensAfter],
+    ] : []), [['auto', 15_000, 12_000], ['auto', 12_000, 4_000]]);
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }

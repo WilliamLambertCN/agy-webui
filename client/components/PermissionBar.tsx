@@ -14,6 +14,10 @@ interface PermissionBarProps {
   onJumpToSession: (sessionId: string) => void;
 }
 
+function approvalOwner(permission: PendingPermission) {
+  return permission.rootSessionId ?? permission.sessionId;
+}
+
 export function PermissionBar({
   currentSessionId,
   allPermissions,
@@ -22,8 +26,8 @@ export function PermissionBar({
 }: PermissionBarProps) {
   if (allPermissions.length === 0) return null;
 
-  const currentPerms = allPermissions.filter((p) => p.sessionId === currentSessionId);
-  const otherPerms = allPermissions.filter((p) => p.sessionId !== currentSessionId);
+  const currentPerms = allPermissions.filter((p) => approvalOwner(p) === currentSessionId);
+  const otherPerms = allPermissions.filter((p) => approvalOwner(p) !== currentSessionId);
 
   return (
     <div className="agy-slide-up flex min-h-0 max-h-[82%] shrink flex-col gap-2 overflow-y-auto border-t border-amber-500/30 bg-amber-500/10 px-3 py-2 sm:px-6 sm:py-2.5">
@@ -35,7 +39,7 @@ export function PermissionBar({
           </div>
           <button
             type="button"
-            onClick={() => onJumpToSession(otherPerms[0].sessionId)}
+            onClick={() => onJumpToSession(approvalOwner(otherPerms[0]))}
             className="shrink-0 rounded-lg bg-amber-500 px-2.5 py-1 text-xs font-semibold text-slate-950 hover:bg-amber-400"
           >
             跳转审批
@@ -46,16 +50,19 @@ export function PermissionBar({
       {currentPerms.map((perm) => (
         <div
           key={perm.requestId}
-          className="mx-auto flex min-h-0 max-h-full w-full max-w-4xl shrink flex-col overflow-hidden rounded-xl border border-amber-500/45 bg-white shadow-lg dark:bg-slate-900"
+          role="group"
+          aria-labelledby={`permission-${perm.requestId}`}
+          className="mx-auto flex min-h-0 max-h-full w-full max-w-4xl shrink-0 flex-col overflow-hidden rounded-xl border border-amber-500/45 bg-white shadow-lg dark:bg-slate-900"
         >
           {/* Header (always visible) */}
           <div className="flex shrink-0 items-center gap-2 border-b border-slate-100 px-3.5 py-2.5 dark:border-slate-800/80">
             <ShieldAlert className="h-4 w-4 shrink-0 text-amber-500" />
-            <span className="text-xs font-semibold text-amber-600 dark:text-amber-400">
-              请求操作审批
+            <span id={`permission-${perm.requestId}`} className="min-w-0 text-xs font-semibold text-amber-700 dark:text-amber-400">
+              {perm.rootSessionId && <span title={perm.sessionId}>后台 Agent {perm.sessionId.slice(0, 8)} · </span>}
+              <span className={perm.rootSessionId ? 'max-[359px]:hidden' : ''}>请求操作</span>审批
             </span>
             {perm.toolCall.kind && (
-              <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+              <span className="max-w-[35%] truncate rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] text-slate-600 dark:bg-slate-800 dark:text-slate-300">
                 {perm.toolCall.kind}
               </span>
             )}

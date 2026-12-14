@@ -1,10 +1,65 @@
-import type { QuotaBucket, TurnRequestMetrics, UsageSummary } from '@shared/protocol';
+import { modelCallOutputTps, type ModelCallHistoryMetrics } from '@shared/model-call-history';
+import type { AssistantStepUsage, QuotaBucket, TurnRequestMetrics, UsageSummary } from '@shared/protocol';
 
-export function formatRequestMetricsSummary(metrics: TurnRequestMetrics): string {
-  const ttft = typeof metrics.ttftMs === 'number' ? `${(metrics.ttftMs / 1000).toFixed(2)} s` : '—';
-  const tps = typeof metrics.tps === 'number' ? `${metrics.tps.toFixed(1)} tok/s` : '—';
-  const cache = typeof metrics.cacheHitRate === 'number' ? `${(metrics.cacheHitRate * 100).toFixed(2)}%` : '—';
-  return `TTFT ${ttft} · 平均 TPS ${tps} · 缓存命中 ${cache}`;
+export const GENERATION_METRICS_HINT = '仅显示可准确关联的 AGY 数据；流式 TPS 用总输出（含思考）除以首 token 后的流式耗时估算，不是逐 token 实测。缓存命中率按缓存读取量除以本次总输入计算。';
+
+function formatCacheHitRate({ inputTokens, cacheReadTokens, cacheWriteTokens }: ModelCallHistoryMetrics): string {
+  if (inputTokens === undefined || cacheReadTokens === undefined) return '缓存命中率未知';
+  const totalInput = inputTokens + cacheReadTokens + (cacheWriteTokens ?? 0);
+  if (totalInput === 0) return '缓存命中率未知';
+  return `缓存命中 ${(100 * cacheReadTokens / totalInput).toFixed(2)}%`;
+}
+
+export function formatGenerationMetrics(metrics: ModelCallHistoryMetrics): string[] {
+  const parts: string[] = [];
+  if (metrics.ttftMs !== undefined) parts.push(`TTFT ${(metrics.ttftMs / 1000).toFixed(2)} s`);
+  const tps = modelCallOutputTps(metrics);
+  if (tps !== undefined) parts.push(`流式 TPS 约 ${tps.toFixed(1)} tok/s`);
+  if (metrics.cacheReadTokens !== undefined) parts.push(`缓存读取 ${metrics.cacheReadTokens.toLocaleString('zh-CN')}\u00a0tokens`);
+  if (metrics.cacheWriteTokens !== undefined) parts.push(`缓存写入 ${metrics.cacheWriteTokens.toLocaleString('zh-CN')}\u00a0tokens`);
+  parts.push(formatCacheHitRate(metrics));
+  return parts;
+}
+
+export function formatStepUsage(usage?: AssistantStepUsage): string {
+  const modelCall = usage?.modelCall;
+  const parts = modelCall ? formatGenerationMetrics(modelCall.metrics) : [];
+  const outputTokens = modelCall?.metrics.outputTokens ?? usage?.outputTokensIncludingThoughts;
+  if (outputTokens !== undefined) {
+    parts.push(`输出（含思考） ${outputTokens.toLocaleString('zh-CN')}\u00a0tokens`);
+  }
+  if (usage?.cliReportedCacheReadTokens !== undefined && !modelCall) {
+    parts.push(`CLI 缓存读取 ${usage.cliReportedCacheReadTokens.toLocaleString('zh-CN')}\u00a0tokens`);
+  }
+  if (modelCall?.shared && parts.length) parts.push('多步骤共享一次生成');
+  return parts.join(' · ') || '本段模型统计不可用';
+}
+
+const requestTokenLabels = [
+  ['cacheReadTokens', '缓存读取'],
+  ['outputTokens', '输出'],
+  ['inputTokens', '输入（原始上报值）'],
+  ['cacheWriteTokens', '缓存写入'],
+  ['thoughtTokens', '思考'],
+  ['totalTokens', '合计'],
+] as const;
+
+export function formatRequestMetricsRows(metrics: TurnRequestMetrics) {
+  const ms = metrics.firstTextLatencyMs;
+  const latency = ms === undefined ? undefined : ms < 1000 ? `${ms} ms` : `${(ms / 1000).toFixed(2)} s`;
+  return [
+    { label: '首段文本延迟', value: latency },
+    ...requestTokenLabels.map(([key, label]) => ({
+      label,
+      value: metrics[key] === undefined ? undefined : `${metrics[key].toLocaleString('zh-CN')} tokens`,
+    })),
+  ];
+}
+
+export function formatRequestMetricsSummary(metrics: TurnRequestMetrics, requestNumber?: number): string {
+  const scope = requestNumber === undefined ? 'ACP 请求' : `ACP 请求 ${requestNumber}`;
+  const reported = formatRequestMetricsRows(metrics).filter(({ value }) => value !== undefined).slice(0, 3);
+  return `${scope} · ${reported.map(({ label, value }) => `${label} ${value}`).join(' · ') || '统计不可用'}`;
 }
 
 export function formatTokens(n: number): string {

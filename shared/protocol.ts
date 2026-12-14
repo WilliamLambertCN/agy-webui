@@ -1,3 +1,6 @@
+import type { BackgroundCommandTask } from './background-task.js';
+import type { ModelCallStepMetric } from './model-call-history.js';
+
 export interface WorkspaceInfo {
   id: string;
   name: string;
@@ -216,6 +219,7 @@ export interface AcpSlashCommand {
 }
 
 export interface ContextUsage {
+  estimated?: true;
   used: number;
   size: number;
   percentage: number;
@@ -231,16 +235,19 @@ export type TimingSource = 'live' | 'cache' | 'transcript';
 export type TurnFinishStatus = 'completed' | 'cancelled' | 'failed';
 
 export interface TurnRequestMetrics {
-  ttftMs?: number;
-  llmDurationMs?: number;
+  firstTextLatencyMs?: number;
+  inputTokens?: number;
   outputTokens?: number;
   thoughtTokens?: number;
-  inputTokens?: number;
   cacheReadTokens?: number;
   cacheWriteTokens?: number;
-  tps?: number;
-  cacheHitRate?: number;
-  model?: string;
+  totalTokens?: number;
+}
+
+export interface AssistantStepUsage {
+  outputTokensIncludingThoughts?: number;
+  cliReportedCacheReadTokens?: number;
+  modelCall?: ModelCallStepMetric;
 }
 
 export interface ToolCallItem {
@@ -252,6 +259,7 @@ export interface ToolCallItem {
   startedAt?: string;
   completedAt?: string;
   durationMs?: number;
+  modelCall?: ModelCallStepMetric;
   rawInput?: unknown;
   rawOutput?: unknown;
   content?: Array<{
@@ -282,6 +290,7 @@ export type ChatBlock =
       waitMs?: number;
       isTurnFinal?: boolean;
       timingSource?: TimingSource;
+      stepUsage?: AssistantStepUsage;
     }
   | {
       id: string;
@@ -290,6 +299,7 @@ export type ChatBlock =
       startedAt?: string;
       completedAt?: string;
       durationMs?: number;
+      modelCall?: ModelCallStepMetric;
     }
   | {
       id: string;
@@ -316,6 +326,7 @@ export interface ContextCompaction {
   trigger?: 'auto' | 'manual';
   tokensBefore?: number;
   tokensAfter?: number;
+  estimated?: true;
   summary?: string;
 }
 
@@ -328,7 +339,7 @@ export interface ChatMessage {
   waitMs?: number;
   timingSource?: TimingSource;
   turnStatus?: TurnFinishStatus;
-  metrics?: TurnRequestMetrics;
+  requestMetrics?: TurnRequestMetrics[];
   compaction?: ContextCompaction;
   blocks: ChatBlock[];
 }
@@ -342,6 +353,7 @@ export interface PermissionOption {
 export interface PendingPermission {
   requestId: string;
   sessionId: string;
+  rootSessionId?: string;
   createdAt: string;
   toolCall: {
     toolCallId?: string;
@@ -390,7 +402,27 @@ export interface PendingElicitation {
   createdAt: string;
 }
 
+export interface SubagentObservation {
+  conversationId: string;
+  rootConversationId: string;
+  hookEventName: 'SessionStart' | 'PreInvocation' | 'PostInvocation' | 'Stop';
+  status: 'started' | 'active' | 'stopped' | 'unknown';
+  terminationReason?: 'NO_TOOL_CALL' | 'MAX_INVOCATIONS' | 'MAX_FORCED_INVOCATIONS' | 'MAX_TOKEN_BUDGET_EXCEEDED'
+    | 'ERROR' | 'USER_CANCELED' | 'TERMINAL_STEP_TYPE' | 'TERMINAL_CUSTOM_HOOK' | 'INJECTED_RESPONSE';
+  fullyIdle?: boolean;
+  startedAt?: number;
+  observedAt: number;
+}
+
+export type SubagentControl =
+  | { mode: 'disabled'; reason: string }
+  | { mode: 'queue' | 'continue'; key: string }
+  | { mode: 'queued' | 'running' | 'cancelling'; key: string; queuedText?: string };
+
 export interface SessionSnapshot {
+  backgroundTasks?: BackgroundCommandTask[] | null;
+  subagents?: SubagentObservation[];
+  subagentControl?: SubagentControl;
   sessionId: string;
   cwd: string;
   title: string;
@@ -458,7 +490,14 @@ export type ClientWsMessage =
   | { type: 'sync_quota' }
   | { type: 'ping' };
 
+export type SubagentFrame =
+  | { type: 'subagent_control'; rootId: string; sessionId: string; control: SubagentControl }
+  | { type: 'subagent_snapshot'; rootId: string; snapshot: SessionSnapshot; live: boolean }
+  | { type: 'subagent_delta'; rootId: string; sessionId: string; patch: SessionDeltaPatch }
+  | { type: 'subagent_error'; rootId: string; sessionId: string; message: string };
+
 export type ServerWsMessage =
+  | SubagentFrame
   | { type: 'pong' }
   | { type: 'session_snapshot'; snapshot: SessionSnapshot; bootId?: string }
   | { type: 'session_delta'; sessionId: string; patch: SessionDeltaPatch; bootId?: string }
@@ -472,6 +511,8 @@ export type ServerWsMessage =
   | { type: 'error'; sessionId?: string; message: string };
 
 export type SessionDeltaPatch =
+  | { kind: 'background_tasks_update'; backgroundTasks: BackgroundCommandTask[] | null }
+  | { kind: 'subagents_update'; subagents: SubagentObservation[] }
   | { kind: 'message_append'; message: ChatMessage }
   | {
       kind: 'block_text_delta';
@@ -504,7 +545,7 @@ export type SessionDeltaPatch =
         waitMs?: number;
         timingSource?: TimingSource;
         turnStatus?: TurnFinishStatus;
-        metrics?: TurnRequestMetrics;
+        requestMetrics?: TurnRequestMetrics[];
       };
       blockMeta?: {
         blockId: string;
@@ -516,6 +557,8 @@ export type SessionDeltaPatch =
         startedAt?: string;
         completedAt?: string;
         durationMs?: number;
+        stepUsage?: AssistantStepUsage;
+        modelCall?: ModelCallStepMetric | null;
       };
     }
   | { kind: 'metadata_update'; title?: string; configOptions?: AcpConfigOption[]; modes?: AcpModesState; availableCommands?: AcpSlashCommand[] };

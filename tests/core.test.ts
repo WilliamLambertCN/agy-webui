@@ -8,6 +8,8 @@ import path from 'node:path';
 import test from 'node:test';
 import zlib from 'node:zlib';
 import express from 'express';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import { createServer as createViteServer, loadConfigFromFile } from 'vite';
 import { WebSocket, WebSocketServer } from 'ws';
 import { api, ApiError } from '../client/lib/api.js';
@@ -24,6 +26,7 @@ import {
   formatResetCountdown,
   resolveDisplayUsage,
 } from '../client/lib/format.js';
+import { applyDeltaToSnapshot } from '../client/lib/session-delta.js';
 import type { AcpClient } from '../server/acp-client.js';
 import {
   AuthService,
@@ -68,6 +71,8 @@ import {
   WorkspaceError,
   WorkspaceService,
 } from '../server/workspace-service.js';
+import { makeMetricsChatFixture } from './helpers.js';
+import type { SessionSnapshot } from '../shared/protocol.js';
 import {
   createWsSessionGuard,
   parseClientWsMessage,
@@ -1778,6 +1783,139 @@ test('R22-02: WorkspaceService.readFilePreview slices by actual bytesRead on con
   }
 });
 
+test('tool cards shorten known names and preserve unknown names, status, target, and duration', async () => {
+  const { ChatArea } = await import(new URL('../client/components/ChatArea.tsx', import.meta.url).href);
+  const cases = [
+    ['read_file', 'read'],
+    ['run_command', 'run'],
+    ['write_file', 'write'],
+    ['edit_file', 'edit'],
+    ['view_file', 'view'],
+    ['delete_file', 'delete'],
+    ['replace_file_content', 'replace'],
+    ['multi_replace_file_content', 'multi_replace'],
+    ['view_file_outline', 'outline'],
+    ['view_code_item', 'view_code'],
+    ['list_dir', 'list'],
+    ['find_by_name', 'find'],
+    ['grep_search', 'grep'],
+    ['custom_tool', 'custom_tool'],
+    ['constructor', 'constructor'],
+    ['toString', 'toString'],
+  ];
+  const session: SessionSnapshot = {
+    sessionId: 'fixture-session', cwd: '/fixture', title: 'fixture', isRunning: false,
+    usage: null, configOptions: [], modes: null, availableCommands: [], pendingPermissions: [], pendingElicitations: [],
+    messages: [{
+      id: 'assistant', role: 'assistant', blocks: cases.map(([name], index) => ({
+        id: `block-${index}`, kind: 'tool', tool: {
+          toolCallId: `tool-${index}`, name,
+          title: name === 'run_command' ? 'npm test' : 'File /fixture/src/app.ts',
+          kind: name === 'run_command' ? 'execute' : 'read',
+          status: index === 1 ? 'failed' : index === 3 ? 'in_progress' : 'completed',
+          durationMs: 3000, rawInput: { path: '/fixture/src/app.ts' }, rawOutput: 'fixture output',
+        },
+      })),
+    }],
+  };
+  const noop = () => {};
+  const html = renderToStaticMarkup(createElement(ChatArea, {
+    session, sessionLoading: false, loadingOlderMessages: false, clockOffsetMs: 0,
+    selectedWorkspaceName: 'fixture', recentSessions: [], onFocusComposer: noop, onOpenSession: noop,
+    onLoadOlderMessages: noop, onOpenFile: noop, onPreviewImage: noop,
+  }));
+  const headers = [...html.matchAll(/<button[^>]*aria-expanded="false"[^>]*>[\s\S]*?<\/button>/g)].map(([button]) => button);
+  assert.equal(headers.length, cases.length);
+  for (const [index, [name, label]] of cases.entries()) {
+    assert.match(headers[index], new RegExp(`title="${name}"`));
+    assert.match(headers[index], new RegExp(`>${label}</span>`));
+    assert.doesNotMatch(headers[index], /lucide-terminal/);
+    assert.match(headers[index], /lucide-chevron-right/);
+  }
+  assert.match(headers[0], /lucide-circle-check/);
+  assert.match(headers[0], /src\/app\.ts/);
+  assert.match(headers[0], />3s</);
+  assert.match(headers[1], /lucide-circle-x/);
+  assert.match(headers[1], /npm test/);
+  assert.match(headers[3], /lucide-loader/);
+  assert.doesNotMatch(html, /fixture output/);
+});
+
+test('ACP request statistics render once per response, not once per text block', async () => {
+  const { ChatArea } = await import(new URL('../client/components/ChatArea.tsx', import.meta.url).href);
+  const noop = () => {};
+  const session = makeMetricsChatFixture();
+  const render = () => renderToStaticMarkup(createElement(ChatArea, {
+    session, sessionLoading: false, loadingOlderMessages: false, clockOffsetMs: 0,
+    selectedWorkspaceName: 'fixture', recentSessions: [], onFocusComposer: noop, onOpenSession: noop,
+    onLoadOlderMessages: noop, onOpenFile: noop, onPreviewImage: noop,
+  }));
+  const html = render();
+  const progress = html.indexOf('进度消息。');
+  const final = html.indexOf('检查完成。');
+  assert.ok(progress >= 0 && final > progress);
+  assert.match(html.slice(progress, final), /本段模型统计不可用/);
+  assert.doesNotMatch(html.slice(progress, final), /120,000|data-request-metrics/);
+  assert.match(html.slice(final), /ACP 请求 · 首段文本延迟 1\.23 s · 缓存读取 120,000 tokens · 输出 460 tokens/);
+  assert.match(html, /ACP 请求 1 · 统计不可用/);
+  assert.match(html, /ACP 请求 2 · 缓存读取 0 tokens/);
+  assert.equal([...html.matchAll(/data-request-metrics/g)].length, 2);
+  assert.equal([...html.matchAll(/data-block-stats/g)].length, 4);
+  assert.match(html, /title="仅显示可准确关联的 AGY 数据；流式 TPS 用总输出（含思考）/);
+  assert.doesNotMatch(html.replace(/<[^>]*>/g, ''), /tok\/s|流式 TPS/);
+  assert.doesNotMatch(html, /NaN/);
+
+  session.isRunning = true;
+  session.messages.push({ id: 'live', role: 'assistant', blocks: [{ id: 'live-text', kind: 'text', text: '正在输出' }] });
+  assert.doesNotMatch(render().split('data-message-id="live"')[1], /data-block-stats|data-request-metrics/);
+});
+
+test('Planner step usage patches update only their text block and clear on resumed streaming', () => {
+  const initial = makeMetricsChatFixture();
+  const answer = initial.messages[1];
+  const usage = { outputTokensIncludingThoughts: 16, cliReportedCacheReadTokens: 0 };
+  const patch = { kind: 'message_meta_update' as const, messageId: answer.id, blockMeta: { blockId: 'progress', stepUsage: usage } };
+  const updated = applyDeltaToSnapshot(initial, patch);
+  const [progress, tool, final] = updated.messages[1].blocks;
+  const progressId = progress.id;
+  const progressText = progress.kind === 'text' ? progress.text : assert.fail('Expected a text block');
+  assert.deepEqual(progress, { ...answer.blocks[0], stepUsage: usage });
+  assert.equal(tool, answer.blocks[1]);
+  assert.equal(final, answer.blocks[2]);
+  assert.equal(updated.messages[1].requestMetrics, answer.requestMetrics);
+  assert.equal(updated.messages[2], initial.messages[2]);
+  assert.equal('stepUsage' in answer.blocks[0], false);
+
+  const finalTiming = applyDeltaToSnapshot(updated, { ...patch, blockMeta: { blockId: progress.id, isTurnFinal: false } });
+  assert.deepEqual(finalTiming.messages[1].blocks[0], { ...progress, isTurnFinal: false });
+  const wrongBlock = applyDeltaToSnapshot(updated, { ...patch, blockMeta: { blockId: tool.id, stepUsage: usage } });
+  assert.deepEqual(wrongBlock, updated);
+
+  const resumed = applyDeltaToSnapshot(finalTiming, {
+    kind: 'block_text_delta', messageId: answer.id, blockId: progress.id, blockKind: 'text', delta: '继续输出。',
+  });
+  assert.deepEqual(resumed.messages[1].blocks[0], { id: progressId, kind: 'text', text: progressText + '继续输出。' });
+});
+
+test('ACP request statistics cache retains old raw counts only when attributable', async (t) => {
+  const folder = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-metrics-legacy-'));
+  t.after(() => fs.rm(folder, { recursive: true, force: true }));
+  const filePath = path.join(folder, TURN_METRICS_FILE_NAME);
+  const sentAt = '2026-12-01T00:00:00Z';
+  const record = {
+    userTurnIndex: 0, textHash: 'hash', sentAt, completedAt: sentAt, durationMs: 0, waitMs: 0,
+    status: 'completed', textBlocks: [],
+    metrics: { cacheHitRate: 1, tps: 123, llmDurationMs: 200, ttftMs: 45, cacheReadTokens: 0, inputTokens: 10 },
+  };
+  await fs.writeFile(filePath, JSON.stringify({ schemaVersion: 1, entries: [
+    { ...record, sessionId: 'single' },
+    { ...record, sessionId: 'steered', steeringPrompts: [{ userTurnIndex: 1, textHash: 'hash2', sentAt }] },
+  ] }));
+  const store = new TurnMetricsStore({ filePath });
+  assert.deepEqual(store.getSessionMetrics('single')[0].requestMetrics, [{ cacheReadTokens: 0, inputTokens: 10 }]);
+  assert.equal(store.getSessionMetrics('steered')[0].requestMetrics, undefined);
+});
+
 test('Message timing formatters and TurnMetricsStore (zero-plaintext, LRU eviction, corrupt/unwritable degradation)', async () => {
   // 1. Duration formatting
   assert.equal(formatDuration(0), '<1s');
@@ -2213,6 +2351,35 @@ test('R26-02: api.logout enforces timeout, respects external AbortSignal cancell
     } else {
       g.fetch = origFetch;
     }
+  }
+});
+
+test('prompt timeout waits for active compaction and reports an unconfirmed outcome after timeout', async () => {
+  const g = globalThis as unknown as { window?: unknown; fetch?: typeof fetch };
+  const origWindow = g.window;
+  const origFetch = g.fetch;
+  g.window = globalThis;
+
+  try {
+    g.fetch = ((_url: unknown, init?: RequestInit) => new Promise<Response>((resolve, reject) => {
+      const timer = setTimeout(() => resolve(new Response(JSON.stringify({ ok: true, message: { id: 'm1' } }))), 80);
+      init?.signal?.addEventListener('abort', () => {
+        clearTimeout(timer);
+        reject(new DOMException('Aborted', 'AbortError'));
+      }, { once: true });
+    })) as typeof fetch;
+    const result = await api.sendPrompt('session-1', { text: 'hello' }, 15, () => true);
+    assert.equal(result.ok, true);
+
+    let compacting = true;
+    const request = api.sendPrompt('session-1', { text: 'hello' }, 15, () => compacting);
+    setTimeout(() => { compacting = false; }, 30);
+    await assert.rejects(request, /发送超时，未能确认服务器是否收到/);
+  } finally {
+    if (origWindow === undefined) delete g.window;
+    else g.window = origWindow;
+    if (origFetch === undefined) delete g.fetch;
+    else g.fetch = origFetch;
   }
 });
 
@@ -2864,6 +3031,31 @@ test('Context limit helpers normalize model slugs and recalculate ContextUsage a
 
   const restored = applyContextLimitToUsage(raw, null);
   assert.deepEqual(restored, raw);
+  const estimate = { ...raw, estimated: true as const };
+  assert.deepEqual(applyContextLimitToUsage(estimate, 200_000), { ...overridden, estimated: true });
+  assert.deepEqual(applyContextLimitToUsage(raw, 50_000), { ...raw, size: 50_000, percentage: 200 });
+  assert.deepEqual(applyContextLimitToUsage(estimate, 50_000), { ...estimate, size: 50_000, percentage: 200 });
+  assert.deepEqual(applyContextLimitToUsage(estimate, null), estimate);
+});
+
+test('compaction deltas replace estimated usage without mutating earlier snapshots or unrelated messages', () => {
+  const initial = makeMetricsChatFixture();
+  const usage = { used: 8100, size: 100_000, percentage: 8.1, estimated: true as const };
+  const pending = applyDeltaToSnapshot(initial, { kind: 'usage_update', usage });
+  const message = {
+    id: 'native-checkpoint', role: 'system' as const, blocks: [],
+    compaction: { tokensBefore: 80_000, tokensAfter: usage.used, estimated: true as const, summary: 'Fixture' },
+  };
+  const appended = applyDeltaToSnapshot(pending, { kind: 'message_append', message });
+  const measured = { used: 8200, size: 100_000, percentage: 8.2 };
+  const updated = applyDeltaToSnapshot(appended, { kind: 'usage_update', usage: measured });
+  const final = applyDeltaToSnapshot(updated, { kind: 'compaction_usage', messageId: message.id, tokensAfter: 8160 });
+  assert.deepEqual(final.usage, measured);
+  assert.deepEqual(final.messages.at(-1)?.compaction, { tokensBefore: 80_000, tokensAfter: 8160, summary: 'Fixture' });
+  assert.equal(final.messages[0], initial.messages[0]);
+  assert.equal(appended.usage?.estimated, true);
+  assert.equal(appended.messages.at(-1)?.compaction?.estimated, true);
+  assert.equal(appended.messages.at(-1)?.compaction?.tokensAfter, 8100);
 });
 
 test('GET/PUT /api/config persists CLI defaults & WebUI context limits while preserving existing settings.json keys', async () => {

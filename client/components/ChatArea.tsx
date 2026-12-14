@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import {
   ArrowDown,
   ArrowUp,
@@ -16,10 +16,11 @@ import {
   ListChecks,
   Loader2,
   MessageSquarePlus,
-  Terminal,
   XCircle,
 } from 'lucide-react';
+import type { ModelCallStepMetric } from '@shared/model-call-history';
 import type {
+  AssistantStepUsage,
   ChatMessage,
   FilePreviewRequest,
   PlanEntry,
@@ -44,9 +45,12 @@ import {
   formatLiveDuration,
   formatMessageTime,
   formatRelativeTime,
+  formatRequestMetricsRows,
   formatRequestMetricsSummary,
-  formatTokens,
+  formatStepUsage,
+  GENERATION_METRICS_HINT,
 } from '../lib/format';
+import { formatToolDisplayName } from '../lib/toolDisplayName';
 import { CompactionCard } from './CompactionCard';
 import type { ImagePreviewTarget } from './ImageLightbox';
 import { InlineImage } from './InlineImage';
@@ -265,7 +269,8 @@ function TimingPopover({
   );
 }
 
-function RequestMetricsLine({ metrics }: { metrics?: TurnRequestMetrics }) {
+function RequestMetricsLine({ metrics, requestNumber }: { metrics: TurnRequestMetrics; requestNumber?: number }) {
+  const detailsId = useId();
   const [pinnedOpen, setPinnedOpen] = useState(false);
   const wrapRef = useRef<HTMLDivElement | null>(null);
 
@@ -287,84 +292,108 @@ function RequestMetricsLine({ metrics }: { metrics?: TurnRequestMetrics }) {
     };
   }, [pinnedOpen]);
 
-  if (!metrics) return null;
-  const summary = formatRequestMetricsSummary(metrics);
-
   return (
-    <div ref={wrapRef} className="agy-metrics-trigger relative inline-flex max-w-full">
+    <div ref={wrapRef} className="agy-metrics-trigger min-w-0 max-w-full">
       <button
         type="button"
-        onClick={(e) => {
-          e.stopPropagation();
-          setPinnedOpen((v) => !v);
-        }}
-        className="okw-request-metrics whitespace-nowrap text-left transition hover:opacity-100 max-sm:min-h-8 sm:whitespace-normal"
-        title="点击查看本轮 TTFT、TPS、缓存命中与 Token 明细"
+        onClick={() => setPinnedOpen((open) => !open)}
+        className="okw-request-metrics min-h-6 text-start transition hover:opacity-100 [@media(pointer:coarse)]:min-h-11"
+        title="查看本次 ACP 请求的统计口径与明细"
         aria-expanded={pinnedOpen}
+        aria-controls={detailsId}
       >
-        <span className="sm:hidden">模型统计</span>
-        <span className="hidden sm:inline">{summary}</span>
+        {formatRequestMetricsSummary(metrics, requestNumber)}
       </button>
-      {pinnedOpen && (
-        <div
-          role="tooltip"
-          className="agy-metrics-details absolute bottom-full left-0 z-30 mb-1.5 w-64 space-y-1 rounded-xl border border-slate-200 bg-white/95 p-2.5 text-[11px] text-slate-600 shadow-lg backdrop-blur dark:border-slate-700 dark:bg-slate-900/95 dark:text-slate-300"
-        >
-          <div className="font-medium text-slate-800 dark:text-slate-100">模型请求统计</div>
-          {metrics.model && (
-            <div className="flex items-center justify-between gap-2">
-              <span className="opacity-65">模型</span>
-              <span className="truncate font-mono">{metrics.model}</span>
+      <div
+        id={detailsId}
+        hidden={!pinnedOpen}
+        className="agy-metrics-details mt-1.5 w-64 max-w-full space-y-1 rounded-xl border border-slate-200 bg-white/95 p-2.5 text-[11px] text-slate-600 dark:border-slate-700 dark:bg-slate-900/95 dark:text-slate-300"
+      >
+        <div className="font-medium text-slate-800 dark:text-slate-100">ACP 请求明细</div>
+        <dl className="space-y-1">
+          {formatRequestMetricsRows(metrics).map(({ label, value }) => (
+            <div key={label} className="flex flex-wrap justify-between gap-x-2">
+              <dt>{label}</dt>
+              <dd className="font-mono">{value ?? '不可用'}</dd>
             </div>
-          )}
-          <div className="flex items-center justify-between gap-2">
-            <span className="opacity-65">首字延迟 (TTFT)</span>
-            <span className="font-mono">{typeof metrics.ttftMs === 'number' ? `${(metrics.ttftMs / 1000).toFixed(2)} s` : '—'}</span>
-          </div>
-          <div className="flex items-center justify-between gap-2">
-            <span className="opacity-65">平均 TPS</span>
-            <span className="font-mono">{typeof metrics.tps === 'number' ? `${metrics.tps.toFixed(1)} tok/s` : '—'}</span>
-          </div>
-          <div className="flex items-center justify-between gap-2">
-            <span className="opacity-65">缓存命中率</span>
-            <span className="font-mono">
-              {typeof metrics.cacheHitRate === 'number' ? `${(metrics.cacheHitRate * 100).toFixed(2)}%` : '—'}
-            </span>
-          </div>
-          {typeof metrics.llmDurationMs === 'number' && (
-            <div className="flex items-center justify-between gap-2">
-              <span className="opacity-65">模型生成净耗时</span>
-              <span className="font-mono">{(metrics.llmDurationMs / 1000).toFixed(2)} s</span>
-            </div>
-          )}
-          {(metrics.outputTokens !== undefined || metrics.thoughtTokens !== undefined) && (
-            <div className="flex items-center justify-between gap-2">
-              <span className="opacity-65">输出 tokens</span>
-              <span className="font-mono">
-                {metrics.outputTokens !== undefined ? formatTokens(metrics.outputTokens) : '—'}
-                {metrics.thoughtTokens !== undefined && metrics.thoughtTokens > 0
-                  ? ` (含思考 ${formatTokens(metrics.thoughtTokens)})`
-                  : ''}
-              </span>
-            </div>
-          )}
-          {(metrics.inputTokens !== undefined || metrics.cacheReadTokens !== undefined) && (
-            <div className="flex items-center justify-between gap-2">
-              <span className="opacity-65">输入 (未命中 / 缓存)</span>
-              <span className="font-mono">
-                {metrics.inputTokens !== undefined ? formatTokens(metrics.inputTokens) : '—'} /{' '}
-                {metrics.cacheReadTokens !== undefined ? formatTokens(metrics.cacheReadTokens) : '—'}
-              </span>
-            </div>
-          )}
-        </div>
+          ))}
+        </dl>
+        <p>首段文本延迟从发出请求算到 WebUI 后端收到首段文字，包含期间的等待。</p>
+        <p>Token 数按 ACP 响应原样展示；本次 ACP 请求本身不提供模型 TTFT、TPS 和缓存命中率。</p>
+      </div>
+    </div>
+  );
+}
+
+function RequestMetricsList({ requests }: { requests?: TurnRequestMetrics[] }) {
+  if (!requests?.length) return null;
+  return (
+    <div data-request-metrics className="min-w-0 max-w-full">
+      {requests.map((metrics, index) => (
+        <RequestMetricsLine key={index} metrics={metrics} requestNumber={requests.length > 1 ? index + 1 : undefined} />
+      ))}
+    </div>
+  );
+}
+
+function GeminiCompactionMark() {
+  const gradientId = useId();
+  return (
+    <svg data-gemini-mark viewBox="0 0 24 24" className="size-4 shrink-0 motion-safe:animate-pulse" aria-hidden="true">
+      <defs>
+        <linearGradient id={gradientId} x1="0%" y1="100%" x2="100%" y2="0%">
+          <stop stopColor="#3186ff" />
+          <stop offset="55%" stopColor="#7b72ff" />
+          <stop offset="100%" stopColor="#f87774" />
+        </linearGradient>
+      </defs>
+      <path d="M12 0a12 12 0 0 0 12 12 12 12 0 0 0-12 12 12 12 0 0 0-12-12A12 12 0 0 0 12 0Z" fill={`url(#${gradientId})`} />
+    </svg>
+  );
+}
+
+function CompactionStatus({ sending }: { sending: boolean }) {
+  const [startedAt] = useState(() => new Date().toISOString());
+  return (
+    <div role="status" data-compaction-status className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-600 dark:text-slate-300">
+      <progress aria-label="正在压缩上下文" className="sr-only" />
+      <GeminiCompactionMark />
+      <span>正在压缩上下文…</span>
+      <span aria-hidden="true" className="opacity-75"><LiveElapsed startedAt={startedAt} clockOffsetMs={0} /></span>
+      {sending && <span className="opacity-75">消息将在压缩完成后发送</span>}
+    </div>
+  );
+}
+
+function ChatActivity({ session, compacting, sending, clockOffsetMs }: {
+  session: SessionSnapshot;
+  compacting: boolean;
+  sending: boolean;
+  clockOffsetMs: number;
+}) {
+  if (compacting) return <CompactionStatus key={session.sessionId} sending={sending} />;
+  if (!session.isRunning) return null;
+  const waitingForUser = (session.pendingPermissions?.length || 0) + (session.pendingElicitations?.length || 0) > 0;
+  return (
+    <div className={`flex flex-wrap items-center gap-x-2 gap-y-1 text-xs ${waitingForUser ? 'text-amber-600 dark:text-amber-400' : 'text-sky-500 dark:text-sky-400'}`}>
+      {waitingForUser ? <Clock className="h-3.5 w-3.5 shrink-0" /> : <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />}
+      <span>{waitingForUser ? '等待你的确认...' : 'Agent 正在执行中...'}</span>
+      {session.turnStartedAt && (
+        <span className="inline-flex items-center gap-1 tabular-nums">
+          <span className="opacity-60">·</span>
+          <span>已耗时</span>
+          <LiveElapsed startedAt={session.turnStartedAt} clockOffsetMs={clockOffsetMs} />
+        </span>
       )}
+      {!waitingForUser && <span className="text-[11px] opacity-75">（可直接发消息插话，或点击下方停止）</span>}
     </div>
   );
 }
 
 interface ChatAreaProps {
   session: SessionSnapshot | null;
+  compacting?: boolean;
+  sending?: boolean;
   sessionLoading: boolean;
   loadingOlderMessages: boolean;
   clockOffsetMs: number;
@@ -379,6 +408,8 @@ interface ChatAreaProps {
 
 export function ChatArea({
   session,
+  compacting = false,
+  sending = false,
   sessionLoading,
   loadingOlderMessages,
   clockOffsetMs,
@@ -748,6 +779,8 @@ export function ChatArea({
   }, [
     session?.messages,
     session?.isRunning,
+    compacting,
+    sending,
     session?.lastError,
     session?.pendingPermissions?.length,
     session?.pendingElicitations?.length,
@@ -800,72 +833,7 @@ export function ChatArea({
   }
 
   if (!session) {
-    return (
-      <div className="flex flex-1 flex-col items-center overflow-y-auto px-4 py-6 sm:py-8">
-        <div className="my-auto w-full max-w-lg space-y-5 text-center sm:space-y-6">
-          <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl border border-[var(--color-line-strong,rgba(148,163,184,0.25))] bg-[var(--okw-surface,rgba(99,102,241,0.08))] shadow-lg backdrop-blur-md">
-            <OkwHexMark className="h-8 w-8" />
-          </div>
-          <div>
-            <h2 className="text-lg font-semibold">
-              工作空间：{selectedWorkspaceName || '未选择'}
-            </h2>
-            <p className="mt-1 text-xs leading-relaxed opacity-65">
-              可直接先在下方选好模型、思考强度与执行模式，发送首条消息时才会正式创建会话（不会产生空会话）
-            </p>
-          </div>
-
-          <div className="flex justify-center">
-            <button
-              type="button"
-              onClick={onFocusComposer}
-              className="okw-btn-new-chat inline-flex items-center gap-2 rounded-xl px-4 py-2.5 text-sm font-medium shadow-sm transition active:scale-[0.98]"
-            >
-              <MessageSquarePlus className="h-4 w-4 text-[var(--okw-accent,#6366f1)]" />
-              在 {selectedWorkspaceName || '当前目录'} 开始对话
-            </button>
-          </div>
-
-          {recentSessions.length > 0 && (
-            <div className="space-y-2 text-left">
-              <div className="text-xs font-medium opacity-60">
-                最近会话
-              </div>
-              <div className="grid gap-2 sm:grid-cols-2">
-                {recentSessions.slice(0, 4).map((s) => (
-                  <a
-                    key={s.sessionId}
-                    href={`#s=${encodeURIComponent(s.sessionId)}`}
-                    onClick={(e) => {
-                      if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
-                      e.preventDefault();
-                      onOpenSession(s.sessionId, s.cwd);
-                    }}
-                    className="okw-glass-card block rounded-xl border p-3 text-left transition hover:border-[var(--okw-accent-line,rgba(99,102,241,0.5))]"
-                  >
-                    <div className="line-clamp-2 text-xs font-medium">
-                      {s.title}
-                    </div>
-                    <div className="mt-1.5 flex items-center justify-between gap-2 text-[10px] opacity-55">
-                      <span className="min-w-0 truncate">{s.workspaceName}</span>
-                      <span className="flex shrink-0 items-center gap-1 font-mono">
-                        {s.size && (
-                          <>
-                            <span>{s.size}</span>
-                            <span className="opacity-50">·</span>
-                          </>
-                        )}
-                        <span>{formatRelativeTime(s.updatedAt)}</span>
-                      </span>
-                    </div>
-                  </a>
-                ))}
-              </div>
-            </div>
-          )}
-        </div>
-      </div>
-    );
+    return renderChatWelcome({ selectedWorkspaceName, recentSessions, onFocusComposer, onOpenSession });
   }
 
   return (
@@ -879,43 +847,9 @@ export function ChatArea({
         className="agy-chat-scroll h-full overflow-y-auto px-3 py-2 sm:px-6 sm:py-4"
       >
         <div ref={contentRef} className="mx-auto max-w-4xl space-y-3 pb-2 sm:space-y-5 sm:pb-6">
-          {session.messages.length > 0 && session.hasMoreMessages && (
-            <div className="flex justify-center">
-              <button
-                type="button"
-                onClick={triggerLoadOlder}
-                disabled={loadingOlderMessages}
-                className="inline-flex items-center gap-1.5 rounded-full border border-slate-200 bg-white/90 px-3.5 py-1.5 text-xs font-medium text-slate-600 shadow-xs transition hover:border-indigo-400/60 hover:text-indigo-600 disabled:opacity-60 dark:border-slate-800 dark:bg-slate-900/90 dark:text-slate-300 dark:hover:border-indigo-500/50 dark:hover:text-indigo-300"
-              >
-                {loadingOlderMessages ? (
-                  <>
-                    <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-500" />
-                    <span>正在加载更早记录...</span>
-                  </>
-                ) : (
-                  <>
-                    <ArrowUp className="h-3.5 w-3.5" />
-                    <span>
-                      加载更早记录
-                      {typeof session.totalMessages === 'number' && session.totalMessages > session.messages.length
-                        ? `（还有 ${session.totalMessages - session.messages.length} 条）`
-                        : ''}
-                    </span>
-                  </>
-                )}
-              </button>
-            </div>
-          )}
+          <ChatHistoryHeader session={session} loading={loadingOlderMessages} onLoadOlder={triggerLoadOlder} />
 
-          {session.messages.length > 0 &&
-            !session.hasMoreMessages &&
-            (session.totalMessages ?? session.messages.length) > 6 && (
-              <div className="text-center text-[11px] text-slate-400 dark:text-slate-500">
-                已显示全部 {session.totalMessages ?? session.messages.length} 条记录
-              </div>
-            )}
-
-          {session.messages.length === 0 ? (
+          {session.messages.length === 0 && (
             <div className="py-12 text-center text-xs text-slate-500 dark:text-slate-400">
               会话已就绪（{session.cwd}），输入你的指令开始吧。输入{' '}
               <code className="rounded bg-slate-200/80 px-1 py-0.5 text-slate-700 dark:bg-slate-800 dark:text-slate-200">/</code>{' '}
@@ -923,56 +857,24 @@ export function ChatArea({
               <code className="rounded bg-slate-200/80 px-1 py-0.5 text-slate-700 dark:bg-slate-800 dark:text-slate-200">@</code>{' '}
               引用文件。
             </div>
-          ) : (
-            session.messages.map((msg) => msg.compaction ? (
-              <div key={msg.id} data-message-id={msg.id}><CompactionCard entry={msg.compaction} /></div>
-            ) : (
-              <MessageBubble
-                key={msg.id}
-                sessionId={session.sessionId}
-                message={msg}
-                cwd={session.cwd}
-                clockOffsetMs={clockOffsetMs}
-                onOpenFile={onOpenFile}
-                onPreviewImage={onPreviewImage}
-              />
-            ))
           )}
 
-          {session.isRunning && (() => {
-            const waitingForUser =
-              (session.pendingPermissions?.length || 0) + (session.pendingElicitations?.length || 0) > 0;
-            return (
-              <div
-                className={`flex flex-wrap items-center gap-x-2 gap-y-1 text-xs ${
-                  waitingForUser
-                    ? 'text-amber-600 dark:text-amber-400'
-                    : 'text-sky-500 dark:text-sky-400'
-                }`}
-              >
-                {waitingForUser ? (
-                  <Clock className="h-3.5 w-3.5 shrink-0" />
-                ) : (
-                  <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
-                )}
-                <span>
-                  {waitingForUser
-                    ? '等待你的确认...'
-                    : 'Agent 正在执行中...'}
-                </span>
-                {session.turnStartedAt && (
-                  <span className="inline-flex items-center gap-1 tabular-nums">
-                    <span className="opacity-60">·</span>
-                    <span>已耗时</span>
-                    <LiveElapsed startedAt={session.turnStartedAt} clockOffsetMs={clockOffsetMs} />
-                  </span>
-                )}
-                {!waitingForUser && (
-                  <span className="text-[11px] opacity-75">（可直接发消息插话，或点击下方停止）</span>
-                )}
-              </div>
-            );
-          })()}
+          {session.messages.map((msg) => msg.compaction ? (
+            <div key={msg.id} data-message-id={msg.id}><CompactionCard entry={msg.compaction} /></div>
+          ) : (
+            <MessageBubble
+              key={msg.id}
+              sessionId={session.sessionId}
+              message={msg}
+              turnRunning={isStreamingTail(session, msg)}
+              cwd={session.cwd}
+              clockOffsetMs={clockOffsetMs}
+              onOpenFile={onOpenFile}
+              onPreviewImage={onPreviewImage}
+            />
+          ))}
+
+          <ChatActivity session={session} compacting={compacting} sending={sending} clockOffsetMs={clockOffsetMs} />
 
           {session.lastError && (
             <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-600 dark:text-rose-300">
@@ -1002,21 +904,141 @@ export function ChatArea({
   );
 }
 
-const MessageBubble = React.memo(function MessageBubble({
-  sessionId,
-  message,
-  cwd,
-  clockOffsetMs,
-  onOpenFile,
-  onPreviewImage,
-}: {
+function renderChatWelcome({
+  selectedWorkspaceName,
+  recentSessions,
+  onFocusComposer,
+  onOpenSession,
+}: Pick<ChatAreaProps, 'selectedWorkspaceName' | 'recentSessions' | 'onFocusComposer' | 'onOpenSession'>) {
+  return (
+    <div className="flex flex-1 flex-col items-center overflow-y-auto px-4 py-6 sm:py-8">
+      <div className="my-auto w-full max-w-lg space-y-5 text-center sm:space-y-6">
+        <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl border border-[var(--color-line-strong,rgba(148,163,184,0.25))] bg-[var(--okw-surface,rgba(99,102,241,0.08))] shadow-lg backdrop-blur-md">
+          <OkwHexMark className="h-8 w-8" />
+        </div>
+        <div>
+          <h2 className="text-lg font-semibold">
+            工作空间：{selectedWorkspaceName || '未选择'}
+          </h2>
+          <p className="mt-1 text-xs leading-relaxed opacity-65">
+            可直接先在下方选好模型、思考强度与执行模式，发送首条消息时才会正式创建会话（不会产生空会话）
+          </p>
+        </div>
+
+        <div className="flex justify-center">
+          <button
+            type="button"
+            onClick={onFocusComposer}
+            className="okw-btn-new-chat inline-flex items-center gap-2 rounded-xl px-4 py-2.5 text-sm font-medium shadow-sm transition active:scale-[0.98]"
+          >
+            <MessageSquarePlus className="h-4 w-4 text-[var(--okw-accent,#6366f1)]" />
+            在 {selectedWorkspaceName || '当前目录'} 开始对话
+          </button>
+        </div>
+
+        {recentSessions.length > 0 && (
+          <div className="space-y-2 text-left">
+            <div className="text-xs font-medium opacity-60">
+              最近会话
+            </div>
+            <div className="grid gap-2 sm:grid-cols-2">
+              {recentSessions.slice(0, 4).map((s) => (
+                <a
+                  key={s.sessionId}
+                  href={`#s=${encodeURIComponent(s.sessionId)}`}
+                  onClick={(e) => {
+                    if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+                    e.preventDefault();
+                    onOpenSession(s.sessionId, s.cwd);
+                  }}
+                  className="okw-glass-card block rounded-xl border p-3 text-left transition hover:border-[var(--okw-accent-line,rgba(99,102,241,0.5))]"
+                >
+                  <div className="line-clamp-2 text-xs font-medium">
+                    {s.title}
+                  </div>
+                  <div className="mt-1.5 flex items-center justify-between gap-2 text-[10px] opacity-55">
+                    <span className="min-w-0 truncate">{s.workspaceName}</span>
+                    <span className="flex shrink-0 items-center gap-1 font-mono">
+                      {s.size && (
+                        <>
+                          <span>{s.size}</span>
+                          <span className="opacity-50">·</span>
+                        </>
+                      )}
+                      <span>{formatRelativeTime(s.updatedAt)}</span>
+                    </span>
+                  </div>
+                </a>
+              ))}
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function ChatHistoryHeader({ session, loading, onLoadOlder }: {
+  session: SessionSnapshot;
+  loading: boolean;
+  onLoadOlder: () => void;
+}) {
+  const count = session.messages.length;
+  if (count === 0) return null;
+  if (!session.hasMoreMessages) {
+    const total = session.totalMessages ?? count;
+    return total > 6 ? (
+      <div className="text-center text-[11px] text-slate-400 dark:text-slate-500">
+        已显示全部 {total} 条记录
+      </div>
+    ) : null;
+  }
+
+  return (
+    <div className="flex justify-center">
+      <button
+        type="button"
+        onClick={onLoadOlder}
+        disabled={loading}
+        className="inline-flex items-center gap-1.5 rounded-full border border-slate-200 bg-white/90 px-3.5 py-1.5 text-xs font-medium text-slate-600 shadow-xs transition hover:border-indigo-400/60 hover:text-indigo-600 disabled:opacity-60 dark:border-slate-800 dark:bg-slate-900/90 dark:text-slate-300 dark:hover:border-indigo-500/50 dark:hover:text-indigo-300"
+      >
+        {loading ? (
+          <>
+            <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-500" />
+            <span>正在加载更早记录...</span>
+          </>
+        ) : (
+          <>
+            <ArrowUp className="h-3.5 w-3.5" />
+            <span>
+              加载更早记录
+              {typeof session.totalMessages === 'number' && session.totalMessages > count
+                ? `（还有 ${session.totalMessages - count} 条）`
+                : ''}
+            </span>
+          </>
+        )}
+      </button>
+    </div>
+  );
+}
+
+function isStreamingTail(session: SessionSnapshot, message: ChatMessage): boolean {
+  return session.isRunning && session.messages.at(-1) === message;
+}
+
+interface MessageBubbleProps {
   sessionId: string;
   message: ChatMessage;
+  turnRunning: boolean;
   cwd: string;
   clockOffsetMs: number;
   onOpenFile: (req: FilePreviewRequest, sourceEl?: HTMLElement) => void;
   onPreviewImage: (img: ImagePreviewTarget) => void;
-}) {
+}
+
+const MessageBubble = React.memo(function MessageBubble(props: MessageBubbleProps) {
+  const { message, onOpenFile, onPreviewImage } = props;
   if (message.role === 'user') {
     const userTimeLabel = formatMessageTime(message.timestamp);
     return (
@@ -1158,7 +1180,21 @@ const MessageBubble = React.memo(function MessageBubble({
       </div>
     );
   }
+  return <AssistantMessageBubble {...props} />;
+});
 
+function GenerationStats({ modelCall }: { modelCall?: ModelCallStepMetric }) {
+  if (!modelCall) return null;
+  return (
+    <div className="okw-request-metrics px-1" data-generation-stats title={GENERATION_METRICS_HINT}>
+      {formatStepUsage({ modelCall })}
+    </div>
+  );
+}
+
+function AssistantMessageBubble({
+  sessionId, message, turnRunning, cwd, clockOffsetMs, onOpenFile, onPreviewImage,
+}: MessageBubbleProps) {
   const hasFinalTextCard = message.blocks.some((b) => b.kind === 'text' && b.isTurnFinal);
   const turnSummaryLabel =
     !hasFinalTextCard && message.durationMs !== undefined
@@ -1175,29 +1211,33 @@ const MessageBubble = React.memo(function MessageBubble({
       <div className="absolute start-0 top-0.5">
         <OkwHexMark className="size-5 sm:size-7" />
       </div>
-      {message.blocks.map((block) => {
+      {message.blocks.map((block, index) => {
         if (block.kind === 'thought') {
           return (
-            <ThoughtCard
-              key={block.id}
-              text={block.text}
-              startedAt={block.startedAt}
-              completedAt={block.completedAt}
-              durationMs={block.durationMs}
-              clockOffsetMs={clockOffsetMs}
-            />
+            <React.Fragment key={block.id}>
+              <ThoughtCard
+                text={block.text}
+                startedAt={block.startedAt}
+                completedAt={block.completedAt}
+                durationMs={block.durationMs}
+                clockOffsetMs={clockOffsetMs}
+              />
+              <GenerationStats modelCall={block.modelCall} />
+            </React.Fragment>
           );
         }
         if (block.kind === 'tool') {
           return (
-            <ToolCard
-              key={block.id}
-              sessionId={sessionId}
-              tool={block.tool}
-              cwd={cwd}
-              clockOffsetMs={clockOffsetMs}
-              onOpenFile={onOpenFile}
-            />
+            <React.Fragment key={block.id}>
+              <ToolCard
+                sessionId={sessionId}
+                tool={block.tool}
+                cwd={cwd}
+                clockOffsetMs={clockOffsetMs}
+                onOpenFile={onOpenFile}
+              />
+              <GenerationStats modelCall={block.tool.modelCall} />
+            </React.Fragment>
           );
         }
         if (block.kind === 'plan') {
@@ -1214,7 +1254,9 @@ const MessageBubble = React.memo(function MessageBubble({
               isTurnFinal={block.isTurnFinal}
               timingSource={block.timingSource}
               turnStatus={block.isTurnFinal ? message.turnStatus : undefined}
-              metrics={block.isTurnFinal ? message.metrics : undefined}
+              showBlockStats={!turnRunning || block.timestamp !== undefined || index < message.blocks.length - 1}
+              stepUsage={block.stepUsage}
+              requestMetrics={block.isTurnFinal ? message.requestMetrics : undefined}
               cwd={cwd}
               onOpenFile={onOpenFile}
               onPreviewImage={onPreviewImage}
@@ -1223,7 +1265,7 @@ const MessageBubble = React.memo(function MessageBubble({
         }
         return null;
       })}
-      {(turnSummaryLabel || (!hasFinalTextCard && message.metrics)) && (
+      {(turnSummaryLabel || (!hasFinalTextCard && Boolean(message.requestMetrics?.length))) && (
         <div className="agy-assistant-footer agy-turn-summary relative flex flex-wrap items-center gap-x-3 gap-y-0.5 px-1 pt-0.5">
           {turnSummaryLabel && (
             <TimingPopover
@@ -1239,12 +1281,12 @@ const MessageBubble = React.memo(function MessageBubble({
               turnStatus={message.turnStatus}
             />
           )}
-          {!hasFinalTextCard && <RequestMetricsLine metrics={message.metrics} />}
+          {!hasFinalTextCard && <RequestMetricsList requests={message.requestMetrics} />}
         </div>
       )}
     </div>
   );
-});
+}
 
 const AssistantTextCard = React.memo(function AssistantTextCard({
   text,
@@ -1254,7 +1296,9 @@ const AssistantTextCard = React.memo(function AssistantTextCard({
   isTurnFinal,
   timingSource,
   turnStatus,
-  metrics,
+  showBlockStats,
+  stepUsage,
+  requestMetrics,
   cwd,
   onOpenFile,
   onPreviewImage,
@@ -1266,7 +1310,9 @@ const AssistantTextCard = React.memo(function AssistantTextCard({
   isTurnFinal?: boolean;
   timingSource?: TimingSource;
   turnStatus?: TurnFinishStatus;
-  metrics?: TurnRequestMetrics;
+  showBlockStats: boolean;
+  stepUsage?: AssistantStepUsage;
+  requestMetrics?: TurnRequestMetrics[];
   cwd: string;
   onOpenFile: (req: FilePreviewRequest, sourceEl?: HTMLElement) => void;
   onPreviewImage: (img: ImagePreviewTarget) => void;
@@ -1292,8 +1338,8 @@ const AssistantTextCard = React.memo(function AssistantTextCard({
       <div className="agy-md">
         <MarkdownContent text={text} onOpenFile={onOpenFile} onPreviewImage={onPreviewImage} cwd={cwd} />
       </div>
-      <div className="agy-assistant-footer relative mt-0.5 flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 border-[var(--color-line,rgba(148,163,184,0.16))] sm:mt-2 sm:gap-2 sm:border-t sm:pt-1.5">
-        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 sm:gap-x-3">
+      <div className="agy-assistant-footer relative mt-0.5 grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2 gap-y-0.5 border-[var(--color-line,rgba(148,163,184,0.16))] sm:mt-2 sm:gap-2 sm:border-t sm:pt-1.5">
+        <div className="flex min-w-0 max-w-full flex-wrap items-center gap-x-2 gap-y-0.5 sm:gap-x-3">
           {timingLabel && (
             <TimingPopover
               kind="assistant"
@@ -1308,12 +1354,17 @@ const AssistantTextCard = React.memo(function AssistantTextCard({
               turnStatus={turnStatus}
             />
           )}
-          {metrics && <RequestMetricsLine metrics={metrics} />}
+          {showBlockStats && (
+            <span className="okw-request-metrics" data-block-stats title={GENERATION_METRICS_HINT}>
+              {formatStepUsage(stepUsage)}
+            </span>
+          )}
+          <RequestMetricsList requests={requestMetrics} />
         </div>
         <button
           type="button"
           onClick={handleCopy}
-          className="inline-flex items-center justify-center gap-1 rounded-md px-2 py-0.5 text-[11px] text-slate-400 transition hover:bg-slate-100 hover:text-slate-700 active:scale-95 max-sm:min-h-8 max-sm:min-w-11 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+          className="ms-auto inline-flex shrink-0 items-center justify-center gap-1 rounded-md px-2 py-0.5 text-[11px] text-slate-400 transition hover:bg-slate-100 hover:text-slate-700 active:scale-95 max-sm:min-h-8 max-sm:min-w-11 dark:hover:bg-slate-800 dark:hover:text-slate-200"
           title="复制本条回复"
           aria-label={copied ? '已复制' : '复制本条回复'}
         >
@@ -1392,7 +1443,131 @@ const ThoughtCard = React.memo(function ThoughtCard({
   );
 });
 
-const ToolCard = React.memo(function ToolCard({
+function formatSubagentDispatchStatus(status: string): string {
+  switch (status) {
+    case 'pending':
+      return '派发工具待执行';
+    case 'in_progress':
+      return '派发工具执行中';
+    case 'completed':
+    case 'done':
+      return '派发工具记录已结束 · 子任务当前状态未知';
+    case 'failed':
+    case 'error':
+      return '派发工具失败 · 子任务当前状态未知';
+    case 'cancelled':
+    case 'canceled':
+      return '派发工具已取消 · 子任务当前状态未知';
+    default:
+      return '派发工具状态未知';
+  }
+}
+
+function ToolCardStatusIcon({ done, failed, neutral }: { done: boolean; failed: boolean; neutral: boolean }) {
+  if (failed) return <XCircle className="h-3.5 w-3.5 shrink-0 text-rose-500" aria-hidden="true" />;
+  if (neutral) return <Circle className="h-3.5 w-3.5 shrink-0 text-slate-400" aria-hidden="true" />;
+  if (done) return <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-500" aria-hidden="true" />;
+  return <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-sky-400" aria-hidden="true" />;
+}
+
+function ToolCardTiming({ tool, live, clockOffsetMs }: { tool: ToolCallItem; live: boolean; clockOffsetMs: number }) {
+  const { startedAt, completedAt, durationMs } = tool;
+  const title = startedAt && completedAt
+    ? `${formatFullLocalTime(startedAt)} → ${formatFullLocalTime(completedAt)}`
+    : startedAt ? `开始于 ${formatFullLocalTime(startedAt)}` : undefined;
+  if (live && startedAt) {
+    return (
+      <span className="shrink-0 font-mono text-[11px] tabular-nums text-sky-500 dark:text-sky-400" title={title}>
+        <LiveElapsed startedAt={startedAt} clockOffsetMs={clockOffsetMs} />
+      </span>
+    );
+  }
+  const duration = live ? '' : formatDuration(durationMs);
+  return duration ? (
+    <span className="shrink-0 font-mono text-[11px] tabular-nums text-slate-400 dark:text-slate-500" title={title}>
+      {duration}
+    </span>
+  ) : null;
+}
+
+function commandExitResult(output: unknown) {
+  if (!output || typeof output !== 'object' || !('exit_code' in output)) return null;
+  const code = output.exit_code;
+  if (typeof code !== 'number' || !Number.isSafeInteger(code)) return null;
+  const done = code === 0;
+  return { code, done, failed: !done, neutral: false, label: `${done ? '成功' : '失败'} · 退出码 ${code}` };
+}
+
+type ToolCardData = ToolCallItem & { summaryOutput?: unknown };
+
+function toolCardStatus(tool: ToolCardData, status: string) {
+  const done = ['completed', 'done'].includes(status);
+  const cancelled = ['cancelled', 'canceled'].includes(status);
+  const failed = cancelled || ['failed', 'error'].includes(status);
+  if (tool.name === 'run_command') {
+    const result = commandExitResult(tool.rawOutput) ?? commandExitResult(tool.summaryOutput);
+    if (failed) {
+      const label = `${cancelled ? '调用已取消' : '调用失败'}${result ? ` · 退出码 ${result.code}` : ''}`;
+      return { done: false, failed, neutral: false, label };
+    }
+    if (!done) return { done: false, failed: false, neutral: false, label: '' };
+    return result ?? { done: false, failed: false, neutral: true, label: '调用结束 · 退出码未知' };
+  }
+  const neutral = tool.name === 'invoke_subagent' && status !== 'in_progress';
+  return { done, failed, neutral, label: '' };
+}
+
+function ToolCardHeader({ tool, result, cwd, expanded, clockOffsetMs, onToggle }: {
+  tool: ToolCallItem;
+  result: ReturnType<typeof toolCardStatus>;
+  cwd: string;
+  expanded: boolean;
+  clockOffsetMs: number;
+  onToggle: () => void;
+}) {
+  const { done, failed, neutral, label } = result;
+  const isDispatch = tool.name === 'invoke_subagent';
+  const live = !done && !failed && !tool.completedAt && !neutral;
+  const displayTitle = formatToolCardTitle(tool.title, cwd, tool.name, tool.kind);
+  return (
+    <>
+      <button
+        type="button"
+        onClick={onToggle}
+        aria-expanded={expanded}
+        className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs transition hover:bg-[var(--color-hover,rgba(148,163,184,0.1))]"
+      >
+        <ToolCardStatusIcon done={done} failed={failed} neutral={neutral} />
+        <span title={tool.name} className="max-w-[40%] shrink-0 truncate rounded bg-slate-200/80 px-1.5 py-0.5 font-mono text-[10px] font-medium text-slate-700 dark:bg-slate-800 dark:text-slate-300">
+          {isDispatch ? '后台子代理派发请求' : formatToolDisplayName(tool.name)}
+        </span>
+        <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-slate-600 dark:text-slate-300" title={tool.title}>
+          {displayTitle}
+        </span>
+        {label && !expanded && <span className="sr-only">{label}</span>}
+        <ToolCardTiming tool={tool} live={live} clockOffsetMs={clockOffsetMs} />
+        {expanded ? (
+          <ChevronDown className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+        ) : (
+          <ChevronRight className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+        )}
+      </button>
+      {isDispatch && (
+        <p role="status" className="px-3 pb-2 text-[11px] leading-relaxed text-slate-600 min-[360px]:ps-14 dark:text-slate-300">
+          {formatSubagentDispatchStatus((tool.status || '').toLowerCase())}
+        </p>
+      )}
+    </>
+  );
+}
+
+export function resolveToolCardData(tool: ToolCallItem, detail: ToolCallItem | null): ToolCardData {
+  if (!tool.detailOmitted || detail?.toolCallId !== tool.toolCallId) return tool;
+  const { rawInput, rawOutput, content, locations } = detail;
+  return { ...tool, summaryOutput: tool.rawOutput, rawInput, rawOutput, content, locations };
+}
+
+export const ToolCard = React.memo(function ToolCard({
   sessionId,
   tool,
   cwd,
@@ -1442,78 +1617,18 @@ const ToolCard = React.memo(function ToolCard({
     };
   }, [expanded, tool.detailOmitted, tool.toolCallId, tool.status, sessionId, cwd, retrySeq]);
 
-  const matchedDetail = detailTool && detailTool.toolCallId === tool.toolCallId ? detailTool : null;
-  const effectiveTool: ToolCallItem = !tool.detailOmitted
-    ? tool
-    : matchedDetail
-      ? { ...matchedDetail, status: tool.status, title: tool.title || matchedDetail.title }
-      : tool;
-
-  const statusLower = (tool.status || '').toLowerCase();
-  const isDone = statusLower === 'completed' || statusLower === 'done';
-  const isFailed =
-    statusLower === 'failed' || statusLower === 'error' || statusLower === 'cancelled' || statusLower === 'canceled';
-  const isToolRunning = !isDone && !isFailed && !tool.completedAt;
-  const toolDurationLabel = !isToolRunning ? formatDuration(tool.durationMs) : '';
-  const toolTimingTitle =
-    tool.startedAt && tool.completedAt
-      ? `${formatFullLocalTime(tool.startedAt)} → ${formatFullLocalTime(tool.completedAt)}`
-      : tool.startedAt
-        ? `开始于 ${formatFullLocalTime(tool.startedAt)}`
-        : undefined;
-
-  const statusIcon = isDone ? (
-    <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-500" />
-  ) : isFailed ? (
-    <XCircle className="h-3.5 w-3.5 shrink-0 text-rose-500" />
-  ) : (
-    <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-sky-400" />
-  );
-
-  const displayTitle = formatToolCardTitle(tool.title, cwd, tool.name, tool.kind);
+  const effectiveTool = resolveToolCardData(tool, detailTool);
+  const result = toolCardStatus(effectiveTool, (effectiveTool.status || '').toLowerCase());
 
   return (
     <div className="okw-glass-card overflow-hidden rounded-xl border">
-      <button
-        type="button"
-        onClick={() => setExpanded((v) => !v)}
-        className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs transition hover:bg-[var(--color-hover,rgba(148,163,184,0.1))]"
-      >
-        {statusIcon}
-        <Terminal className="h-3.5 w-3.5 shrink-0 text-slate-400" />
-        <span className="shrink-0 rounded bg-slate-200/80 px-1.5 py-0.5 font-mono text-[10px] font-medium text-slate-700 dark:bg-slate-800 dark:text-slate-300">
-          {tool.name}
-        </span>
-        <span
-          className="min-w-0 flex-1 truncate font-mono text-[11px] text-slate-600 dark:text-slate-300"
-          title={tool.title}
-        >
-          {displayTitle}
-        </span>
-        {isToolRunning && tool.startedAt ? (
-          <span
-            className="shrink-0 font-mono text-[11px] tabular-nums text-sky-500 dark:text-sky-400"
-            title={toolTimingTitle}
-          >
-            <LiveElapsed startedAt={tool.startedAt} clockOffsetMs={clockOffsetMs} />
-          </span>
-        ) : toolDurationLabel ? (
-          <span
-            className="shrink-0 font-mono text-[11px] tabular-nums text-slate-400 dark:text-slate-500"
-            title={toolTimingTitle}
-          >
-            {toolDurationLabel}
-          </span>
-        ) : null}
-        {expanded ? (
-          <ChevronDown className="h-3.5 w-3.5 shrink-0 text-slate-400" />
-        ) : (
-          <ChevronRight className="h-3.5 w-3.5 shrink-0 text-slate-400" />
-        )}
-      </button>
+      <ToolCardHeader tool={effectiveTool} result={result} cwd={cwd} expanded={expanded} clockOffsetMs={clockOffsetMs} onToggle={() => setExpanded((v) => !v)} />
 
       {expanded && (
         <div className="space-y-2 border-t border-slate-200 p-3 text-xs dark:border-slate-800">
+          {result.label && (
+            <p role="status" className="tabular-nums text-slate-600 dark:text-slate-300">{result.label}</p>
+          )}
           {detailLoading && (
             <div className="flex items-center gap-2 py-1 text-slate-400">
               <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-500" />
@@ -1534,84 +1649,96 @@ const ToolCard = React.memo(function ToolCard({
             </div>
           )}
 
-          {effectiveTool.locations && effectiveTool.locations.length > 0 && (
-            <div className="flex flex-wrap gap-1.5">
-              {effectiveTool.locations.map((loc, idx) => (
-                <button
-                  key={idx}
-                  type="button"
-                  onClick={(e) => onOpenFile({ path: loc.path, cwd, startLine: loc.line, endLine: loc.line }, e.currentTarget)}
-                  className="rounded bg-indigo-500/10 px-1.5 py-0.5 font-mono text-[10px] text-indigo-600 transition hover:bg-indigo-500/20 dark:text-indigo-300"
-                  title={loc.path}
-                >
-                  {toDisplayRelativePath(loc.path, cwd)}
-                  {loc.line ? `:${loc.line}` : ''}
-                </button>
-              ))}
-            </div>
-          )}
-
-          {effectiveTool.rawInput !== undefined && (
-            <div>
-              <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
-                Input
-              </div>
-              <pre className="max-h-48 overflow-auto rounded-lg bg-slate-950 p-2.5 font-mono text-[11px] text-slate-200">
-                {formatToolPayload(effectiveTool.rawInput)}
-              </pre>
-            </div>
-          )}
-
-          {effectiveTool.content && effectiveTool.content.length > 0 && (
-            <div className="space-y-1.5">
-              {effectiveTool.content.map((item, idx) => {
-                if (item.type === 'diff') {
-                  return (
-                    <div key={idx} className="overflow-hidden rounded-lg border border-slate-700">
-                      {item.path && (
-                        <div
-                          className="bg-slate-800 px-2.5 py-1 font-mono text-[10px] text-slate-300"
-                          title={item.path}
-                        >
-                          Diff: {toDisplayRelativePath(item.path, cwd)}
-                        </div>
-                      )}
-                      <pre className="max-h-64 overflow-auto bg-slate-950 p-2.5 font-mono text-[11px] text-slate-200">
-                        {item.oldText ? `- ${item.oldText.slice(0, 1500)}\n` : ''}
-                        {item.newText ? `+ ${item.newText.slice(0, 1500)}` : ''}
-                      </pre>
-                    </div>
-                  );
-                }
-                const textVal = item.text || item.content?.text;
-                if (!textVal) return null;
-                return (
-                  <pre
-                    key={idx}
-                    className="max-h-60 overflow-auto rounded-lg bg-slate-950 p-2.5 font-mono text-[11px] text-slate-200"
-                  >
-                    {textVal.slice(0, 6000)}
-                  </pre>
-                );
-              })}
-            </div>
-          )}
-
-          {effectiveTool.rawOutput !== undefined && (
-            <div>
-              <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
-                Output
-              </div>
-              <pre className="max-h-64 overflow-auto rounded-lg bg-slate-950 p-2.5 font-mono text-[11px] text-slate-200">
-                {formatToolPayload(effectiveTool.rawOutput)}
-              </pre>
-            </div>
-          )}
+          <ToolCardContent tool={effectiveTool} cwd={cwd} onOpenFile={onOpenFile} />
         </div>
       )}
     </div>
   );
 });
+
+function ToolCardContent({ tool, cwd, onOpenFile }: {
+  tool: ToolCallItem;
+  cwd: string;
+  onOpenFile: (req: FilePreviewRequest, sourceEl?: HTMLElement) => void;
+}) {
+  return (
+    <>
+      {tool.locations && tool.locations.length > 0 && (
+        <div className="flex flex-wrap gap-1.5">
+          {tool.locations.map((loc, idx) => (
+            <button
+              key={idx}
+              type="button"
+              onClick={(e) => onOpenFile({ path: loc.path, cwd, startLine: loc.line, endLine: loc.line }, e.currentTarget)}
+              className="rounded bg-indigo-500/10 px-1.5 py-0.5 font-mono text-[10px] text-indigo-600 transition hover:bg-indigo-500/20 dark:text-indigo-300"
+              title={loc.path}
+            >
+              {toDisplayRelativePath(loc.path, cwd)}
+              {loc.line ? `:${loc.line}` : ''}
+            </button>
+          ))}
+        </div>
+      )}
+
+      {tool.rawInput !== undefined && (
+        <div>
+          <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+            Input
+          </div>
+          <pre className="max-h-48 overflow-auto rounded-lg bg-slate-950 p-2.5 font-mono text-[11px] text-slate-200">
+            {formatToolPayload(tool.rawInput)}
+          </pre>
+        </div>
+      )}
+
+      {tool.content && tool.content.length > 0 && (
+        <div className="space-y-1.5">
+          {tool.content.map((item, idx) => {
+            if (item.type === 'diff') {
+              return (
+                <div key={idx} className="overflow-hidden rounded-lg border border-slate-700">
+                  {item.path && (
+                    <div
+                      className="bg-slate-800 px-2.5 py-1 font-mono text-[10px] text-slate-300"
+                      title={item.path}
+                    >
+                      Diff: {toDisplayRelativePath(item.path, cwd)}
+                    </div>
+                  )}
+                  <pre className="max-h-64 overflow-auto bg-slate-950 p-2.5 font-mono text-[11px] text-slate-200">
+                    {item.oldText ? `- ${item.oldText.slice(0, 1500)}\n` : ''}
+                    {item.newText ? `+ ${item.newText.slice(0, 1500)}` : ''}
+                  </pre>
+                </div>
+              );
+            }
+            const textVal = item.text || item.content?.text;
+            if (!textVal) return null;
+            return (
+              <pre
+                key={idx}
+                className="max-h-60 overflow-auto rounded-lg bg-slate-950 p-2.5 font-mono text-[11px] text-slate-200"
+              >
+                {textVal.slice(0, 6000)}
+              </pre>
+            );
+          })}
+        </div>
+      )}
+
+      {tool.rawOutput !== undefined && (
+        <div>
+          <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+            Output
+          </div>
+          <pre className="max-h-64 overflow-auto rounded-lg bg-slate-950 p-2.5 font-mono text-[11px] text-slate-200">
+            {formatToolPayload(tool.rawOutput, tool.name === 'run_command')}
+          </pre>
+        </div>
+      )}
+    </>
+  );
+}
 
 const PlanCard = React.memo(function PlanCard({ entries }: { entries: PlanEntry[] }) {
   if (entries.length === 0) return null;
@@ -1644,13 +1771,14 @@ const PlanCard = React.memo(function PlanCard({ entries }: { entries: PlanEntry[
   );
 });
 
-function formatToolPayload(val: unknown): string {
-  if (typeof val === 'string') return val.slice(0, 6000);
-  if (val && typeof val === 'object' && 'output' in val && typeof (val as { output?: unknown }).output === 'string') {
-    return (val as { output: string }).output.slice(0, 6000);
+function formatToolPayload(val: unknown, showFullOutput = false): string {
+  const limit = showFullOutput ? undefined : 6000;
+  if (typeof val === 'string') return val.slice(0, limit);
+  if (val && typeof val === 'object' && 'output' in val && typeof val.output === 'string') {
+    return val.output.slice(0, limit);
   }
   try {
-    return JSON.stringify(val, null, 2).slice(0, 6000);
+    return JSON.stringify(val, null, 2).slice(0, limit);
   } catch {
     return String(val);
   }
